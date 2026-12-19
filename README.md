@@ -12,6 +12,8 @@ no network sockets.
 ## ⛏️ Mining across eight strands
 
 - 🎟️ **Mining tickets** reference all eight tips. The RandomX result selects the strand to extend.
+- 🎩📋 **Master blocks** handle the paperwork. Each signed master lists its slave blocks in order, recording each block’s hash, ordinary payment count and key images.
+- 📦🥵 **Slave blocks** do the heavy lifting. They carry the transactions, and the last one delivers the miner’s paycheck (the coinbase).
 - 🕸️ **Side confirmations** let a block on one strand depend on a block on another.
 - ⏱️ **Independent clocks** target one master every two minutes per strand.
 - 🪙 **Optional Monero merge mining** lets one RandomX calculation count toward two independent targets. XAD has its own currency and cannot send or receive XMR.
