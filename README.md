@@ -1,4 +1,4 @@
-# XAD — yacc
+# XAD — yacc (yet another crypto currency)
 
 **Eight proof-of-work strands. One wallet. A local network you can run in a single process.**
 
