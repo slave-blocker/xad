@@ -1,0 +1,361 @@
+//! One strand's active chain. No initial balance, premined rewards or test
+//! acceptance path is available in normal builds.
+mod boundary;
+mod compact;
+mod pools;
+mod replay;
+mod storage;
+
+use crate::amount::DecimalScale;
+use crate::block::{Block, SignedMaster, Slave};
+use crate::crypto::curve::Compressed;
+use crate::difficulty::{History, Sample};
+use crate::output::{Output, RingRecord};
+use crate::protocol::{
+    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, STRANDS, Strand,
+};
+use crate::ticket::VerifyWork;
+use crate::transaction::{Effects, Transaction, View};
+use crate::{Error, Hash, Result, require};
+use boundary::Boundary;
+pub use compact::StorageStats;
+use compact::Stored;
+pub use pools::{PoolLedger, Supply};
+pub use replay::{Replay, SegmentReport};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
+pub use storage::Pins;
+
+#[derive(Clone)]
+struct Entry {
+    block: Stored,
+    id: Hash,
+    sample: Sample,
+}
+
+#[derive(Clone)]
+pub struct Ledger {
+    strand: Strand,
+    height: u64,
+    tip: Hash,
+    work: u128,
+    history: History,
+    entries: VecDeque<Entry>,
+    // Canonical IDs, including sealed boundary IDs, survive slave pruning.
+    positions: HashMap<Hash, u64>,
+    pools: PoolLedger,
+    window: u64,
+    images: BTreeMap<Compressed, u64>,
+    keys: BTreeMap<Compressed, u64>,
+    locks: BTreeMap<OutputId, u64>,
+    // At most one active proof from the previous cutoff and one set being
+    // prepared for the next cutoff. Only a historical replay opens witnesses.
+    retained: Option<Arc<Boundary>>,
+    pending: Option<Arc<Boundary>>,
+    replaying: bool,
+}
+
+impl Ledger {
+    pub fn genesis_block(strand: Strand) -> &'static GenesisBlock {
+        &GENESIS_BLOCKS[strand.index()]
+    }
+
+    pub fn genesis(strand: Strand) -> Hash {
+        static IDS: OnceLock<[Hash; STRANDS]> = OnceLock::new();
+        IDS.get_or_init(|| GENESIS_BLOCKS.map(|block| block.id()))[strand.index()]
+    }
+
+    pub fn new(strand: Strand) -> Self {
+        Self {
+            strand,
+            height: 0,
+            tip: Self::genesis(strand),
+            work: 0,
+            history: History::default(),
+            entries: VecDeque::new(),
+            positions: HashMap::new(),
+            pools: PoolLedger::default(),
+            window: HISTORY_LIMIT,
+            images: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            retained: None,
+            pending: None,
+            replaying: false,
+        }
+    }
+
+    pub fn strand(&self) -> Strand {
+        self.strand
+    }
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+
+    /// Scale to use for payments and rewards in the next master.
+    pub fn next_scale(&self) -> DecimalScale {
+        self.pools.scale(self.height + 1)
+    }
+    pub fn tip(&self) -> Hash {
+        self.tip
+    }
+    pub fn work(&self) -> u128 {
+        self.work
+    }
+    pub fn difficulty(&self) -> Result<u64> {
+        self.history.difficulty()
+    }
+    pub fn weight_limit(&self) -> usize {
+        self.history.weight_limit()
+    }
+
+    pub fn masters(&self) -> impl DoubleEndedIterator<Item = &SignedMaster> + ExactSizeIterator {
+        self.entries.iter().map(|entry| entry.block.master())
+    }
+
+    pub fn master(&self, height: u64) -> Option<&SignedMaster> {
+        Some(self.entry(height)?.block.master())
+    }
+
+    /// Only locally complete blocks. Use masters() for the retained chain.
+    pub fn blocks(&self) -> impl DoubleEndedIterator<Item = &Block> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.block.full().map(Arc::as_ref))
+    }
+
+    fn entry(&self, height: u64) -> Option<&Entry> {
+        let offset = height.checked_sub(self.entries.front()?.block.master().height())? as usize;
+        self.entries
+            .get(offset)
+            .filter(|e| e.block.master().height() == height)
+    }
+
+    pub fn block(&self, height: u64) -> Option<&Block> {
+        self.entry(height)?.block.full().map(Arc::as_ref)
+    }
+
+    pub fn block_id(&self, height: u64) -> Option<Hash> {
+        if height == 0 {
+            return Some(Self::genesis(self.strand));
+        }
+        self.entry(height).map(|entry| entry.id)
+    }
+
+    pub(crate) fn block_work(&self, height: u64) -> Option<u64> {
+        Some(self.entry(height)?.sample.difficulty)
+    }
+
+    pub(crate) fn position(&self, id: &Hash) -> Option<u64> {
+        self.positions.get(id).copied()
+    }
+
+    pub(crate) fn recognizes_past(&self, id: &Hash) -> bool {
+        if *id == Self::genesis(self.strand) {
+            return true;
+        }
+        let boundary = self.retained.as_deref().or_else(|| self.historical());
+        boundary.is_some_and(|b| {
+            let anchor = self
+                .entries
+                .front()
+                .map_or(self.tip, |e| e.block.master().parent());
+            *id == anchor || b.contains_master(id)
+        })
+    }
+
+    pub(crate) fn needs_side_pins(&self) -> bool {
+        self.retained.as_ref().is_some_and(|b| b.has_side_links())
+    }
+
+    /// The final slave remains available for decoys and wallet scans after
+    /// pruning the payment proofs.
+    pub fn slave(&self, height: u64, index: usize) -> Option<&Slave> {
+        let stored = &self.entry(height)?.block;
+        if index == stored.master().slave_count() - 1 {
+            Some(stored.miner_slave())
+        } else {
+            stored.full()?.slave(index)
+        }
+    }
+
+    pub fn output(&self, id: OutputId) -> Option<&Output> {
+        self.entry(id.height)?
+            .block
+            .outputs()
+            .find_map(|(index, output)| (index == id.index).then_some(output))
+    }
+
+    pub fn outputs(&self) -> impl Iterator<Item = (OutputId, &Output)> {
+        self.entries.iter().flat_map(|entry| {
+            let height = entry.block.master().height();
+            entry
+                .block
+                .outputs()
+                .map(move |(index, output)| (OutputId { height, index }, output))
+        })
+    }
+
+    // Wallet rescans need the confirmed spend height, including after pruning.
+    pub(crate) fn spend_height(&self, image: &Compressed) -> Option<u64> {
+        self.images.get(image).copied()
+    }
+
+    pub(crate) fn settlement_height(&self, lock: OutputId) -> Option<u64> {
+        self.locks.get(&lock).copied()
+    }
+
+    pub(crate) fn ordinary_outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
+        self.outputs()
+            .filter_map(|(id, output)| output.terms().is_none().then_some(id))
+    }
+
+    pub(crate) fn decoys(&self) -> Vec<OutputId> {
+        self.ordinary_outputs().collect()
+    }
+
+    pub fn validate_transaction(&self, tx: &Transaction) -> Result<()> {
+        tx.verify(self).map(|_| ())
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        block: Block,
+        verifier: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<()> {
+        self.append_stored(Stored::Full(Arc::new(block)), verifier, now)
+    }
+
+    fn append_stored(
+        &mut self,
+        stored: Stored,
+        verifier: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<()> {
+        let block = stored.master();
+        require(block.strand() == self.strand, "wrong block strand")?;
+        require(
+            self.height < u64::MAX - 1 && block.height() == self.height + 1,
+            "wrong block height",
+        )?;
+        require(block.parent() == self.tip, "stale master parent")?;
+        self.history.check_time(block.timestamp(), now)?;
+        let bytes = stored.weight();
+        require(
+            bytes <= self.weight_limit(),
+            "dynamic block weight exceeded",
+        )?;
+        let difficulty = self.difficulty()?;
+        let next_work = self
+            .work
+            .checked_add(u128::from(difficulty))
+            .ok_or(Error("work overflow"))?;
+        block.verify(self.tip, difficulty, verifier)?;
+        let effects = stored.effects(self)?;
+        self.pools.apply(&stored)?;
+        let sample = Sample {
+            timestamp: block.timestamp(),
+            difficulty,
+            bytes,
+        };
+        self.commit(stored, sample, next_work, effects);
+        Ok(())
+    }
+
+    // Everything fallible happens before this mutation.
+    fn commit(&mut self, block: Stored, sample: Sample, work: u128, effects: Effects) {
+        self.height = block.master().height();
+        self.work = work;
+        self.history.record(sample);
+        self.images
+            .extend(effects.images.into_iter().map(|i| (i, self.height)));
+        self.keys
+            .extend(effects.keys.into_iter().map(|k| (k, self.height)));
+        self.locks
+            .extend(effects.locks.into_iter().map(|id| (id, self.height)));
+        self.tip = block.master().raw_id();
+        self.entries.push_back(Entry {
+            block,
+            id: self.tip,
+            sample,
+        });
+
+        if self.height.is_multiple_of(RETAIN) {
+            // Every cutoff also seals the parent for the next cutoff.
+            // Finish the old replay and discard expired state first.
+            if self.height >= HISTORY_LIMIT {
+                self.truncate();
+            }
+            let pending = Boundary::capture(self, self.tip);
+            self.tip = pending.seal();
+            self.entries.back_mut().expect("just appended").id = self.tip;
+            self.pending = Some(Arc::new(pending));
+        }
+        self.positions.insert(self.tip, self.height);
+        self.prune_next();
+    }
+
+    fn truncate(&mut self) {
+        let cut = self.height - RETAIN;
+        let mut boundary = self.pending.take().expect("cut has an earlier boundary");
+        let mut witnesses = BTreeMap::new();
+        for id in self
+            .entries
+            .iter()
+            .filter(|e| e.block.master().height() > cut)
+            .flat_map(|e| e.block.references())
+            .filter(|id| id.height <= cut)
+        {
+            if witnesses.contains_key(&id) {
+                continue;
+            }
+            let record = self
+                .output(id)
+                .map(Output::record)
+                .or_else(|| boundary.witnesses.get(&id).copied())
+                .expect("every verified input has a ring statement");
+            witnesses.insert(id, record);
+        }
+        Arc::make_mut(&mut boundary).witnesses = witnesses;
+        self.entries
+            .retain(|entry| entry.block.master().height() > cut);
+        self.positions.retain(|_, height| *height > cut);
+        self.keys.retain(|_, height| *height > cut);
+        self.images.retain(|_, height| *height > cut);
+        self.locks.retain(|id, _| id.height > cut);
+        self.retained = Some(boundary);
+        self.replaying = false;
+    }
+
+    fn historical(&self) -> Option<&Boundary> {
+        self.pending.as_deref().filter(|_| self.replaying)
+    }
+}
+
+impl View for Ledger {
+    fn next_scale(&self) -> DecimalScale {
+        self.next_scale()
+    }
+
+    fn strand(&self) -> Strand {
+        self.strand
+    }
+    fn next_height(&self) -> u64 {
+        self.height + 1
+    }
+    fn record(&self, id: OutputId) -> Option<RingRecord> {
+        self.output(id)
+            .map(Output::record)
+            .or_else(|| self.historical()?.witnesses.get(&id).copied())
+    }
+    fn spent(&self, image: &Compressed) -> bool {
+        self.images.contains_key(image) || self.historical().is_some_and(|b| b.spent(image))
+    }
+    fn consumed(&self, lock: OutputId) -> bool {
+        self.locks.contains_key(&lock) || self.historical().is_some_and(|b| b.consumed(lock))
+    }
+    fn used(&self, key: &Compressed) -> bool {
+        self.keys.contains_key(key) || self.historical().is_some_and(|b| b.used(key))
+    }
+}

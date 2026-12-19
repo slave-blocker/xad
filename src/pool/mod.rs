@@ -1,0 +1,106 @@
+//! Public integer backing for outputs with the same expiry date.
+mod expiry;
+pub(crate) mod proof;
+
+use crate::codec::{Decode, Encode, Reader};
+use crate::protocol::{INITIAL_SUBSIDY, TAIL_SUBSIDY, subsidy};
+use crate::{Error, Result, require};
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+pub struct MasterPool {
+    created: u64,
+    entries: BTreeMap<u64, u64>,
+    fees: u64,
+}
+
+const NUMERIC: u32 = 1 << 31;
+pub(crate) const HEADER_BYTES: usize = 8 + 4 + 8;
+pub(crate) const SLOT_BYTES: usize = 8 + 8;
+
+impl Encode for MasterPool {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.created.encode(out);
+        (NUMERIC | self.entries.len() as u32).encode(out);
+        self.fees.encode(out);
+        for (height, amount) in &self.entries {
+            height.encode(out);
+            amount.encode(out);
+        }
+    }
+}
+
+impl Decode for MasterPool {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let created = u64::decode(input)?;
+        let tag = u32::decode(input)?;
+        let count = tag & !NUMERIC;
+        require(
+            tag & NUMERIC != 0 && count <= 2,
+            "invalid expiry pool layout",
+        )?;
+        let fees = u64::decode(input)?;
+        let mut entries = BTreeMap::new();
+        let mut previous = 0;
+        for _ in 0..count {
+            let height = u64::decode(input)?;
+            require(height > previous, "unordered pool slots")?;
+            previous = height;
+            let amount = u64::decode(input)?;
+            require(amount > 0, "empty expiry deduction")?;
+            entries.insert(height, amount);
+        }
+        let pool = Self {
+            created,
+            entries,
+            fees,
+        };
+        // The enclosing master checks which of the two rates applies.
+        require(
+            matches!(pool.implied_subsidy()?, INITIAL_SUBSIDY | TAIL_SUBSIDY),
+            "incorrect master pool balance",
+        )?;
+        Ok(pool)
+    }
+}
+
+impl MasterPool {
+    /// Includes unspent carry, migrated funds and this master's subsidy.
+    pub fn created(&self) -> u64 {
+        self.created
+    }
+
+    pub fn fees(&self) -> u64 {
+        self.fees
+    }
+
+    /// Withdrawals in atoms, ordered by source height.
+    pub fn deductions(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries
+            .iter()
+            .map(|(&height, &amount)| (height, amount))
+    }
+
+    fn withdrawn(&self) -> Result<u64> {
+        self.deductions().try_fold(0u64, |sum, (_, amount)| {
+            sum.checked_add(amount)
+                .ok_or(Error("pool balance overflow"))
+        })
+    }
+
+    fn implied_subsidy(&self) -> Result<u64> {
+        let withdrawn = self.withdrawn()?;
+        require(self.fees <= withdrawn, "unfunded miner fees")?;
+        self.created
+            .checked_sub(withdrawn)
+            .ok_or(Error("incorrect master pool balance"))
+    }
+
+    pub(crate) fn check_balance(&self, height: u64, fees: u64) -> Result<()> {
+        require(
+            self.implied_subsidy()? == subsidy(height),
+            "incorrect master pool balance",
+        )?;
+        require(self.fees == fees, "incorrect master fees")
+    }
+}

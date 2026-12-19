@@ -1,0 +1,148 @@
+//! A strand checks its reserve after expiry at each consensus cutoff.
+//! Every XAD always has 10^12 atoms, including across a reduction.
+use crate::codec::{Decode, Encode, Reader};
+use crate::protocol::{
+    ATOMS_PER_XAD, HISTORY_LIMIT, INITIAL_SUBSIDY, RETAIN, TAIL_SUBSIDY, last_cutoff,
+};
+use crate::{Error, Result, require};
+
+/// One full period of new rewards must fit after each cut.
+pub const RESERVE: u64 = RETAIN * TAIL_SUBSIDY;
+pub const CAPACITY: u64 = u64::MAX;
+
+const _: () = assert!(HISTORY_LIMIT as u128 * INITIAL_SUBSIDY as u128 <= CAPACITY as u128);
+pub const RETAINED_LIMIT: u64 = CAPACITY - RESERVE;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ratio {
+    pub kept: u64,
+    pub before: u64,
+}
+
+impl Ratio {
+    /// Only the product needs a double-width intermediate. Both operands,
+    /// the quotient, the remainder and the live total fit in u64.
+    pub fn divide(self, atoms: u64) -> (u64, u64) {
+        let product = u128::from(atoms) * u128::from(self.kept);
+        let divisor = u128::from(self.before);
+        ((product / divisor) as u64, (product % divisor) as u64)
+    }
+}
+
+/// The epoch counts completed cuts. Only the most recent cut can affect
+/// a live output because older outputs have expired.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct DecimalScale {
+    epoch: u64,
+    shortfall: u64,
+}
+
+const HAS_REDUCTION: u64 = 1 << 63;
+
+impl Encode for DecimalScale {
+    fn encode(&self, out: &mut Vec<u8>) {
+        if self.shortfall == 0 {
+            self.epoch.encode(out);
+        } else {
+            (self.epoch | HAS_REDUCTION).encode(out);
+            self.shortfall.encode(out);
+        }
+    }
+}
+
+impl Decode for DecimalScale {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let tag = u64::decode(input)?;
+        let epoch = tag & !HAS_REDUCTION;
+        require(
+            epoch <= Self::at_height(u64::MAX).epoch,
+            "invalid cutoff epoch",
+        )?;
+        let shortfall = if tag & HAS_REDUCTION != 0 {
+            let atoms = u64::decode(input)?;
+            require(
+                epoch > 0 && (1..=RESERVE).contains(&atoms),
+                "invalid cutoff reduction",
+            )?;
+            atoms
+        } else {
+            0
+        };
+        Ok(Self { epoch, shortfall })
+    }
+}
+
+impl DecimalScale {
+    pub fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub fn shortfall(self) -> u64 {
+        self.shortfall
+    }
+
+    /// Height determines the calendar only. Use Ledger::next_scale for
+    /// the actual strand-specific reduction committed at the last cut.
+    pub fn at_height(height: u64) -> Self {
+        let cutoff = last_cutoff(height.saturating_sub(1));
+        Self {
+            epoch: (cutoff / RETAIN).saturating_sub(1),
+            shortfall: 0,
+        }
+    }
+
+    pub(crate) fn with_shortfall(self, shortfall: u64) -> Self {
+        debug_assert!(shortfall <= RESERVE && (self.epoch > 0 || shortfall == 0));
+        Self { shortfall, ..self }
+    }
+
+    pub(crate) fn ratio(self) -> Ratio {
+        Ratio {
+            kept: RETAINED_LIMIT,
+            before: RETAINED_LIMIT + self.shortfall,
+        }
+    }
+
+    pub fn next_cut_height(self) -> Option<u64> {
+        (self.epoch + 2).checked_mul(RETAIN)
+    }
+
+    pub fn places(self) -> i8 {
+        12
+    }
+    pub fn atoms_per_unit(self) -> u64 {
+        1
+    }
+    pub fn atoms(self, units: u64) -> u128 {
+        units.into()
+    }
+
+    pub fn exact_units(self, atoms: u128) -> Result<u64> {
+        u64::try_from(atoms).map_err(|_| Error("amount exceeds scale"))
+    }
+
+    pub fn subsidy(self) -> Result<u64> {
+        Ok(if self.epoch == 0 {
+            INITIAL_SUBSIDY
+        } else {
+            TAIL_SUBSIDY
+        })
+    }
+
+    pub fn value_at(self, units: u64, target: Self) -> Result<u64> {
+        require(self.epoch <= target.epoch, "amount from a later cutoff")?;
+        require(
+            target.epoch - self.epoch <= 1,
+            "amount predates retained history",
+        )?;
+        if self.epoch == target.epoch || target.shortfall == 0 {
+            return Ok(units);
+        }
+        Ok(target.ratio().divide(units).0)
+    }
+
+    pub fn format_xad(self, units: u128) -> String {
+        let base = u128::from(ATOMS_PER_XAD);
+        format!("{}.{:012} XAD", units / base, units % base)
+    }
+}

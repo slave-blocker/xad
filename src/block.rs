@@ -1,0 +1,542 @@
+//! The master commits to each ordered slave body and repeats its ordered
+//! key images. Slaves have no proof of work or independent reward.
+mod miner;
+mod packing;
+pub use miner::Coinbase;
+pub(crate) use packing::Packing;
+pub use packing::SLAVE_TARGET_BYTES;
+
+use crate::codec::{Decode, Encode, Reader, put_list};
+use crate::crypto::{curve::Compressed, hash, relation::Proof};
+use crate::difficulty::MAX_BLOCK_BYTES;
+use crate::output::{Address, Output};
+use crate::pool::MasterPool;
+use crate::protocol::Strand;
+use crate::protocol::minimum_payments;
+use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
+use crate::transaction::{Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, Transaction, View};
+use crate::{Error, Hash, Result, require};
+use rand_core::CryptoRngCore;
+
+const MAX_SLAVES: usize = 2048;
+const MINER_SLAVE: u16 = 1 << 15;
+const MASTER_FORMAT: u8 = 0x60;
+// Every payment has at least one signed input. Bound both wire lists
+// before decoding, then check the actual body length including its header.
+const MAX_SLAVE_IMAGES: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
+const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_INPUTS);
+const _: () = assert!(MAX_SLAVE_IMAGES * crate::RING_SIZE <= u16::MAX as usize);
+
+#[derive(Clone)]
+pub struct Slave {
+    height: u64,
+    transactions: Vec<Transaction>,
+    coinbase: Option<Coinbase>,
+}
+
+impl Slave {
+    pub fn transaction_count(&self) -> usize {
+        self.transactions.len() + usize::from(self.coinbase.is_some())
+    }
+
+    /// Ordinary spends only. Issuance is available via coinbase().
+    pub fn transactions(&self) -> &[Transaction] {
+        &self.transactions
+    }
+
+    fn summary(&self) -> Result<Summary> {
+        let bytes = self.bytes();
+        packing::check_size(self.transaction_count(), bytes.len())?;
+        Ok(Summary {
+            hash: hash(b"slave", &[&bytes]),
+            payments: self.transactions.len() as u16,
+            images: self
+                .transactions
+                .iter()
+                .flat_map(Transaction::images)
+                .collect(),
+        })
+    }
+}
+
+impl Encode for Slave {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.height.encode(out);
+        if let Some(tx) = self.coinbase() {
+            (MINER_SLAVE | 1).encode(out);
+            0u16.encode(out);
+            tx.encode(out);
+            return;
+        }
+        (self.transactions.len() as u16).encode(out);
+        0u16.encode(out); // Reserved in the expiry-pool format.
+        for tx in &self.transactions {
+            tx.encode(out);
+        }
+    }
+}
+
+impl Decode for Slave {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let start = input.remaining();
+        let height = u64::decode(input)?;
+        let tag = u16::decode(input)?;
+        let count = usize::from(tag & !MINER_SLAVE);
+        require(u16::decode(input)? == 0, "nonzero reserved slave field")?;
+        if tag & MINER_SLAVE != 0 {
+            require(count == 1, "expected one coinbase")?;
+            let coinbase = Coinbase::decode(input)?;
+            require(coinbase.height() == height, "wrong coinbase height")?;
+            return Ok(Self {
+                height,
+                coinbase: Some(coinbase),
+                transactions: Vec::new(),
+            });
+        }
+        require(count > 0, "empty slave block")?;
+        require(count <= MAX_SLAVE_IMAGES, "invalid slave transaction count")?;
+        // Stop as soon as the byte budget is exceeded, even when the
+        // advertised list contains many more large transactions.
+        let mut transactions = Vec::new();
+        for _ in 0..count {
+            transactions.push(Transaction::decode(input)?);
+            packing::check_size(count, start - input.remaining())?;
+        }
+        Ok(Self {
+            height,
+            transactions,
+            coinbase: None,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Summary {
+    hash: Hash,
+    payments: u16,
+    images: Vec<Compressed>,
+}
+
+impl Encode for Summary {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.hash.encode(out);
+        self.payments.encode(out);
+        put_list(&self.images, out);
+    }
+}
+
+impl Decode for Summary {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let hash = input.array()?;
+        let payments = u16::decode(input)?;
+        let images = input.list(MAX_SLAVE_IMAGES)?;
+        Ok(Self {
+            hash,
+            payments,
+            images,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Master {
+    strand: Strand,
+    height: u64,
+    timestamp: u64,
+    ticket: Ticket,
+    merged: Option<Box<ParentProof>>,
+    reward: u64,
+    pool: MasterPool,
+    slaves: Vec<Summary>,
+}
+
+impl Master {
+    fn check_layout(&self) -> Result<()> {
+        let (last, payments) = self
+            .slaves
+            .split_last()
+            .ok_or(Error("missing coinbase slave"))?;
+        require(
+            last.images.is_empty()
+                && last.payments == 0
+                && payments.iter().all(|s| {
+                    let count = usize::from(s.payments);
+                    count > 0 && (count..=count * MAX_INPUTS).contains(&s.images.len())
+                }),
+            "wrong coinbase position or payment count",
+        )?;
+        require(self.height > 0, "unexpected genesis master")?;
+        let count = payments
+            .iter()
+            .map(|s| usize::from(s.payments))
+            .sum::<usize>();
+        require(
+            count >= minimum_payments(self.height),
+            "too few ordinary transactions",
+        )?;
+        let fees = self.pool.fees();
+        self.pool.check_balance(self.height, fees)?;
+        require(
+            self.reward == miner::reward_total(self.height, fees)?,
+            "incorrect miner reward",
+        )
+    }
+
+    fn message(&self) -> Hash {
+        hash(b"master/sign", &[&self.bytes()])
+    }
+}
+
+impl Encode for Master {
+    fn encode(&self, out: &mut Vec<u8>) {
+        // Bit 5 requires a single coinbase and signed payment counts. Bit 6 selects expiry pools. Bit 7 selects a parent proof.
+        (MASTER_FORMAT | self.strand.index() as u8 | (u8::from(self.merged.is_some()) << 7))
+            .encode(out);
+        self.height.encode(out);
+        self.timestamp.encode(out);
+        self.ticket.encode(out);
+        if let Some(parent) = &self.merged {
+            parent.encode(out);
+        }
+        self.reward.encode(out);
+        self.pool.encode(out);
+        put_list(&self.slaves, out);
+    }
+}
+
+impl Decode for Master {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let tag = u8::decode(input)?;
+        require(tag & 0x78 == MASTER_FORMAT, "unsupported master format")?;
+        let master = Self {
+            strand: Strand::new(tag & 7)?,
+            height: u64::decode(input)?,
+            timestamp: u64::decode(input)?,
+            ticket: Ticket::decode(input)?,
+            merged: if tag & 0x80 != 0 {
+                Some(Box::new(ParentProof::decode(input)?))
+            } else {
+                None
+            },
+            reward: u64::decode(input)?,
+            pool: MasterPool::decode(input)?,
+            slaves: input.list(MAX_SLAVES)?,
+        };
+        master.check_layout()?;
+        Ok(master)
+    }
+}
+
+/// The signed portion survives local body pruning. It cannot be submitted
+/// as a block on its own.
+#[derive(Clone)]
+pub struct SignedMaster {
+    master: Master,
+    signature: Proof,
+}
+
+impl Encode for SignedMaster {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.master.encode(out);
+        self.signature.encode(out);
+    }
+}
+
+impl Decode for SignedMaster {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            master: Master::decode(input)?,
+            signature: Proof::decode(input)?,
+        })
+    }
+}
+
+impl SignedMaster {
+    pub fn is_merge_mined(&self) -> bool {
+        self.master.merged.is_some()
+    }
+
+    pub(crate) fn extra_bytes(&self) -> usize {
+        self.master
+            .merged
+            .as_ref()
+            .map_or(0, |proof| proof.bytes().len())
+    }
+
+    pub fn strand(&self) -> Strand {
+        self.master.strand
+    }
+    pub fn height(&self) -> u64 {
+        self.master.height
+    }
+    pub fn timestamp(&self) -> u64 {
+        self.master.timestamp
+    }
+    pub fn parent(&self) -> Hash {
+        self.ticket_tip(self.strand())
+    }
+    /// The signed ticket commits to one master ID per strand.
+    pub fn ticket_tip(&self, strand: Strand) -> Hash {
+        self.master.ticket.parent(strand)
+    }
+    pub(crate) fn side_links(&self) -> impl Iterator<Item = (Strand, Hash)> + '_ {
+        Strand::all()
+            .into_iter()
+            .filter(|&s| s != self.strand())
+            .map(|s| (s, self.ticket_tip(s)))
+    }
+    pub fn slave_count(&self) -> usize {
+        self.master.slaves.len()
+    }
+
+    pub(crate) fn payment_count(&self) -> usize {
+        self.master
+            .slaves
+            .iter()
+            .map(|s| usize::from(s.payments))
+            .sum()
+    }
+
+    pub fn slave_hash(&self, index: usize) -> Option<Hash> {
+        self.master.slaves.get(index).map(|s| s.hash)
+    }
+    pub fn images(&self) -> impl Iterator<Item = Compressed> + '_ {
+        self.master
+            .slaves
+            .iter()
+            .flat_map(|s| s.images.iter().copied())
+    }
+    pub fn reward(&self) -> u64 {
+        self.master.reward
+    }
+
+    pub fn pool(&self) -> &MasterPool {
+        &self.master.pool
+    }
+
+    pub(crate) fn raw_id(&self) -> Hash {
+        hash(b"master", &[&self.master.bytes(), &self.signature.bytes()])
+    }
+
+    pub(crate) fn verify(
+        &self,
+        parent: Hash,
+        difficulty: u64,
+        verifier: &mut impl VerifyWork,
+    ) -> Result<()> {
+        self.master
+            .ticket
+            .verify_signature(&self.master.message(), &self.signature)?;
+        self.master.ticket.verify(
+            self.strand(),
+            parent,
+            difficulty,
+            self.master.merged.as_deref(),
+            verifier,
+        )
+    }
+
+    pub(crate) fn check_slave(&self, index: usize, body: &Slave) -> Result<()> {
+        let expected = self
+            .master
+            .slaves
+            .get(index)
+            .ok_or(Error("unknown slave index"))?;
+        require(body.height == self.height(), "wrong slave height")?;
+        if index + 1 == self.slave_count() {
+            body.check_coinbase(self.strand(), self.reward())?;
+        } else {
+            require(body.coinbase.is_none(), "unexpected coinbase")?;
+        }
+        require(
+            body.transactions
+                .iter()
+                .all(|tx| tx.strand() == self.strand()),
+            "wrong slave strand",
+        )?;
+        require(
+            &body.summary()? == expected,
+            "slave hash or key images mismatch",
+        )
+    }
+
+    /// Authenticate a peer response against this local master and slot.
+    pub fn decode_slave(&self, index: usize, bytes: &[u8]) -> Result<Slave> {
+        require(bytes.len() <= MAX_BLOCK_BYTES, "oversized slave")?;
+        let expected = self.slave_hash(index).ok_or(Error("unknown slave index"))?;
+        require(hash(b"slave", &[bytes]) == expected, "slave hash mismatch")?;
+        let body = Slave::from_bytes(bytes)?;
+        self.check_slave(index, &body)?;
+        Ok(body)
+    }
+}
+
+/// A complete master and its corresponding slave blocks.
+#[derive(Clone)]
+pub struct Block {
+    signed: SignedMaster,
+    bodies: Vec<Slave>,
+}
+
+impl Encode for Block {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.signed.encode(out);
+        for body in &self.bodies {
+            body.encode(out);
+        }
+    }
+}
+
+impl Decode for Block {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let start = input.remaining();
+        let signed = SignedMaster::decode(input)?;
+        let mut bodies = Vec::new();
+        for _ in 0..signed.slave_count() {
+            bodies.push(Slave::decode(input)?);
+            require(
+                start - input.remaining() <= MAX_BLOCK_BYTES,
+                "oversized block",
+            )?;
+        }
+        Self::join(signed, bodies)
+    }
+}
+
+fn total_fees<'a>(mut transactions: impl Iterator<Item = &'a Transaction>) -> Result<u64> {
+    transactions.try_fold(0u64, |sum, tx| {
+        sum.checked_add(tx.fee()).ok_or(Error("miner fee overflow"))
+    })
+}
+
+impl Block {
+    pub fn master(&self) -> &SignedMaster {
+        &self.signed
+    }
+    pub fn slave(&self, index: usize) -> Option<&Slave> {
+        self.bodies.get(index)
+    }
+    pub(crate) fn join(signed: SignedMaster, bodies: Vec<Slave>) -> Result<Self> {
+        let block = Self { signed, bodies };
+        block.check_bodies()?;
+        Ok(block)
+    }
+    pub fn strand(&self) -> Strand {
+        self.signed.strand()
+    }
+    pub fn height(&self) -> u64 {
+        self.signed.height()
+    }
+    pub fn timestamp(&self) -> u64 {
+        self.signed.timestamp()
+    }
+    pub fn parent(&self) -> Hash {
+        self.signed.parent()
+    }
+    pub fn slave_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Counts ordinary payments and the single coinbase.
+    pub fn transaction_count(&self) -> usize {
+        self.bodies.iter().map(Slave::transaction_count).sum()
+    }
+
+    /// Ordinary spends eligible for requeueing after a reorganization.
+    pub fn transactions(&self) -> impl Iterator<Item = &Transaction> {
+        self.bodies.iter().flat_map(|b| &b.transactions)
+    }
+
+    pub(crate) fn fees(&self) -> Result<u64> {
+        total_fees(self.transactions())
+    }
+
+    pub fn reward(&self) -> u64 {
+        self.signed.reward()
+    }
+
+    pub(crate) fn miner_slave(&self) -> &Slave {
+        self.bodies.last().expect("validated miner slave")
+    }
+
+    pub fn coinbase(&self) -> &Coinbase {
+        self.miner_slave().coinbase().expect("validated coinbase")
+    }
+
+    pub fn outputs(&self) -> impl Iterator<Item = &Output> {
+        self.coinbase()
+            .outputs()
+            .iter()
+            .chain(self.transactions().flat_map(Transaction::outputs))
+    }
+
+    pub(crate) fn assemble(
+        solution: Solution,
+        timestamp: u64,
+        miner: Address,
+        packing: Packing,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Self> {
+        let strand = solution.strand();
+        let mut bodies = packing.bodies;
+        let transactions = bodies.iter().flat_map(Slave::transactions);
+        require(
+            transactions.clone().all(|tx| tx.strand() == strand),
+            "wrong transaction strand",
+        )?;
+        let fees = total_fees(transactions.clone())?;
+        let pool = MasterPool::rollover(packing.height, packing.carry, fees, transactions)?;
+        let reward = miner::reward_total(packing.height, fees)?;
+        bodies.push(Slave::rewards(
+            packing.height,
+            strand,
+            miner,
+            reward,
+            packing.scale,
+            rng,
+        )?);
+        let master = Master {
+            strand,
+            height: packing.height,
+            timestamp,
+            ticket: solution.ticket().clone(),
+            merged: solution.merged.clone(),
+            reward,
+            pool,
+            slaves: bodies.iter().map(Slave::summary).collect::<Result<_>>()?,
+        };
+        master.check_layout()?;
+        let signature = solution.sign(&master.message(), rng);
+        Ok(Self {
+            signed: SignedMaster { master, signature },
+            bodies,
+        })
+    }
+
+    fn check_bodies(&self) -> Result<()> {
+        self.signed.master.check_layout()?;
+        require(
+            self.signed.slave_count() == self.bodies.len(),
+            "wrong slave count",
+        )?;
+        for (index, body) in self.bodies.iter().enumerate() {
+            self.signed.check_slave(index, body)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_payments(&self, view: &impl View) -> Result<Effects> {
+        self.check_bodies()?;
+        let mut effects = Effects::default();
+        for tx in self.transactions() {
+            effects.merge(tx.verify(view)?)?;
+        }
+        let fees = self.fees()?;
+        let pool = self.master().pool();
+        pool.check_balance(self.height(), fees)?;
+        self.miner_slave()
+            .add_coinbase_outputs(view, &mut effects)?;
+        pool.check_migrations(self.height(), self.transactions())?;
+        Ok(effects)
+    }
+}

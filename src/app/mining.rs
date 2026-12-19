@@ -1,0 +1,112 @@
+//! Only public daemon data crosses the console boundary. Ticket signing
+//! keys stay in the process that owns the selected node.
+use super::{Console, engine, now};
+use rand_core::OsRng;
+use std::fmt::Write;
+use xad::ticket::monero::{Job, MergeRequest};
+use xad::{Error, Result};
+
+pub(super) enum Work {
+    Requested(MergeRequest),
+    Loaded(Job),
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(result, "{byte:02x}").expect("writing to a string");
+    }
+    result
+}
+
+fn decode(text: &str, limit: usize) -> Result<Vec<u8>> {
+    let invalid = Error("invalid or oversized hexadecimal input");
+    if text.len() > limit * 2
+        || text.len() % 2 != 0
+        || !text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(invalid);
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| invalid))
+        .collect()
+}
+
+impl Console {
+    pub(super) fn mining(&mut self, words: &[&str]) -> Result<()> {
+        let local = self.selected;
+        match words {
+            ["prepare", seed] => {
+                let seed = decode(seed, 32)?
+                    .try_into()
+                    .map_err(|_| Error("expected 32-byte seed"))?;
+                let request = MergeRequest::new(self.network.node(local)?.tips(), seed, &mut OsRng);
+                println!(
+                    "Aux {} {}",
+                    hex(&MergeRequest::chain_id()),
+                    hex(&request.commitment())
+                );
+                self.merge = Some((local, Work::Requested(request)));
+            }
+            ["load", difficulty, block, hashing] => {
+                let digits = difficulty.strip_prefix("0x").unwrap_or(difficulty);
+                let difficulty = u128::from_str_radix(digits, 16)
+                    .map_err(|_| Error("invalid Monero difficulty"))?;
+                let block = decode(block, 32 * 1024 * 1024)?;
+                let hashing = decode(hashing, 96)?;
+                let pending = self
+                    .merge
+                    .take_if(|(id, work)| *id == local && matches!(work, Work::Requested(_)));
+                let Some((_, Work::Requested(request))) = pending else {
+                    return Err(Error("prepare a merge request on this node first"));
+                };
+                let job = request.prepare(block, &hashing, difficulty)?;
+                self.merge = Some((local, Work::Loaded(job)));
+            }
+            ["try", wallet, nonce] => {
+                self.try_nonce(
+                    wallet,
+                    nonce.parse().map_err(|_| Error("invalid Monero nonce"))?,
+                )?;
+            }
+            _ => return Err(Error("expected merge prepare, load or try")),
+        }
+        Ok(())
+    }
+
+    fn try_nonce(&mut self, wallet: &str, nonce: u32) -> Result<()> {
+        let miner = &self
+            .wallets
+            .get(wallet)
+            .ok_or(Error("open the named wallet first"))?
+            .wallet;
+        let local = self.selected;
+        let targets = self.network.node(local)?.difficulties()?;
+        let Some((id, Work::Loaded(job))) = &mut self.merge else {
+            return Err(Error("load a Monero template first"));
+        };
+        if *id != local {
+            return Err(Error("merge job belongs to another node"));
+        }
+        let engine = engine(&mut self.engine)?;
+        let result = job.attempt(nonce, &targets, engine)?;
+        println!("Work {}", hex(&result.digest));
+        println!(
+            "Monero {}",
+            result.monero.as_deref().map_or_else(|| "-".into(), hex)
+        );
+        if let Some(solution) = result.xad {
+            self.merge = None;
+            let time = now()?;
+            let block = self.network.assemble(local, solution, time, miner)?;
+            let strand = block.strand().index();
+            let height = block.height();
+            self.network.node_mut(local)?.accept(block, engine, time)?;
+            println!("XAD {strand} {height}");
+        } else {
+            println!("XAD -");
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,194 @@
+//! The last parent that will be discarded commits to the public statement
+//! at the boundary. A retained replay needs a small projection of each old
+//! ring member it actually references, never the old blocks or deliveries.
+use super::{Ledger, PoolLedger};
+use crate::codec::{Decode, Encode, Reader};
+use crate::crypto::{curve::Compressed, hash};
+use crate::difficulty::History;
+use crate::output::RingRecord;
+use crate::protocol::{OutputId, RETAIN, Strand, first_retained};
+use crate::{Error, Hash, Result, require};
+use std::collections::BTreeMap;
+
+fn member_digest(id: OutputId, member: RingRecord) -> Hash {
+    hash(b"boundary/member", &[&id.bytes(), &member.bytes()])
+}
+
+fn spend_digest(image: &Compressed) -> Hash {
+    hash(b"boundary/image", &[image])
+}
+
+fn used_digest(key: &Compressed) -> Hash {
+    hash(b"boundary/destination", &[key])
+}
+
+fn settled_digest(id: OutputId) -> Hash {
+    hash(b"boundary/lock", &[&id.bytes()])
+}
+
+fn master_digest(id: &Hash) -> Hash {
+    hash(b"boundary/master", &[id])
+}
+
+fn side_marker() -> Hash {
+    hash(b"boundary/side-links", &[])
+}
+
+#[derive(Clone)]
+pub(super) struct Boundary {
+    pub strand: Strand,
+    pub height: u64,
+    pub work: u128,
+    pub history: History,
+    pub pools: PoolLedger,
+    raw_tip: Hash,
+    // A sorted authenticated set allows both inclusion and absence checks.
+    hashes: Vec<Hash>,
+    pub witnesses: BTreeMap<OutputId, RingRecord>,
+}
+
+impl Boundary {
+    pub fn capture(ledger: &Ledger, raw_tip: Hash) -> Self {
+        let mut hashes = Vec::new();
+        for (id, output) in ledger.outputs() {
+            hashes.push(member_digest(id, output.record()));
+        }
+        hashes.extend(ledger.keys.keys().map(used_digest));
+        hashes.extend(ledger.images.keys().map(spend_digest));
+        hashes.extend(ledger.locks.keys().copied().map(settled_digest));
+        // The seal itself is the last ID. The parents cover the preceding
+        // interval, including its starting anchor, without a circular hash.
+        hashes.extend(ledger.masters().map(|m| master_digest(&m.parent())));
+        if ledger.needs_side_pins()
+            || ledger
+                .masters()
+                .any(|m| m.side_links().any(|(s, id)| id != Ledger::genesis(s)))
+        {
+            hashes.push(side_marker());
+        }
+        hashes.sort_unstable();
+        Self {
+            strand: ledger.strand(),
+            height: ledger.height(),
+            work: ledger.work,
+            history: ledger.history.clone(),
+            pools: ledger.pools.clone(),
+            raw_tip,
+            hashes,
+            witnesses: BTreeMap::new(),
+        }
+    }
+
+    fn header(&self, out: &mut Vec<u8>) {
+        self.strand.encode(out);
+        self.height.encode(out);
+        self.work.encode(out);
+        self.history.encode(out);
+        self.pools.encode(out);
+        self.raw_tip.encode(out);
+        (self.hashes.len() as u64).encode(out);
+    }
+
+    pub fn seal(&self) -> Hash {
+        let mut header = Vec::new();
+        self.header(&mut header);
+        hash(b"boundary", &[&header, self.hashes.as_flattened()])
+    }
+
+    pub fn spent(&self, image: &Compressed) -> bool {
+        self.hashes.binary_search(&spend_digest(image)).is_ok()
+    }
+
+    pub fn used(&self, key: &Compressed) -> bool {
+        self.hashes.binary_search(&used_digest(key)).is_ok()
+    }
+
+    pub fn consumed(&self, id: OutputId) -> bool {
+        self.hashes.binary_search(&settled_digest(id)).is_ok()
+    }
+
+    pub fn contains_master(&self, id: &Hash) -> bool {
+        self.hashes.binary_search(&master_digest(id)).is_ok()
+    }
+
+    pub fn has_side_links(&self) -> bool {
+        self.hashes.binary_search(&side_marker()).is_ok()
+    }
+
+    pub fn check_witness(&self, id: OutputId, record: RingRecord) -> Result<()> {
+        require(
+            (first_retained(self.height)..=self.height).contains(&id.height),
+            "witness outside boundary",
+        )?;
+        require(
+            self.hashes
+                .binary_search(&member_digest(id, record))
+                .is_ok(),
+            "unauthenticated historical member",
+        )
+    }
+}
+
+impl Encode for Boundary {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.header(out);
+        out.extend_from_slice(self.hashes.as_flattened());
+        (self.witnesses.len() as u64).encode(out);
+        for (id, record) in &self.witnesses {
+            id.encode(out);
+            record.encode(out);
+        }
+    }
+}
+
+impl Decode for Boundary {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let strand = Strand::decode(input)?;
+        let height = u64::decode(input)?;
+        require(
+            height > 0 && height.is_multiple_of(RETAIN) && height <= u64::MAX - RETAIN,
+            "invalid boundary height",
+        )?;
+        let work = u128::decode(input)?;
+        let history = History::decode(input)?;
+        let pools = PoolLedger::read(height, input)?;
+        let raw_tip = input.array()?;
+        let count = u64::decode(input)? as usize;
+        require(count <= input.remaining() / 32, "invalid boundary size")?;
+        let mut hashes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let item = input.array()?;
+            require(
+                hashes.last().is_none_or(|last| last < &item),
+                "unordered boundary set",
+            )?;
+            hashes.push(item);
+        }
+        let mut result = Self {
+            strand,
+            height,
+            work,
+            history,
+            pools,
+            raw_tip,
+            hashes,
+            witnesses: BTreeMap::new(),
+        };
+        let witnesses = u64::decode(input)?;
+        require(witnesses <= count as u64, "too many witnesses")?;
+        for _ in 0..witnesses {
+            let id = OutputId::decode(input)?;
+            if result
+                .witnesses
+                .last_key_value()
+                .is_some_and(|(last, _)| last >= &id)
+            {
+                return Err(Error("unordered boundary witnesses"));
+            }
+            let record = RingRecord::decode(input)?;
+            result.check_witness(id, record)?;
+            result.witnesses.insert(id, record);
+        }
+        Ok(result)
+    }
+}

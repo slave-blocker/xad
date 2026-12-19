@@ -1,1 +1,214 @@
 # XAD — yacc
+
+**Eight proof-of-work strands. One wallet. A local network you can run in a single process.**
+
+XAD is an experimental cryptocurrency written in Rust. Each strand keeps its
+own history. Mining tickets link the eight histories, and the wallet can
+exchange funds between them. The console runs all peers locally and opens
+no network sockets.
+
+[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [Monero donations](#monero-donations)
+
+## ⛏️ Mining across eight strands
+
+- 🎟️ **Mining tickets** reference all eight tips. The RandomX result selects the strand to extend.
+- 🕸️ **Side confirmations** let a block on one strand depend on a block on another.
+- ⏱️ **Independent clocks** target one master every two minutes per strand.
+- 🪙 **Optional Monero merge mining** lets one RandomX calculation count toward two independent targets. XAD has its own currency and cannot send or receive XMR.
+
+## 🥷 Payments and privacy
+
+- 💍 **Rings of 16** put each real input alongside 15 decoys. Once enough history exists, each member comes from a different month.
+- 📨 **Send once and disconnect.** The wallet signs locally. After relay, a miner can include the payment without another message from the sender.
+- 🌱 **Dandelion++ relay** simulates a private forwarding phase followed by public diffusion.
+- 🔁 **Cross-strand atomic swaps** let two wallets exchange funds with separate refund deadlines on each strand.
+
+## 🔍 Supply, storage and expiry
+
+- 🧮 **Public accounting** tracks issuance, fees, live balances and expired value using integer arithmetic.
+- 🕵️ **Hidden inflation detection attempts** compare the receipts a wallet can see with the backing available to pay them. Some discrepancies can go undetected.
+- ✂️ **Rolling history** discards the oldest 16 months when a strand reaches 32 months of retained history.
+- ♻️ **Wallet renewal** moves funds into newer outputs before the old ones expire.
+- 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
+
+> **Development use only.** The protocol and wallet are experimental and
+> unaudited. Use disposable data. Every payment publishes its input subtotal
+> from the previous period. Even a zero subtotal can reveal the real input.
+
+## Build and run
+
+These steps target **64-bit Ubuntu 24.04 or Linux Mint 22 on x86-64**.
+Install Git, a system linker and the RandomX development library first.
+
+```sh
+sudo apt update
+sudo apt install git build-essential librandomx-dev
+```
+
+Install [Rust with rustup](https://rustup.rs/) if needed. Open a new
+terminal and check that `rustc` is **1.88 or newer** and Cargo is available.
+
+```sh
+rustc --version
+cargo --version
+git clone https://github.com/slave-blocker/xad.git
+cd xad
+cargo build --release --locked
+./target/release/xad status
+./target/release/xad shell
+```
+
+The first build downloads the Rust dependencies listed in [Cargo.lock](Cargo.lock).
+Standalone XAD needs no Monero daemon. If the linker reports
+`cannot find -lrandomx`, check that `librandomx-dev` is installed.
+
+## First session
+
+At the `xad>` prompt, create a second node, connect it to node 0 with a
+simulated 25 ms round trip, and inspect strand 4.
+
+```text
+node new 1
+connect 1 25
+sample 1 4
+tick 5000
+template 4
+node use 1
+status
+```
+
+Look for these lines among the output.
+
+```text
+0 observations, 0 basis points
+Round 1   qualifying peers 0   reserved payments 0
+XAD dev   node 1   peers [0]   mining off
+```
+
+The two nodes are connected. Both public mempools are empty, so there are
+no payments to compare. `tick 5000` advances the simulation by five seconds.
+All eight heights stay at zero until a node accepts a valid block.
+
+Next, compare the reward on strand 2 before and after the first history cut.
+You can inspect the schedule without mining 691,200 blocks.
+
+```text
+scale 2
+scale 2 691201
+supply 2
+storage 2
+quit
+```
+
+The first two commands show subsidies of **26.4 XAD** and **0.6 XAD**.
+The last two reports describe the actual, still empty strand. Run
+`./target/release/xad help` for the full command list.
+
+## Protocol
+
+### How one strand confirms another
+
+Suppose block B83 references A100, and C95 then references B83. A history
+that replaces A100 must also replace B83, C95 and their descendants.
+The node compares compatible histories by cumulative work, counting each
+master once. Equal work leaves the current tips in place.
+
+See [mining tickets](src/ticket.rs), [fork choice](src/node/choice.rs)
+and [Monero merge mining](src/ticket/monero.rs).
+
+### Rewards and ordinary payments
+
+Each strand starts at height 0 with zero issuance. The final slave block
+of each master contains the coinbase. The miner receives the subsidy and
+validated fees. One XAD equals 10¹² atoms.
+
+| Master height on a strand | Subsidy | Coinbase outputs | Minimum ordinary payments |
+| --- | ---: | ---: | ---: |
+| 1–60 | 26.4 XAD | 16 × 1.65 XAD | 0 |
+| 61–691,200 | 26.4 XAD | 1 | 16 |
+| 691,201 onward | 0.6 XAD | 1 | 16 |
+
+Rewards mature after 60 blocks. At height 61, the 16 outputs from height 1
+are the only mature rewards. They must fund 16 separate payments. If the
+public mempool is short, the miner needs enough eligible wallet outputs to
+fill the remaining slots with genuine self-transfers.
+
+See [protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
+
+### Payment selection and storage
+
+Every five seconds, direct peers compare signed lists of public payments.
+A payment reported by at least four of five selected peers can earn priority.
+The miner reserves up to a quarter of the payment space for the oldest
+qualifying payments and fills the remainder by fee per byte.
+
+The node packs payments into slave blocks of up to 64 KiB including the
+header. A larger payment must fit alone under the master weight limit.
+Each node chooses how many recent slave bodies to store.
+
+| Console command | Effect |
+| --- | --- |
+| `window all 720` | Keep about one day of payment bodies per strand at the target rate. Older bodies are pruned immediately. |
+| `storage 2` | Inspect retained masters and local or pruned bodies on strand 2. |
+| `window 2 full` | Keep future bodies on strand 2. Previously pruned bodies stay absent. |
+| `audit 2` | Recheck the retained history. Missing bodies must be available from a connected peer. |
+
+Local pruning leaves consensus expiry unchanged. See [packing](src/block/packing.rs)
+and [ledger storage](src/ledger/storage.rs).
+
+### When outputs expire
+
+Each strand counts a month as 21,600 master blocks. At the first cut it
+drops the oldest 345,600 heights. Each later cut removes another 345,600.
+After the cut, unspent outputs from the discarded history are gone.
+
+| Month | Cutoff height | First surviving height |
+| ---: | ---: | ---: |
+| 32 | 691,200 | 345,601 |
+| 48 | 1,036,800 | 691,201 |
+| 64 | 1,382,400 | 1,036,801 |
+
+For a funded development wallet, `coins alice 2` shows expiry heights.
+`renew alice 2 5` sends up to 16 qualifying inputs back to Alice, less a
+five-atom fee. To survive the first cut, the renewal must confirm between
+heights 345,601 and 691,200 inclusive. Allow time for inclusion and reorganizations.
+
+The [public pools](src/ledger/pools.rs) reserve room for the next period's
+subsidies. If too little value expires at a cutoff, all surviving outputs
+share a proportional reduction, including renewed outputs.
+
+### Hidden inflation detection attempts
+
+The [wallet scanner](src/wallet/scan.rs) replays the public pools and
+compares visible receipts, fees and immature rewards with available backing.
+For example, three input rings may all reference the same large reward,
+but only one input can spend it. With payment bodies present, the scanner
+can check whether the rings have enough distinct sources.
+
+- `scan-for-scammers alice 2` reviews confirmed spending and payment backing for an open wallet named Alice on strand 2.
+- `sale-bound 0 2 0.6XAD` estimates an upper bound on gross sales of at least 0.6 XAD to two independent buyers on strand 0. It assumes one buyer per sale and a scan at every height.
+
+A warning signals an accounting discrepancy. It cannot identify a culprit.
+The public totals alone cannot establish what every wallet received, and
+a clean scan cannot rule out hidden inflation.
+
+### Wallets and swaps
+
+The console reads `XAD_WALLET_PASSWORD` from its process environment.
+Use a disposable password for local experiments. Keep it out of shell
+history and source files. Wallet revisions and snapshots live under
+`.xad-expiry/` in the build checkout. Keep that directory private.
+
+Two funded wallets can use `offer`, `accept`, `fund` and `claim` to exchange
+funds across strands. Each leg has its own refund height. Monitor both
+strands through settlement. The console has no background watcher, and
+delays or reorganizations can interfere with recovery. The shared swap
+condition links the legs publicly.
+
+See [wallet storage](src/wallet/vault.rs) and [swap conditions](src/wallet/swap.rs).
+
+## Monero donations
+
+**The best nation is a do nation.**
+
+![Monero (XMR) donation QR code](xmr.gif)

@@ -1,0 +1,282 @@
+//! All eight tips form one candidate. A side reference is an edge to an
+//! exact master, even if its strand has advanced since ticket creation.
+use crate::block::{Block, SignedMaster};
+use crate::crypto::hash;
+use crate::ledger::Ledger;
+use crate::protocol::{HISTORY_LIMIT, RETAIN, STRANDS, Strand};
+use crate::ticket::{Tips, VerifyWork};
+use crate::{Error, Hash, Result, require};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+pub(crate) type Heights = [u64; STRANDS];
+
+#[derive(Clone)]
+pub(crate) struct History {
+    // Share unchanged ledgers while validating a private replacement.
+    chains: [Arc<Ledger>; STRANDS],
+    // A discarded source can never be detached. Record its highest
+    // surviving dependency on each strand, even when cuts are far apart.
+    floors: Heights,
+    // Only IDs still named by retained tickets beyond the last boundary.
+    older: Arc<[BTreeSet<Hash>; STRANDS]>,
+}
+
+pub(crate) struct Fork {
+    pub ancestors: Heights,
+    pub heights: Heights,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self {
+            chains: Strand::all().map(|s| Arc::new(Ledger::new(s))),
+            floors: [0; STRANDS],
+            older: Arc::default(),
+        }
+    }
+
+    pub fn from_ledgers(ledgers: [Ledger; STRANDS], pins: Option<(Heights, Hash)>) -> Result<Self> {
+        require(
+            ledgers
+                .iter()
+                .enumerate()
+                .all(|(i, l)| l.strand().index() == i),
+            "misordered strand ledgers",
+        )?;
+        let mut history = Self {
+            chains: ledgers.map(Arc::new),
+            floors: [0; STRANDS],
+            older: Arc::default(),
+        };
+        if let Some((floors, digest)) = pins {
+            history.floors = floors;
+            history.refresh_older();
+            require(
+                history.side_digest() == digest,
+                "incorrect side confirmation pins",
+            )?;
+            require(
+                Strand::all()
+                    .into_iter()
+                    .all(|s| floors[s.index()] <= history.ledger(s).height()),
+                "side confirmation above tip",
+            )?;
+        } else {
+            require(
+                !history.chains.iter().any(|l| l.needs_side_pins()),
+                "missing side confirmation pins",
+            )?;
+        }
+        history.work()?;
+        for chain in &history.chains {
+            for master in chain.masters() {
+                require(history.ready(master), "unknown ticket side reference")?;
+            }
+        }
+        Ok(history)
+    }
+
+    pub fn ledger(&self, strand: Strand) -> &Ledger {
+        &self.chains[strand.index()]
+    }
+
+    pub fn ledger_mut(&mut self, strand: Strand) -> &mut Ledger {
+        Arc::make_mut(&mut self.chains[strand.index()])
+    }
+
+    pub fn locked_above(&self, strand: Strand, height: u64) -> bool {
+        self.floors[strand.index()] > height
+    }
+
+    pub fn tips(&self) -> Tips {
+        self.chains.each_ref().map(|l| l.tip())
+    }
+
+    pub fn heights(&self) -> Heights {
+        self.chains.each_ref().map(|l| l.height())
+    }
+
+    pub fn work(&self) -> Result<u128> {
+        self.chains.iter().try_fold(0u128, |sum, chain| {
+            sum.checked_add(chain.work())
+                .ok_or(Error("multichain work overflow"))
+        })
+    }
+
+    pub fn knows(&self, strand: Strand, id: &Hash) -> bool {
+        let chain = self.ledger(strand);
+        chain.position(id).is_some()
+            || chain.recognizes_past(id)
+            || self.older[strand.index()].contains(id)
+    }
+
+    fn ready(&self, master: &SignedMaster) -> bool {
+        master.side_links().all(|(s, id)| self.knows(s, &id))
+    }
+
+    // Derive only from previously verified links during a cut, or check
+    // against the separate local pin before allowing a snapshot to open.
+    fn refresh_older(&mut self) {
+        let mut older: [BTreeSet<Hash>; STRANDS] = Default::default();
+        for chain in &self.chains {
+            for (s, id) in chain.masters().flat_map(SignedMaster::side_links) {
+                let target = self.ledger(s);
+                if target.position(&id).is_none() && !target.recognizes_past(&id) {
+                    older[s.index()].insert(id);
+                }
+            }
+        }
+        self.older = Arc::new(older);
+    }
+
+    fn side_digest(&self) -> Hash {
+        let mut bytes = Vec::new();
+        for (i, ids) in self.older.iter().enumerate() {
+            bytes.extend_from_slice(&self.floors[i].to_le_bytes());
+            bytes.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+            for id in ids {
+                bytes.extend_from_slice(id);
+            }
+        }
+        hash(b"snapshot/side-links", &[&bytes])
+    }
+
+    pub fn side_pins(&self) -> Option<(Heights, Hash)> {
+        (self.chains.iter().any(|l| l.needs_side_pins())
+            || self.older.iter().any(|set| !set.is_empty()))
+        .then(|| (self.floors, self.side_digest()))
+    }
+
+    fn floors_after_cut(&self, source: Strand) -> Heights {
+        let mut floors = self.floors;
+        for master in self.ledger(source).masters().take(RETAIN as usize) {
+            for (s, id) in master.side_links() {
+                if let Some(height) = self.ledger(s).position(&id) {
+                    floors[s.index()] = floors[s.index()].max(height);
+                }
+            }
+        }
+        floors
+    }
+
+    pub fn append(&mut self, block: Block, engine: &mut impl VerifyWork, now: u64) -> Result<()> {
+        let strand = block.strand();
+        require(self.ready(block.master()), "unknown ticket side reference")?;
+        let work = self.work()?;
+        if work > u128::MAX - u128::from(u64::MAX) {
+            work.checked_add(u128::from(self.ledger(strand).difficulty()?))
+                .ok_or(Error("multichain work overflow"))?;
+        }
+        let height = block.height();
+        // Re-crossing a cut during replay only seals the already retained
+        // half again. No additional masters leave the active history.
+        let cut = height >= HISTORY_LIMIT
+            && height.is_multiple_of(RETAIN)
+            && self.ledger(strand).masters().len() >= RETAIN as usize;
+        let floors = cut.then(|| self.floors_after_cut(strand));
+        self.ledger_mut(strand).append(block, engine, now)?;
+        if let Some(floors) = floors {
+            self.floors = floors;
+            self.refresh_older();
+        }
+        Ok(())
+    }
+
+    // A set of suffixes can be detached dependents first exactly when no
+    // surviving edge points into it. Checking the cut once also covers
+    // indirect locks, with no recursion or double counting of shared paths.
+    fn check_unlock(&self, ancestors: Heights) -> Result<()> {
+        for target in Strand::all() {
+            let i = target.index();
+            if ancestors[i] >= self.ledger(target).height() {
+                continue;
+            }
+            require(
+                !self.locked_above(target, ancestors[i]),
+                "locked by discarded ticket",
+            )?;
+            for source in Strand::all().into_iter().filter(|s| *s != target) {
+                let kept = self
+                    .ledger(source)
+                    .masters()
+                    .take_while(|m| m.height() <= ancestors[source.index()]);
+                for master in kept {
+                    let link = master.ticket_tip(target);
+                    if self
+                        .ledger(target)
+                        .position(&link)
+                        .is_some_and(|h| h > ancestors[i])
+                    {
+                        return Err(Error("master locked by side confirmation"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn replace(
+        &self,
+        fork: &Fork,
+        peer: Option<&Self>,
+        mut fetch: impl FnMut(Strand, u64) -> Result<Block>,
+        engine: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<Self> {
+        self.check_unlock(fork.ancestors)?;
+        let mut next = self.clone();
+        for s in Strand::all() {
+            let i = s.index();
+            if self.ledger(s).height() != fork.ancestors[i] || fork.ancestors[i] != fork.heights[i]
+            {
+                next.ledger_mut(s)
+                    .begin_branch(fork.ancestors[i], fork.heights[i])?;
+            }
+        }
+
+        // Hold at most one waiting block per strand. Dependencies determine
+        // the processing order, never strand number or wall clock time.
+        let mut waiting: [Option<Block>; STRANDS] = Default::default();
+        while next.heights() != fork.heights {
+            let mut advanced = false;
+            for s in Strand::all() {
+                let i = s.index();
+                let height = next.ledger(s).height();
+                if height == fork.heights[i] {
+                    continue;
+                }
+                let block = match waiting[i].take() {
+                    Some(block) => block,
+                    None => fetch(s, height + 1)?,
+                };
+                require(
+                    block.strand() == s && block.height() == height + 1,
+                    "wrong branch block",
+                )?;
+                if !next.ready(block.master()) {
+                    waiting[i] = Some(block);
+                    continue;
+                }
+                if let Some(peer) = peer {
+                    next.ledger_mut(s)
+                        .recover_witnesses(peer.ledger(s), &block)?;
+                }
+                next.append(block, engine, now)?;
+                advanced = true;
+            }
+            require(advanced, "unresolved ticket side references")?;
+        }
+        for s in Strand::all() {
+            next.ledger(s).finish_branch(fork.heights[s.index()])?;
+        }
+        require(
+            next.work()? > self.work()?,
+            "insufficient cumulative multichain work",
+        )?;
+        if next.older.iter().any(|ids| !ids.is_empty()) {
+            next.refresh_older();
+        }
+        Ok(next)
+    }
+}

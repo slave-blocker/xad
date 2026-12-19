@@ -1,0 +1,218 @@
+//! Public ceilings on quiet sales. One confirmed transaction pays one
+//! buyer, and all buyers scan each height. No wallet openings are needed.
+use super::{Observations, Period, maturity::Limits, ranked::Sources};
+use crate::block::Block;
+use crate::ledger::Ledger;
+use crate::protocol::{RETAIN, SPEND_AGE, first_retained, previous_period, subsidy};
+use crate::transaction::Transaction;
+use crate::{Error, Result, require};
+
+const WINDOW: usize = SPEND_AGE as usize;
+
+/// Upper bounds, not evidence that any counterfeit value exists.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SaleBound {
+    pub first: u64,
+    pub last: u64,
+    pub payments: u64,
+    pub sales: u64,
+    pub gross_atoms: u128,
+}
+
+/// A prefix total cannot decrease. A cap on this window limits the new
+/// prefix to the prefix before it plus that cap. Clip any earlier totals
+/// above the new maximum, since future evidence can constrain old receipts.
+#[derive(Default)]
+struct Prefix {
+    totals: [u128; WINDOW],
+}
+
+impl Prefix {
+    fn total(&self) -> u128 {
+        self.totals[WINDOW - 1]
+    }
+
+    fn advance(&mut self, single: u128, window: u128) {
+        let next = (self.total() + single).min(self.totals[0] + window);
+        self.totals.rotate_left(1);
+        for value in &mut self.totals {
+            *value = (*value).min(next);
+        }
+        self.totals[WINDOW - 1] = next;
+    }
+}
+
+#[derive(Default)]
+struct BodyCaps {
+    possible: u128,
+    gross: u128,
+}
+
+#[derive(Default)]
+struct History {
+    payments: [u64; WINDOW],
+    sales: Prefix,
+    gross: Prefix,
+}
+
+impl History {
+    fn advance(&mut self, limits: Limits, buyers: u64, minimum: u64, bodies: Option<BodyCaps>) {
+        let payments = limits.payments as u64;
+        self.payments.rotate_left(1);
+        self.payments[WINDOW - 1] = payments;
+        // Only buyers with at least one sale can contribute. Even 'any'
+        // is capped by the number of transactions in the window.
+        let active = buyers.min(self.payments.iter().sum());
+        let (window_count, window) = limits.window.bounds(active as usize, minimum);
+        let mut count = limits.possible_sales(minimum);
+        let mut single = limits.outputs as u128 * u128::from(limits.output);
+        if let Some(caps) = bodies {
+            count = count.min(caps.possible);
+            single = single.min(caps.gross);
+        }
+        // Each buyer has to fit a whole number of sales in the batch.
+        let batch = u128::from(limits.batch);
+        let active = u128::from(buyers).min(count);
+        count = count.min(active * (batch / u128::from(minimum)));
+        single = single.min(count.min(active) * batch);
+        let gross = if count == 0 { 0 } else { single };
+        let minimum = u128::from(minimum);
+        self.gross.advance(gross, window);
+        self.sales
+            .advance(count.min(single / minimum), window_count);
+    }
+}
+
+impl Limits {
+    fn body_caps(&self, chain: &Ledger, block: &Block, ceilings: &[u64], minimum: u64) -> BodyCaps {
+        let mut caps = BodyCaps::default();
+        for tx in block.transactions() {
+            let cap = self.payment_cap(chain, tx, ceilings);
+            if cap >= u128::from(minimum) {
+                caps.possible += 1;
+                caps.gross += cap;
+            }
+        }
+        caps
+    }
+
+    // Public ceilings dominate each buyer's private ones. Grant every
+    // hidden current source its height's maximum, even if already spent.
+    fn payment_cap(&self, chain: &Ledger, tx: &Transaction, ceilings: &[u64]) -> u128 {
+        let boundary = tx.expiry_boundary();
+        let public = Observations::default();
+        let slots = tx.rings().count() - usize::from(tx.migration() > 0);
+        let ceiling = |id| public.current_ceiling(chain, id, ceilings, boundary, u64::MAX);
+        let matched = Sources::current_maximum(tx, slots, ceiling);
+        let funds = u128::from(tx.migration()) + matched.min(self.window.mature_total(slots));
+        funds
+            .saturating_sub(u128::from(tx.fee()))
+            .min(u128::from(self.batch))
+            .min(tx.outputs().len() as u128 * u128::from(self.output))
+    }
+
+    fn possible_sales(&self, minimum: u64) -> u128 {
+        if self.output == 0 || self.batch < minimum {
+            return 0;
+        }
+        // A sale may have several outputs. Every other transaction must
+        // keep at least one, even when pruning removed the boundaries.
+        let extra = minimum.div_ceil(self.output) - 1;
+        let count = self.payments as u128;
+        if extra == 0 {
+            count
+        } else {
+            count.min((self.outputs - self.payments) as u128 / u128::from(extra))
+        }
+    }
+}
+
+/// Bound gross receipts and count separately for an inclusive retained
+/// range. None selects all buyers or the complete retained history.
+/// The minimum is the gross amount per sale, in atoms at confirmation.
+pub fn sale_bound(
+    chain: &Ledger,
+    buyers: Option<u64>,
+    minimum: u64,
+    range: Option<(u64, u64)>,
+) -> Result<SaleBound> {
+    compute_bound(chain, buyers, minimum, range, false)
+}
+
+impl SaleBound {
+    /// Tighten the public bound if every buyer checks at least the payment
+    /// bodies available locally. Missing bodies use the ordinary bound.
+    pub fn with_bodies(
+        chain: &Ledger,
+        buyers: Option<u64>,
+        minimum: u64,
+        range: Option<(u64, u64)>,
+    ) -> Result<Self> {
+        compute_bound(chain, buyers, minimum, range, true)
+    }
+}
+
+fn compute_bound(
+    chain: &Ledger,
+    buyers: Option<u64>,
+    minimum: u64,
+    range: Option<(u64, u64)>,
+    use_bodies: bool,
+) -> Result<SaleBound> {
+    let buyers = buyers.unwrap_or(u64::MAX);
+    require(buyers > 0, "buyer count must be positive")?;
+    require(minimum > 0, "minimum receipt must be positive")?;
+    chain.audit_supply()?;
+    if chain.height() == 0 && range.is_none() {
+        return Ok(SaleBound::default());
+    }
+    let retained = first_retained(chain.height());
+    let (first, last) = range.unwrap_or((retained, chain.height()));
+    require(
+        first >= retained && first <= last && last <= chain.height(),
+        "sale range outside retained history",
+    )?;
+    let mut result = SaleBound {
+        first,
+        last,
+        ..SaleBound::default()
+    };
+    let mut period = Period::default();
+    let mut history = History::default();
+    for master in chain.masters().take_while(|m| m.height() <= last) {
+        let height = master.height();
+        if height == previous_period(height) + 1 {
+            period = Period::default();
+            history = History::default();
+        }
+        require(
+            master.pool().fees().checked_add(subsidy(height)) == Some(master.reward()),
+            "reward differs from subsidy plus fees",
+        )?;
+        // Start warming up at the period boundary even for a short query.
+        period.advance_rewards(height, master.reward(), 0);
+        let limits = period.limits(chain, master)?;
+        if use_bodies {
+            // Keep the correct index even for pruned and pre-query heights.
+            period.unseen.push(limits.output);
+        }
+        if height < first {
+            continue;
+        }
+        result.payments += limits.payments as u64;
+        let caps = if use_bodies {
+            chain
+                .block(height)
+                .map(|block| limits.body_caps(chain, block, &period.unseen, minimum))
+        } else {
+            None
+        };
+        history.advance(limits, buyers, minimum, caps);
+        if height == last || height.is_multiple_of(RETAIN) {
+            result.gross_atoms += history.gross.total();
+            result.sales +=
+                u64::try_from(history.sales.total()).map_err(|_| Error("sale count overflow"))?;
+        }
+    }
+    Ok(result)
+}

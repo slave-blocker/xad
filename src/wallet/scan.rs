@@ -1,0 +1,372 @@
+//! Local lower bounds on claims. A silent scan cannot certify hidden amounts.
+mod bounds;
+mod denominations;
+mod matching;
+mod maturity;
+mod payments;
+mod ranked;
+
+pub use bounds::{SaleBound, sale_bound};
+
+use super::Wallet;
+use crate::amount::DecimalScale;
+use crate::block::SignedMaster;
+use crate::crypto::clsag::key_image;
+use crate::ledger::Ledger;
+use crate::output::{Output, Role};
+use crate::protocol::{
+    FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN, REWARD_AGE, SPEND_AGE, coinbase_outputs,
+    previous_period, subsidy,
+};
+use crate::{Error, Result};
+use std::collections::{BTreeMap, VecDeque};
+
+/// A warning contains a public height and a category. No output IDs,
+/// wallet amounts, keys or links between spends are included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanWarning {
+    pub height: u64,
+    pub reason: &'static str,
+}
+
+/// Private, local review. A confirmed ordinary debit need not be unauthorized.
+/// Claim and refund of shared swap locks are excluded from this history.
+#[derive(Default)]
+pub struct ScanReport {
+    pub warning: Option<ScanWarning>,
+    /// Number of this wallet's ordinary inputs spent at each retained height.
+    pub ordinary_spends: BTreeMap<u64, usize>,
+    pub pruned_masters: usize,
+}
+
+fn warning(height: u64, reason: &'static str) -> Option<ScanWarning> {
+    Some(ScanWarning { height, reason })
+}
+
+fn migration(master: &SignedMaster) -> u128 {
+    let boundary = previous_period(master.height());
+    master
+        .pool()
+        .deductions()
+        .find(|&(source, _)| source == boundary)
+        .map_or(0, |(_, amount)| u128::from(amount))
+}
+
+#[derive(Default, Clone, Copy)]
+struct Changes {
+    payment_receipts: u128,
+    largest_payment_output: u64,
+    mined: u128,
+    spent: u128,
+    migrated: u128,
+    deviations: denominations::Changes,
+}
+
+#[derive(Default)]
+struct Observations {
+    changes: BTreeMap<u64, Changes>,
+    live: BTreeMap<u64, u128>,
+    receipts: BTreeMap<OutputId, u64>,
+}
+
+impl Wallet {
+    /// Check the selected confirmed history locally, even with pruned slaves.
+    /// A replay error means the check could not establish public backing.
+    pub fn scan_for_scammers(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
+        Ok(self.scan_report(chain)?.warning)
+    }
+
+    /// Also surface value-conserving debits for the owner to review. Keep
+    /// collecting these even if an earlier payment raised a warning.
+    pub fn scan_report(&self, chain: &Ledger) -> Result<ScanReport> {
+        chain.audit_supply()?;
+        let mut seen = Observations::default();
+        let mut report = ScanReport {
+            pruned_masters: chain
+                .masters()
+                .filter(|m| chain.block(m.height()).is_none())
+                .count(),
+            ..ScanReport::default()
+        };
+        for (id, output) in chain.outputs() {
+            let Some((amount, spent)) = self.observed_output(chain, id, output) else {
+                continue;
+            };
+            if let Some(at) = spent.filter(|_| output.terms().is_none()) {
+                *report.ordinary_spends.entry(at).or_default() += 1;
+            }
+            if report.warning.is_none() {
+                report.warning = seen.record(chain, id, amount, spent)?;
+            }
+        }
+        if report.warning.is_none() {
+            report.warning = seen.check(chain)?;
+        }
+        Ok(report)
+    }
+
+    fn observed_output(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        output: &Output,
+    ) -> Option<(u64, Option<u64>)> {
+        let open = |role| output.open(&self.account, chain.strand(), role);
+        if output.terms().is_some() {
+            // Claim and refund are two deliveries of one conditional amount.
+            let opening = open(Role::Claim).or_else(|| open(Role::Refund))?;
+            return Some((opening.amount, chain.settlement_height(id)));
+        }
+        let opening = open(Role::Ordinary)?;
+        let image = key_image(opening.secret).compress();
+        Some((opening.amount, chain.spend_height(&image)))
+    }
+}
+
+impl Observations {
+    fn record(
+        &mut self,
+        chain: &Ledger,
+        id: OutputId,
+        amount: u64,
+        spent: Option<u64>,
+    ) -> Result<Option<ScanWarning>> {
+        let height = id.height;
+        let change = self.changes.entry(height).or_default();
+        if id.index < FIRST_PAYMENT_INDEX {
+            let expected = if coinbase_outputs(height) > 1 {
+                MINER_SHARE
+            } else {
+                chain
+                    .master(height)
+                    .ok_or(Error("missing reward"))?
+                    .reward()
+            };
+            if amount != expected {
+                return Ok(warning(
+                    height,
+                    "wallet reward differs from public allocation",
+                ));
+            }
+            change.mined += u128::from(amount);
+        } else {
+            self.receipts.insert(id, amount);
+            change.payment_receipts += u128::from(amount);
+            change.largest_payment_output = change.largest_payment_output.max(amount);
+            change.deviations.received += denominations::distance(height, amount);
+        }
+        if let Some(at) = spent {
+            if !id.eligible(at) {
+                return Ok(warning(
+                    at,
+                    "wallet output spent outside its eligible heights",
+                ));
+            }
+            if previous_period(at) == previous_period(height) {
+                let debit = self.changes.entry(at).or_default();
+                debit.spent += u128::from(amount);
+                if id.index >= FIRST_PAYMENT_INDEX {
+                    debit.deviations.spent += denominations::distance(height, amount);
+                }
+                return Ok(None);
+            }
+        }
+
+        // At most two periods survive. A spend between retained periods
+        // uses the same reduction as the tip. Round each opening separately.
+        let adjusted = DecimalScale::at_height(height).value_at(amount, chain.next_scale())?;
+        if let Some(at) = spent {
+            self.changes.entry(at).or_default().migrated += u128::from(adjusted);
+        } else {
+            let pool = previous_period(height).saturating_add(RETAIN);
+            *self.live.entry(pool.min(chain.height())).or_default() += u128::from(adjusted);
+        }
+        Ok(None)
+    }
+
+    fn check(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
+        let mut period = Period::default();
+        for master in chain.masters() {
+            let height = master.height();
+            let boundary = previous_period(height);
+            if height == boundary + 1 {
+                period = period.rollover();
+            }
+            let change = self.changes.get(&height).copied().unwrap_or_default();
+            let pool = master.pool();
+            if change.migrated > migration(master) {
+                return Ok(warning(
+                    height,
+                    "known older spends exceed public migration",
+                ));
+            }
+            if pool.fees().checked_add(subsidy(height)) != Some(master.reward()) {
+                return Ok(warning(height, "reward differs from subsidy plus fees"));
+            }
+            if let Some(issue) = period.check(height, pool.created(), master.reward(), change) {
+                return Ok(Some(issue));
+            }
+            if let Some(issue) = self.check_payments(chain, master, change, &mut period) {
+                return Ok(Some(issue));
+            }
+            let limits = match period.limits(chain, master) {
+                Ok(limits) => limits,
+                Err(error) => return Ok(warning(height, error.0)),
+            };
+            if change.largest_payment_output > limits.output {
+                return Ok(warning(
+                    height,
+                    "receipt exceeds the largest mature funding amount",
+                ));
+            }
+            if change.payment_receipts > u128::from(limits.batch) {
+                return Ok(warning(
+                    height,
+                    "receipts and fees exceed mature funding for this master",
+                ));
+            }
+            if let Some(issue) = self.check_window(height, &limits.window) {
+                return Ok(Some(issue));
+            }
+            // Tighten even an unopened output's ceiling for future rings.
+            if let Some(unseen) = period.unseen.last_mut() {
+                *unseen = (*unseen).min(limits.output);
+            }
+            if let Some(issue) = period
+                .denominations
+                .check(master, change.deviations, &limits)?
+            {
+                return Ok(Some(issue));
+            }
+        }
+        for (&height, &claims) in &self.live {
+            let available = chain
+                .pool_balance(height)
+                .ok_or(Error("missing live pool"))?;
+            if claims > u128::from(available) {
+                return Ok(warning(height, "unspent wallet claims exceed live pool"));
+            }
+        }
+        self.check_older_rewards(chain)
+    }
+
+    // At a rollover the last rewards of the older period are still locked.
+    // Walk back from the tip, undoing each public migration and the subset
+    // of spends we saw. Add other miners' rewards as they become immature.
+    fn check_older_rewards(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
+        let boundary = previous_period(chain.height());
+        let Some(balance) = chain.pool_balance(boundary) else {
+            // Genesis or a pool already discarded at the cutoff.
+            return Ok(None);
+        };
+        let mut available = u128::from(balance);
+        let mut required = self.live.get(&boundary).copied().unwrap_or_default();
+        let mut reward_height = boundary;
+        for master in chain.masters().rev().take_while(|m| m.height() > boundary) {
+            let height = master.height();
+            while reward_height > height.saturating_sub(REWARD_AGE) {
+                // There is exactly one reward output this far past bootstrap.
+                let own = self
+                    .changes
+                    .get(&reward_height)
+                    .is_some_and(|c| c.mined > 0);
+                if !own {
+                    let reward = chain
+                        .master(reward_height)
+                        .ok_or(Error("missing reward"))?
+                        .reward();
+                    let scale = DecimalScale::at_height(reward_height);
+                    required += u128::from(scale.value_at(reward, chain.next_scale())?);
+                }
+                reward_height -= 1;
+            }
+            if required > available {
+                return Ok(warning(
+                    height,
+                    "migration leaves too little for older claims and immature rewards",
+                ));
+            }
+            available += migration(master);
+            required += self.changes.get(&height).map_or(0, |c| c.migrated);
+        }
+        Ok(None)
+    }
+}
+
+/// Within one period the new credit backs all surviving claims, including
+/// the entire reward until it matures. Exclude our own reward from the
+/// additional public minimum because it is already in the wallet total.
+#[derive(Default)]
+struct Period {
+    wallet: u128,
+    locked: u128,
+    own_locked: u128,
+    rewards: VecDeque<(u128, u128)>,
+    bootstrap_inputs: usize,
+    // One ceiling per height in this period, starting just after its boundary.
+    unseen: Vec<u64>,
+    // Upper bounds for unopened outputs in the preceding retained period.
+    previous_unseen: Vec<u64>,
+    // Minimum value in other people's payment outputs that cannot mature yet.
+    locked_payments: [u128; SPEND_AGE as usize],
+    // Two independent necessary conditions for the same payments.
+    funding: matching::Funding,
+    ranked: matching::Funding,
+    denominations: denominations::Budget,
+    maturity: maturity::Maturity,
+}
+
+impl Period {
+    // A source spent in one period cannot be used again as a migration
+    // in the next. Keep the matching and the last period’s source ceilings.
+    fn rollover(self) -> Self {
+        Self {
+            ranked: self.ranked,
+            previous_unseen: self.unseen,
+            ..Self::default()
+        }
+    }
+
+    fn advance_rewards(&mut self, height: u64, reward: u64, mined: u128) {
+        if self.rewards.len() == REWARD_AGE as usize {
+            let (total, own) = self.rewards.pop_front().expect("full reward window");
+            self.locked -= total;
+            self.own_locked -= own;
+            self.denominations.mature(height, total as u64);
+            let shares = coinbase_outputs(height - REWARD_AGE);
+            self.maturity.add(total as u64 / shares as u64, shares);
+        }
+        let reward = u128::from(reward);
+        self.rewards.push_back((reward, mined));
+        self.locked += reward;
+        self.own_locked += mined;
+    }
+
+    fn check(
+        &mut self,
+        height: u64,
+        credit: u64,
+        reward: u64,
+        change: Changes,
+    ) -> Option<ScanWarning> {
+        self.advance_rewards(height, reward, change.mined);
+        if self.locked > u128::from(credit) {
+            return warning(height, "fees exceed potentially mature backing");
+        }
+        let Some(remaining) = self.wallet.checked_sub(change.spent) else {
+            return warning(height, "known spends exceed earlier wallet receipts");
+        };
+        self.wallet = remaining + change.mined + change.payment_receipts;
+        let required = self.wallet + self.locked - self.own_locked;
+        if required > u128::from(credit) {
+            return warning(
+                height,
+                "known claims and immature rewards exceed pool credit",
+            );
+        }
+        // An unseen output created now could use at most the unaccounted
+        // balance at this height. Later subsidies cannot fund it retroactively.
+        self.unseen.push(credit - required as u64);
+        None
+    }
+}

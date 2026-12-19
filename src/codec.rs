@@ -1,0 +1,98 @@
+//! Canonical, little-endian wire values. Lengths are checked before allocation.
+use crate::{Error, Result, require};
+
+pub trait Encode {
+    fn encode(&self, out: &mut Vec<u8>);
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+}
+
+pub trait Decode: Sized {
+    fn decode(input: &mut Reader<'_>) -> Result<Self>;
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut input = Reader::new(bytes);
+        let value = Self::decode(&mut input)?;
+        require(input.remaining() == 0, "trailing bytes")?;
+        Ok(value)
+    }
+}
+
+pub struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    pub fn new(input: &'a [u8]) -> Self {
+        Self(input)
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn take(&mut self, size: usize) -> Result<&'a [u8]> {
+        let (part, rest) = self
+            .0
+            .split_at_checked(size)
+            .ok_or(Error("truncated message"))?;
+        self.0 = rest;
+        Ok(part)
+    }
+
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| Error("wrong array size"))
+    }
+
+    pub fn list<T: Decode>(&mut self, limit: usize) -> Result<Vec<T>> {
+        let n = u32::decode(self)? as usize;
+        require(n <= limit && n <= self.remaining(), "invalid item count")?;
+        (0..n).map(|_| T::decode(self)).collect()
+    }
+}
+
+pub fn put_list<T: Encode>(items: &[T], out: &mut Vec<u8>) {
+    u32::try_from(items.len())
+        .expect("bounded list")
+        .encode(out);
+    for item in items {
+        item.encode(out);
+    }
+}
+
+macro_rules! integer {
+    ($ty:ty) => {
+        impl Encode for $ty {
+            fn encode(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+        }
+        impl Decode for $ty {
+            fn decode(input: &mut Reader<'_>) -> Result<Self> {
+                Ok(Self::from_le_bytes(input.array()?))
+            }
+        }
+    };
+}
+
+integer!(u8);
+integer!(u16);
+integer!(u32);
+integer!(u64);
+integer!(u128);
+
+impl<const N: usize> Encode for [u8; N] {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self);
+    }
+}
+
+impl<const N: usize> Decode for [u8; N] {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        input.array()
+    }
+}
