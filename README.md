@@ -7,7 +7,7 @@ own history. Mining tickets link the eight histories, and the wallet can
 exchange funds between them. The console runs all peers locally and opens
 no network sockets.
 
-[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [Monero donations](#monero-donations)
+[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [Security disclaimer](#security-disclaimer) · [Monero donations](#monero-donations)
 
 ## ⛏️ Mining across eight strands
 
@@ -26,7 +26,6 @@ no network sockets.
 ## 🔍 Supply, storage and expiry
 
 - 🧮 **Public accounting** tracks issuance, fees, live balances and expired value using integer arithmetic.
-- 🕵️ **Hidden inflation detection attempts** compare the receipts a wallet can see with the backing available to pay them. Some discrepancies can go undetected.
 - ✂️ **Rolling history** discards the oldest 16 months when a strand reaches 32 months of retained history.
 - ♻️ **Wallet renewal** moves funds into newer outputs before the old ones expire.
 - 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
@@ -177,21 +176,6 @@ The [public pools](src/ledger/pools.rs) reserve room for the next period's
 subsidies. If too little value expires at a cutoff, all surviving outputs
 share a proportional reduction, including renewed outputs.
 
-### Hidden inflation detection attempts
-
-The [wallet scanner](src/wallet/scan.rs) replays the public pools and
-compares visible receipts, fees and immature rewards with available backing.
-For example, three input rings may all reference the same large reward,
-but only one input can spend it. With payment bodies present, the scanner
-can check whether the rings have enough distinct sources.
-
-- `scan-for-scammers alice 2` reviews confirmed spending and payment backing for an open wallet named Alice on strand 2.
-- `sale-bound 0 2 0.6XAD` estimates an upper bound on gross sales of at least 0.6 XAD to two independent buyers on strand 0. It assumes one buyer per sale and a scan at every height.
-
-A warning signals an accounting discrepancy. It cannot identify a culprit.
-The public totals alone cannot establish what every wallet received, and
-a clean scan cannot rule out hidden inflation.
-
 ### Wallets and swaps
 
 The console reads `XAD_WALLET_PASSWORD` from its process environment.
@@ -206,6 +190,44 @@ delays or reorganizations can interfere with recovery. The shared swap
 condition links the legs publicly.
 
 See [wallet storage](src/wallet/vault.rs) and [swap conditions](src/wallet/swap.rs).
+
+## Security disclaimer
+
+XAD is experimental and unaudited. It uses [Curve41417](src/crypto/curve.rs),
+an Edwards curve over the prime field of order 2⁴¹⁴ − 17. The 414-bit field
+size describes the arithmetic. It does not establish a security level for XAD.
+
+### What transaction validation assumes
+
+An amount commitment hides a value while binding the sender to that value.
+[Transaction validation](src/transaction.rs) checks that committed inputs
+balance outputs and fees, verifies spend authorization and checks range
+proofs. Preventing unauthorized issuance depends on these cryptographic
+assumptions, the consensus rules and their correct implementation.
+
+### If amount commitments lose all binding
+
+The [public pools](src/ledger/pools.rs) could still balance while confidential
+claims exceed the value available to pay them. This is **hidden inflation**.
+
+The [wallet scanner](src/wallet/scan.rs) can still flag some contradictions
+by comparing its own receipts with public issuance, reward maturity and
+available backing. For example, if three payments could only be funded by
+spending the same reward three times, a wallet with the relevant payment
+records can flag the inconsistency.
+
+> **Detection is not guaranteed.** Each wallet sees only part of the payment
+> history. A clean scan cannot rule out hidden inflation, and there is no
+> established deadline by which a wallet must detect it. A warning alone
+> cannot establish the cause or identify who was responsible.
+
+The [console](src/app/mod.rs) runs these checks automatically for open wallets.
+Warnings do not change balances or affect which blocks a node accepts.
+
+| Console command | What it checks |
+| --- | --- |
+| `scan-for-scammers alice 2` | Reviews confirmed spending and payment backing for the open wallet `alice` on strand 2. |
+| `sale-bound 0 2 0.6XAD` | Bounds gross sales of at least 0.6 XAD to two independent buyers on strand 0, assuming one buyer per sale and a scan at every height. The total includes legitimate payments. |
 
 ## Monero donations
 
