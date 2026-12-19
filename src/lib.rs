@@ -10,6 +10,7 @@ pub mod codec;
 mod crypto;
 mod difficulty;
 pub mod ledger;
+mod matching;
 pub mod network;
 pub mod node;
 pub mod output;

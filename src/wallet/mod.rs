@@ -33,6 +33,27 @@ pub struct Coin {
 pub struct Balance {
     pub total: u128,
     pub spendable: u128,
+    /// Face value of the largest mature set that fits one transaction,
+    /// before subtracting its fee or considering pending transactions.
+    pub one_payment: u128,
+}
+
+// Keep the wallet's usual order until the input limit is reached.
+// A later, larger coin can then replace the smallest selected coin.
+fn include_coin<T>(selected: &mut Vec<(T, u64)>, coin: T, amount: u64) -> u64 {
+    if selected.len() < MAX_INPUTS {
+        selected.push((coin, amount));
+        return amount;
+    }
+    let smallest = selected
+        .iter_mut()
+        .min_by_key(|(_, value)| *value)
+        .expect("full input list");
+    let extra = amount.saturating_sub(smallest.1);
+    if extra > 0 {
+        *smallest = (coin, amount);
+    }
+    extra
 }
 
 impl Wallet {
@@ -92,10 +113,12 @@ impl Wallet {
 
     pub fn balance(&self, chain: &Ledger) -> Result<Balance> {
         let mut balance = Balance::default();
+        let mut largest = Vec::new();
         for coin in self.coins(chain)? {
             balance.total += u128::from(coin.amount);
             if coin.spendable {
                 balance.spendable += u128::from(coin.amount);
+                balance.one_payment += u128::from(include_coin(&mut largest, (), coin.amount));
             }
         }
         Ok(balance)
@@ -191,13 +214,12 @@ impl Wallet {
             if !coin.id.eligible(chain.next_height()) || amount == 0 {
                 continue;
             }
-            total += u128::from(amount);
-            inputs.push(coin);
-            if total >= needed || inputs.len() == MAX_INPUTS {
+            total += u128::from(include_coin(&mut inputs, coin, amount));
+            if total >= needed {
                 break;
             }
         }
-        Ok((inputs, total))
+        Ok((inputs.into_iter().map(|(coin, _)| coin).collect(), total))
     }
 
     fn pay(&self, chain: &Ledger, payment: Payment, fee: u64) -> Result<Transaction> {

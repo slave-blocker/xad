@@ -379,6 +379,16 @@ impl Transaction {
         self.core.inputs.iter().map(|input| &input.ids)
     }
 
+    // The action on a swap already names its exact source. Ordinary
+    // inputs retain every member, regardless of earlier appearances.
+    pub(crate) fn possible_sources(&self, index: usize) -> &[OutputId] {
+        let input = &self.core.inputs[index];
+        match &input.action {
+            Action::Ordinary => &input.ids,
+            Action::Claim(id, _) | Action::Refund(id) => std::slice::from_ref(id),
+        }
+    }
+
     fn encode_statement(&self, out: &mut Vec<u8>) {
         self.core.encode(out);
         self.projection.encode(out);

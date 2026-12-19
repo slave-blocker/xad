@@ -5,6 +5,8 @@ mod compact;
 mod pools;
 mod replay;
 mod storage;
+mod trail;
+pub use trail::{Spend, SpendPool, TrailReport};
 
 use crate::amount::DecimalScale;
 use crate::block::{Block, SignedMaster, Slave};
@@ -44,6 +46,7 @@ pub struct Ledger {
     // Canonical IDs, including sealed boundary IDs, survive slave pruning.
     positions: HashMap<Hash, u64>,
     pools: PoolLedger,
+    trail: trail::Trail,
     window: u64,
     images: BTreeMap<Compressed, u64>,
     keys: BTreeMap<Compressed, u64>,
@@ -75,6 +78,7 @@ impl Ledger {
             entries: VecDeque::new(),
             positions: HashMap::new(),
             pools: PoolLedger::default(),
+            trail: trail::Trail::default(),
             window: HISTORY_LIMIT,
             images: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -215,7 +219,8 @@ impl Ledger {
     }
 
     pub fn validate_transaction(&self, tx: &Transaction) -> Result<()> {
-        tx.verify(self).map(|_| ())
+        tx.verify(self)?;
+        self.check_payment_trail([tx])
     }
 
     pub(crate) fn append(
@@ -253,7 +258,9 @@ impl Ledger {
             .ok_or(Error("work overflow"))?;
         block.verify(self.tip, difficulty, verifier)?;
         let effects = stored.effects(self)?;
+        let trail = self.trail.prepare(&stored, &self.pools)?;
         self.pools.apply(&stored)?;
+        self.trail.commit(trail);
         let sample = Sample {
             timestamp: block.timestamp(),
             difficulty,
@@ -298,6 +305,7 @@ impl Ledger {
 
     fn truncate(&mut self) {
         let cut = self.height - RETAIN;
+        self.trail.expire(cut);
         let mut boundary = self.pending.take().expect("cut has an earlier boundary");
         let mut witnesses = BTreeMap::new();
         for id in self

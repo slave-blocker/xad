@@ -301,9 +301,12 @@ impl Ledger {
             .retained
             .as_ref()
             .map_or_else(Default::default, |b| b.pools.clone());
+        self.trail = super::trail::Trail::default();
         for entry in &self.entries {
             self.history.record(entry.sample);
+            let trail = self.trail.prepare(&entry.block, &self.pools)?;
             self.pools.apply(&entry.block)?;
+            self.trail.commit(trail);
         }
         self.keys.retain(|_, h| *h <= height);
         self.images.retain(|_, h| *h <= height);

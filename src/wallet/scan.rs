@@ -81,6 +81,7 @@ impl Wallet {
     pub fn scan_report(&self, chain: &Ledger) -> Result<ScanReport> {
         chain.audit_supply()?;
         let mut seen = Observations::default();
+        let mut held = BTreeMap::new();
         let mut report = ScanReport {
             pruned_masters: chain
                 .masters()
@@ -92,6 +93,9 @@ impl Wallet {
             let Some((amount, spent)) = self.observed_output(chain, id, output) else {
                 continue;
             };
+            if spent.is_none() {
+                held.insert(id, amount);
+            }
             if let Some(at) = spent.filter(|_| output.terms().is_none()) {
                 *report.ordinary_spends.entry(at).or_default() += 1;
             }
@@ -101,6 +105,11 @@ impl Wallet {
         }
         if report.warning.is_none() {
             report.warning = seen.check(chain)?;
+        }
+        if report.warning.is_none()
+            && let Err((height, issue)) = chain.review_trail(&held, &seen.receipts)
+        {
+            report.warning = warning(height, issue.0);
         }
         Ok(report)
     }

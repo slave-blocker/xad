@@ -162,6 +162,9 @@ Each node chooses how many recent slave bodies to store.
 Local pruning leaves consensus expiry unchanged. See [packing](src/block/packing.rs)
 and [ledger storage](src/ledger/storage.rs).
 
+Older snapshots with pruned payment bodies lack the records needed to
+replay the funding checks. Rebuild those snapshots from full blocks.
+
 ### When outputs expire
 
 Each strand counts a month as 21,600 master blocks. At the first cut it
@@ -211,6 +214,11 @@ XAD uses commitments to hide individual payment amounts while publishing
 from the previous period](src/transaction/expiry.rs). Anyone can verify
 these public amounts.
 
+Suppose Alice uses a single previous-period input worth 10 XAD and pays
+a public fee of 0.1 XAD. With one output, anyone can infer its encrypted
+amount of 9.9 XAD. With a payment and a change output, those figures alone
+reveal only their combined value. This inference requires no polynomial check.
+
 Once enough history exists, the [wallet](src/select.rs) selects each of the
 16 ring members from a different month. The real input stays hidden only
 if multiple candidates remain plausible given the public amounts and the
@@ -234,22 +242,32 @@ assumptions, the consensus rules and their correct implementation.
 The [public pools](src/ledger/pools.rs) could still balance while confidential
 claims exceed the value available to pay them. This is **hidden inflation**.
 
-The [wallet scanner](src/wallet/scan.rs) can still flag some contradictions
-by comparing its own receipts with public issuance, reward maturity and
-available backing. For example, if three payments could only be funded by
-spending the same reward three times, a wallet with the relevant payment
-records can flag the inconsistency.
+The node checks the [funding trail](src/ledger/trail/mod.rs) across retained
+masters. It rejects payments when the rings cannot supply distinct inputs
+or the possible sources cannot cover the public withdrawals. For example,
+if a single input can supply only 20 or 30 atoms, a previous-period debit
+of exactly 25 atoms is impossible. The [polynomial checks](src/ledger/trail/support.rs)
+find gaps like this using existing transaction fields.
 
-> **Detection is not guaranteed.** Each wallet sees only part of the payment
-> history. A clean scan cannot rule out hidden inflation, and there is no
-> established deadline by which a wallet must detect it. A warning alone
+The [wallet scanner](src/wallet/scan.rs) also checks its own receipts.
+Suppose two buyers each see 19.8 XAD and the only possible source holds
+26.4 XAD. Each buyer can account for their own receipt by assuming the
+other buyer got 6.6 XAD. Together the receipts exceed the backing by
+13.2 XAD, but neither buyer sees both amounts.
+
+> **Detection is not guaranteed.** A clean scan cannot rule out hidden
+> inflation. A discrepancy can remain undetected indefinitely if the
+> private receipts never lead to a visible contradiction. A warning alone
 > cannot establish the cause or identify who was responsible.
 
-The [console](src/app/mod.rs) runs these checks automatically for open wallets.
-Warnings do not change balances or affect which blocks a node accepts.
+The [console](src/app/mod.rs) runs the wallet checks automatically for open
+wallets. Private receipts and wallet warnings stay local. The node enforces
+the public checks even when no wallet is open.
 
 | Console command | What it checks |
 | --- | --- |
+| `trail 2` | Replays funding across retained payments on strand 2 and reports how often the calculation had to widen the range of possible totals. |
+| `spend-pool 2` | Shows how much backing could be spent in each period after allowing for funds that have yet to mature. |
 | `scan-for-scammers alice 2` | Reviews confirmed spending and payment backing for the open wallet `alice` on strand 2. |
 | `sale-bound 0 2 0.6XAD` | Bounds gross sales of at least 0.6 XAD to two independent buyers on strand 0, assuming one buyer per sale and a scan at every height. The total includes legitimate payments. |
 

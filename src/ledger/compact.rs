@@ -1,6 +1,7 @@
 //! Local storage of already validated blocks. Only full blocks can enter
 //! from the network. A compact record is also usable after a local restart
 //! when its exact bytes are authenticated by the node's separate pins.
+use super::trail::Transfer;
 use super::{Entry, Ledger};
 use crate::block::{Block, SLAVE_TARGET_BYTES, SignedMaster, Slave};
 use crate::codec::{Decode, Encode, Reader, put_list};
@@ -33,6 +34,8 @@ pub(super) struct Compact {
     settlements: Vec<Action>,
     // Only IDs that will require witnesses at the next consensus cut.
     references: Vec<OutputId>,
+    // Keep the public inputs and credits needed to rebuild the trail.
+    pub(super) trail: Arc<[Transfer]>,
 }
 
 impl Compact {
@@ -82,6 +85,7 @@ impl Compact {
             funding,
             settlements,
             references: references.into_iter().collect(),
+            trail: block.transactions().map(Transfer::project).collect(),
         }
     }
 
@@ -131,6 +135,7 @@ impl Encode for Compact {
         put_list(&self.funding, out);
         put_list(&self.settlements, out);
         put_list(&self.references, out);
+        put_list(&self.trail, out);
     }
 }
 
@@ -154,6 +159,16 @@ impl Decode for Compact {
         )?;
         let settlements = input.list(images)?;
         let references = input.list(images * RING_SIZE)?;
+        require(
+            input.remaining() != 0,
+            "missing local trail, restore full blocks",
+        )?;
+        let trail: Vec<Transfer> = input.list(master.payment_count())?;
+        require(
+            trail.len() == master.payment_count()
+                && trail.iter().map(Transfer::output_count).sum::<usize>() == outputs.len(),
+            "missing local payment",
+        )?;
         Ok(Self {
             master,
             coinbase,
@@ -163,6 +178,7 @@ impl Decode for Compact {
             funding,
             settlements,
             references,
+            trail: trail.into(),
         })
     }
 }
@@ -257,10 +273,11 @@ impl Stored {
 }
 
 impl Entry {
-    fn prune(&mut self) {
+    fn prune(&mut self, trail: &mut super::trail::Trail) {
         if let Stored::Full(block) = &self.block {
             if block.slave_count() > 1 {
                 self.block = Stored::Compact(Arc::new(Compact::project(block, self.sample.bytes)));
+                trail.release_body(&self.block);
             }
         }
     }
@@ -309,14 +326,14 @@ impl Ledger {
         self.window = heights;
         let old = self.entries.len().saturating_sub(heights as usize);
         for entry in self.entries.iter_mut().take(old) {
-            entry.prune();
+            entry.prune(&mut self.trail);
         }
         Ok(())
     }
 
     pub(super) fn prune_next(&mut self) {
         if let Some(i) = self.entries.len().checked_sub(self.window as usize + 1) {
-            self.entries[i].prune();
+            self.entries[i].prune(&mut self.trail);
         }
     }
 

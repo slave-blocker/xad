@@ -1,0 +1,335 @@
+//! Two necessary conditions on a fixed, ordered strand. Every input
+//! needs a distinct eligible output. Every observable withdrawal must
+//! have enough value upstream, even when several paths share an origin.
+//! Neither calculation reads a commitment, a proof or a private key.
+mod flow;
+mod integrity;
+mod network;
+mod records;
+mod spending;
+mod support;
+pub use spending::{Spend, SpendPool};
+
+use super::{Ledger, Stored};
+use crate::amount::DecimalScale;
+use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, previous_period};
+use crate::{Error, Result, require};
+use flow::Flow;
+use network::{Graph, Input, Origin, Vertex};
+pub(super) use records::Transfer;
+use records::{Bodies, Frame};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+/// Counts only. The hypothetical matches and routes stay inside validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrailReport {
+    pub masters: u64,
+    pub payments: u64,
+    pub inputs: u64,
+    pub fee_atoms: u128,
+    pub migrated_atoms: u128,
+    pub widened_payments: u64,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Trail {
+    frames: VecDeque<Arc<Frame>>,
+    assigned: BTreeMap<OutputId, Input>,
+    funding: Flow<Vertex>,
+}
+
+/// Failed blocks leave both graphs unchanged. Only changes to the
+/// candidate's alternating paths need to be held separately.
+pub(super) struct Changes {
+    frame: Frame,
+    assigned: BTreeMap<OutputId, Input>,
+    funding: Flow<Vertex>,
+}
+
+/// A spent receipt still fixes an amount at its creation height. Only
+/// an unspent receipt also removes a source from downstream uses.
+#[derive(Default)]
+struct Claims {
+    known: u64,
+    reserved: u64,
+    complete: bool,
+    unreserved: u8,
+}
+
+impl Claims {
+    fn for_payment(
+        height: u64,
+        first: u32,
+        end: u32,
+        held: &BTreeMap<OutputId, u64>,
+        receipts: &BTreeMap<OutputId, u64>,
+    ) -> Result<Self> {
+        let all = (end - first) as u8;
+        if receipts.is_empty() {
+            return Ok(Self {
+                unreserved: all,
+                ..Self::default()
+            });
+        }
+        let mut claims = Self {
+            unreserved: all,
+            ..Self::default()
+        };
+        let range = OutputId {
+            height,
+            index: first,
+        }..OutputId { height, index: end };
+        let mut count = 0;
+        for (id, &amount) in receipts.range(range) {
+            claims.known = claims
+                .known
+                .checked_add(amount)
+                .ok_or(Error("payment receipts overflow"))?;
+            if held.contains_key(id) {
+                claims.reserved += amount;
+                claims.unreserved -= 1;
+            }
+            count += 1;
+        }
+        claims.complete = count == all;
+        Ok(claims)
+    }
+}
+
+fn prior_units(moved: u64, scale: DecimalScale) -> Result<u64> {
+    let ratio = scale.ratio();
+    let product = u128::from(moved) * u128::from(ratio.before);
+    let minimum = product.div_ceil(u128::from(ratio.kept));
+    u64::try_from(minimum).map_err(|_| Error("migration exceeds nominal funding"))
+}
+
+impl Trail {
+    pub fn prepare(&self, stored: &Stored, pools: &super::PoolLedger) -> Result<Changes> {
+        self.check_frame(Frame::read(stored)?, pools)
+    }
+
+    fn check_frame(&self, frame: Frame, pools: &super::PoolLedger) -> Result<Changes> {
+        let pool = self.spend_pool(frame.height, pools)?;
+        let changes = self.stage(frame, pools.scale(pool.next_height), &BTreeMap::new())?;
+        pool.check(changes.frame.debit)?;
+        Ok(changes)
+    }
+
+    fn stage(
+        &self,
+        frame: Frame,
+        scale: DecimalScale,
+        held: &BTreeMap<OutputId, u64>,
+    ) -> Result<Changes> {
+        self.stage_observed(frame, scale, held, held)
+    }
+
+    fn fit_inputs(
+        &self,
+        graph: &Graph<'_>,
+        payment: Origin,
+        lower: &[u64],
+        assigned: &mut BTreeMap<OutputId, Input>,
+        funding: &mut Flow<Vertex>,
+    ) -> Result<()> {
+        for (index, &amount) in lower.iter().enumerate() {
+            let input = Input {
+                payment,
+                index: index as u8,
+            };
+            let changes = crate::matching::augment(
+                input,
+                |id| {
+                    assigned
+                        .get(&id)
+                        .or_else(|| self.assigned.get(&id))
+                        .copied()
+                },
+                |&row, visit| graph.funding_choices(row).for_each(visit),
+            )
+            .ok_or(Error("more inputs than distinct possible sources"))?;
+            assigned.extend(changes);
+            funding.require(&self.funding, graph, Vertex::Current(input), amount)?;
+        }
+        Ok(())
+    }
+
+    fn stage_observed(
+        &self,
+        mut frame: Frame,
+        scale: DecimalScale,
+        held: &BTreeMap<OutputId, u64>,
+        receipts: &BTreeMap<OutputId, u64>,
+    ) -> Result<Changes> {
+        let height = frame.height;
+        let mut assigned = BTreeMap::new();
+        let mut funding = Flow::default();
+        let mut first = FIRST_PAYMENT_INDEX;
+        for ordinal in 0..frame.groups.len() {
+            let payment = Origin::payment(height, ordinal);
+            let graph = Graph {
+                previous: &self.frames,
+                candidate: &frame,
+                scale,
+                held,
+                receipts,
+            };
+            let tx = frame.payment(ordinal);
+            let end = frame.groups[ordinal].end;
+            let claims = Claims::for_payment(height, first, end, held, receipts)?;
+            first = end;
+            let budget = graph.budget(payment, &claims)?;
+            self.fit_inputs(
+                &graph,
+                payment,
+                &budget.lower[..tx.count()],
+                &mut assigned,
+                &mut funding,
+            )?;
+
+            // All outputs from a payment can jointly draw at most its
+            // remaining limit. Its own fee and any held receipts have
+            // priority over all downstream uses of those same funds.
+            if tx.moved() > 0 && graph.includes(previous_period(height)) {
+                funding.require(
+                    &self.funding,
+                    &graph,
+                    Vertex::Withdraw(payment),
+                    prior_units(tx.moved(), scale)?,
+                )?;
+            }
+            funding.require(
+                &self.funding,
+                &graph,
+                Vertex::Pay(payment),
+                budget.additional,
+            )?;
+            let minimum = claims
+                .reserved
+                .checked_add(budget.prepaid)
+                .ok_or(Error("payment minimum overflow"))?;
+            frame.debit.include(tx.moved(), tx.fee(), minimum)?;
+            let group = &mut frame.groups[ordinal];
+            group.available = budget.available;
+            group.prepaid = budget.prepaid;
+            group.unreserved = claims.unreserved;
+            group.widened = budget.widened;
+            group.runs = budget.runs;
+        }
+        if frame.groups.len() > 1 {
+            let graph = Graph {
+                previous: &self.frames,
+                candidate: &frame,
+                scale,
+                held,
+                receipts,
+            };
+            frame.debit = graph.batch_debit()?;
+        }
+        Ok(Changes {
+            frame,
+            assigned,
+            funding,
+        })
+    }
+
+    pub fn commit(&mut self, changes: Changes) {
+        self.assigned.extend(changes.assigned);
+        self.funding.merge(changes.funding);
+        self.frames.push_back(Arc::new(changes.frame));
+    }
+
+    pub fn expire(&mut self, through: u64) {
+        while self
+            .frames
+            .front()
+            .is_some_and(|frame| frame.height <= through)
+        {
+            self.frames.pop_front();
+        }
+        // Keep every constraint made by a retained payment, including its
+        // old alternatives. An assignment of a subset is still feasible.
+        self.assigned.retain(|_, row| row.payment.height > through);
+        self.funding.retain(|v| v.period_end_or_later() > through);
+    }
+
+    pub fn release_body(&mut self, stored: &Stored) {
+        if let (Some(first), Some(record)) = (self.frames.front(), stored.compact()) {
+            let index = (stored.master().height() - first.height) as usize;
+            Arc::make_mut(&mut self.frames[index]).bodies = Bodies::Local(record.trail.clone());
+        }
+    }
+}
+
+impl Ledger {
+    /// Also used before relay and before returning a completed template.
+    /// All changes stay private to this check until a block is confirmed.
+    pub(crate) fn check_payment_trail<'a>(
+        &self,
+        txs: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
+    ) -> Result<()> {
+        let frame = Frame::pending(self.height() + 1, txs)?;
+        self.trail.check_frame(frame, &self.pools).map(|_| ())
+    }
+
+    /// Replay the public integer trails without consulting cached choices.
+    pub fn audit_trail(&self) -> Result<TrailReport> {
+        self.review_trail(&BTreeMap::new(), &BTreeMap::new())
+            .map_err(|(_, error)| error)
+    }
+
+    /// Wallet obligations never enter a peer message or a block. In a
+    /// wallet review each held receipt is unavailable to all other spends.
+    pub(crate) fn review_trail(
+        &self,
+        held: &BTreeMap<OutputId, u64>,
+        receipts: &BTreeMap<OutputId, u64>,
+    ) -> std::result::Result<TrailReport, (u64, Error)> {
+        let mut trail = Trail::default();
+        let mut report = TrailReport::default();
+        let mut pools = self
+            .retained
+            .as_ref()
+            .map_or_else(Default::default, |b| b.pools.clone());
+        for entry in &self.entries {
+            let block = &entry.block;
+            let height = block.master().height();
+            let scale = pools.scale(height);
+            let frame = Frame::read(block).map_err(|e| (height, e))?;
+            report.masters += 1;
+            report.payments += frame.groups.len() as u64;
+            for ordinal in 0..frame.groups.len() {
+                let tx = frame.payment(ordinal);
+                report.inputs += tx.count() as u64;
+                report.fee_atoms += u128::from(tx.fee());
+                report.migrated_atoms += u128::from(tx.moved());
+            }
+            let changes = trail
+                .stage_observed(frame, scale, held, receipts)
+                .map_err(|e| (height, e))?;
+            trail
+                .spend_pool(height, &pools)
+                .and_then(|pool| pool.check(changes.frame.debit))
+                .map_err(|e| (height, e))?;
+            pools.apply(block).map_err(|e| (height, e))?;
+            report.widened_payments +=
+                changes.frame.groups.iter().filter(|g| g.widened).count() as u64;
+            trail.commit(changes);
+        }
+        require(
+            trail.assigned.len() as u64 == report.inputs,
+            "payment trail count mismatch",
+        )
+        .map_err(|e| (self.height, e))?;
+        require(pools == self.pools, "public pool replay mismatch")
+            .map_err(|e| (self.height, e))?;
+        if held.is_empty() && receipts.is_empty() {
+            self.trail
+                .check_replay(&trail)
+                .map_err(|e| (self.height, e))?;
+        }
+        self.check_supply().map_err(|e| (self.height, e))?;
+        Ok(report)
+    }
+}

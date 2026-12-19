@@ -77,6 +77,8 @@ pub const HELP: &str = "XAD isolated development console
   status                             Show all eight strands
   scale STRAND [HEIGHT]              Show cutoff epoch, next cut and issuance reserve
   supply STRAND                      Replay public pools and show issuance, remaining and losses
+  trail STRAND                       Check distinct sources and shared funding on retained payments
+  spend-pool STRAND                  Show spend ceilings and minimum timed holds
   pool STRAND HEIGHT                 Show a pool and its source deductions
   node new ID | node use ID          Create or select a local node
   connect ID [RTT_MS] | disconnect ID  Manage a simulated direct link
@@ -258,6 +260,47 @@ impl Console {
                     scale.format_xad(xad::amount::RESERVE.into()),
                     scale.format_xad(xad::protocol::subsidy(height).into())
                 );
+            }
+            ["trail", s] => {
+                let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
+                let report = ledger.audit_trail()?;
+                println!(
+                    "Height {}   checked {} masters   {} payments   {} inputs   {} fee atoms   {} migrated atoms",
+                    ledger.height(),
+                    report.masters,
+                    report.payments,
+                    report.inputs,
+                    report.fee_atoms,
+                    report.migrated_atoms,
+                );
+                println!(
+                    "{} payments needed wider bounds. Separate private receipts can still disagree.",
+                    report.widened_payments
+                );
+            }
+            ["spend-pool", s] => {
+                let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
+                let pool = ledger.spend_pool()?;
+                let xad = |n: u64| ledger.next_scale().format_xad(n.into());
+                println!(
+                    "Before height {}   backing {}   locked rewards {}   locked payments at least {}",
+                    pool.next_height,
+                    xad(pool.backing),
+                    xad(pool.locked_rewards),
+                    xad(pool.locked_payments_minimum)
+                );
+                println!(
+                    "Previous spend ceiling {}   current spend ceiling {}",
+                    xad(pool.previous_ceiling),
+                    xad(pool.current_ceiling)
+                );
+                if let Some(debit) = ledger.spend_debit(ledger.height()) {
+                    println!(
+                        "Last master moved {} from previous and at least {} from current, before any cut.",
+                        xad(debit.previous),
+                        xad(debit.current_minimum)
+                    );
+                }
             }
             ["supply", s] => {
                 let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
@@ -527,6 +570,10 @@ impl Console {
                     scale.format_xad(value.spendable),
                     value.total * scale.atoms_per_unit() as u128,
                     scale.format_xad(value.total)
+                );
+                println!(
+                    "Up to {} in one payment before fees, using confirmed outputs.",
+                    scale.format_xad(value.one_payment)
                 );
             }
             ["coins", name, s] => {

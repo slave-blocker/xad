@@ -81,6 +81,7 @@ impl Pool {
         )?;
         require(bytes <= chain.weight_limit(), "transaction too heavy")?;
         let effects = tx.verify(chain)?;
+        chain.check_payment_trail([tx.as_ref()])?;
         self.effects.merge(effects)?;
         self.bytes += bytes;
         self.entries.insert(
@@ -354,6 +355,7 @@ impl Node {
             }
         }
         let block = Block::assemble(solution, timestamp, miner.address, packing, &mut OsRng)?;
+        chain.check_payment_trail(block.transactions())?;
         require(
             block.bytes().len() <= chain.weight_limit(),
             "assembled block exceeds weight",
