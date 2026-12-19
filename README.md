@@ -20,7 +20,7 @@ no network sockets.
 
 ## 🥷 Payments and privacy
 
-- 💍 **Rings of 16** put each real input alongside 15 decoys. Once enough history exists, each member comes from a different month.
+- 💍 **Rings of 16** put each real input alongside 15 decoys. [How well the ring hides the real input](#ring-privacy) depends on transaction activity, overlap between rings and the amounts visible on the ledger.
 - 📨 **Send once and disconnect.** The wallet signs locally. After relay, a miner can include the payment without another message from the sender.
 - 🌱 **Dandelion++ relay** simulates a private forwarding phase followed by public diffusion.
 - 🔁 **Cross-strand atomic swaps** let two wallets exchange funds with separate refund deadlines on each strand.
@@ -199,6 +199,23 @@ XAD is experimental and unaudited. It uses [Curve41417](src/crypto/curve.rs),
 an Edwards curve over the prime field of order 2⁴¹⁴ − 17. The 414-bit field
 size describes the arithmetic. It does not establish a security level for XAD.
 
+### Ring privacy
+
+XAD uses commitments to hide individual payment amounts while publishing
+[pool balances](src/ledger/pools.rs) and each transaction’s [input subtotal
+from the previous period](src/transaction/expiry.rs). Anyone can verify
+these public amounts.
+
+Once enough history exists, the [wallet](src/select.rs) selects each of the
+16 ring members from a different month. The real input stays hidden only
+if multiple candidates remain plausible given the public amounts and the
+other transactions on the ledger.
+
+When different transactions reference some of the same outputs, their
+rings overlap. Transaction volume and overlap alone cannot guarantee
+privacy. Even a previous-period subtotal of zero can leave only one
+plausible input.
+
 ### What transaction validation assumes
 
 An amount commitment hides a value while binding the sender to that value.
@@ -230,6 +247,11 @@ Warnings do not change balances or affect which blocks a node accepts.
 | --- | --- |
 | `scan-for-scammers alice 2` | Reviews confirmed spending and payment backing for the open wallet `alice` on strand 2. |
 | `sale-bound 0 2 0.6XAD` | Bounds gross sales of at least 0.6 XAD to two independent buyers on strand 0, assuming one buyer per sale and a scan at every height. The total includes legitimate payments. |
+
+## A note from the creator
+
+> The creator of this repo used a prompt box to purify its input from all
+> profanities, and will never ever code another line himself.
 
 ## Monero donations
 
