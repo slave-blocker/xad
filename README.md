@@ -1,5 +1,10 @@
 # XAD — yacc (yet another crypto currency)
 
+## A note from the creator
+
+> The creator of this repo used a prompt box to purify its input from all
+> profanities, and will never ever code another line himself.
+
 **Eight proof-of-work strands. One wallet. A local network you can run in a single process.**
 
 XAD is an experimental cryptocurrency written in Rust. Each strand keeps its
@@ -247,11 +252,6 @@ Warnings do not change balances or affect which blocks a node accepts.
 | --- | --- |
 | `scan-for-scammers alice 2` | Reviews confirmed spending and payment backing for the open wallet `alice` on strand 2. |
 | `sale-bound 0 2 0.6XAD` | Bounds gross sales of at least 0.6 XAD to two independent buyers on strand 0, assuming one buyer per sale and a scan at every height. The total includes legitimate payments. |
-
-## A note from the creator
-
-> The creator of this repo used a prompt box to purify its input from all
-> profanities, and will never ever code another line himself.
 
 ## Monero donations
 
