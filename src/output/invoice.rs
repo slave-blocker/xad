@@ -117,3 +117,40 @@ impl InvoiceOutput {
         })
     }
 }
+
+// Keep the normal in-memory delivery for wallet scans and pinned compact
+// records. The transaction wire needs only the authenticated amount and
+// the key derivation nonce. The encrypted mask and repeated scale disappear.
+impl Output {
+    pub(crate) fn from_invoice(
+        delivery: InvoiceOutput,
+        nonce: Hash,
+        scale: DecimalScale,
+        amount: u64,
+        mask: Scalar,
+    ) -> Self {
+        let mut ciphertext = [0; 76];
+        ciphertext[..24].copy_from_slice(&delivery.ciphertext);
+        Self {
+            scale,
+            value: delivery.value,
+            recipient: Delivery {
+                key: delivery.destination,
+                ephemeral: delivery.ephemeral,
+                ciphertext,
+            },
+            lock: None,
+            invoice: Some(nonce),
+            binding: Some(Box::new(Binding::opening(amount, mask))),
+        }
+    }
+
+    pub(super) fn invoice_delivery(&self) -> InvoiceOutput {
+        InvoiceOutput {
+            value: self.value,
+            destination: self.recipient.key,
+            ephemeral: self.recipient.ephemeral,
+            ciphertext: self.recipient.ciphertext[..24].try_into().unwrap(),
+        }
+    }
+}

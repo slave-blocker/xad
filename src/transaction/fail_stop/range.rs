@@ -88,9 +88,41 @@ impl PackedRange {
         masks: Pair,
         rng: &mut impl CryptoRngCore,
     ) -> Self {
+        let r = Zeroizing::new([scalar(rng), scalar(rng)]);
+        Self::with_masks(setup, domain, value, *r, masks, rng)
+    }
+
+    // The complement polynomial carries the same value in the smaller
+    // source group. Its mask has the opposite sign after subtraction.
+    pub(super) fn prove_left(
+        setup: &RangeSetup,
+        domain: Domain,
+        value: u64,
+        masks: Pair,
+        rng: &mut impl CryptoRngCore,
+    ) -> Self {
+        let other = Zeroizing::new([scalar(rng), scalar(rng)]);
+        Self::with_masks(setup, domain, value, masks.map(|m| -m), *other, rng)
+    }
+
+    pub(super) fn left_amount(&self, limit: u64) -> [G1; 2] {
+        let (degree, _) = self.domain.degrees();
+        [
+            G1::generator() - self.left.masked[degree],
+            G1::generator() * Fr::from(limit - self.domain.offset()) - self.left.masked[degree - 1],
+        ]
+    }
+
+    fn with_masks(
+        setup: &RangeSetup,
+        domain: Domain,
+        value: u64,
+        r: Pair,
+        masks: Pair,
+        rng: &mut impl CryptoRngCore,
+    ) -> Self {
         let (large, small) = domain.degrees();
         let (f, g) = domain.split(value);
-        let r = Zeroizing::new([scalar(rng), scalar(rng)]);
         let t: Zeroizing<Blinding> = Zeroizing::new(std::array::from_fn(|_| {
             std::array::from_fn(|_| [scalar(rng), scalar(rng)])
         }));
@@ -100,8 +132,8 @@ impl PackedRange {
         }));
         Self {
             domain,
-            left: Side::prove(&setup.left.suffix(large), &f, *r, masks, &w),
-            right: Side::prove(&setup.right.suffix(small), &g, masks, *r, &t),
+            left: Side::prove(&setup.left.suffix(large), &f, r, masks, &w),
+            right: Side::prove(&setup.right.suffix(small), &g, masks, r, &t),
         }
     }
 

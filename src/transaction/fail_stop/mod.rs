@@ -1,5 +1,5 @@
-//! Opt-in lab for fail-stop receipts and ring funding. No network or node
-//! accepts this format. See the accompanying README before using it.
+//! The lab Envelope remains isolated. The node only uses the detached
+//! funding module with ordinary XAD transactions. See FUNDING.md.
 use super::*;
 use crate::output::invoice::InvoiceOutput;
 use crate::protocol::MINER_SHARE;
@@ -18,6 +18,7 @@ mod body;
 mod book;
 mod evidence;
 mod factors;
+pub mod funding;
 mod invoice;
 mod linear;
 mod range;

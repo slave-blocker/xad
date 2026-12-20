@@ -27,10 +27,10 @@ pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
 mod expiry;
 use expiry::Projection;
 
-#[cfg(feature = "experimental-fail-stop")]
 pub mod fail_stop;
+pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 5;
 
 pub(crate) trait View {
     fn strand(&self) -> Strand;
@@ -238,7 +238,7 @@ struct Core {
     inputs: Vec<Input>,
     outputs: Vec<Output>,
     range: RangeProof,
-    // Keep the random transcript point in the version 3 wire format.
+    // A detached funding proof can occupy this transcript nonce.
     nonce: Point,
 }
 
@@ -256,7 +256,8 @@ impl Encode for Transaction {
 
 impl Decode for Transaction {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        require(u8::decode(input)? == VERSION, "unknown transaction version")?;
+        let version = u8::decode(input)?;
+        require(version == VERSION, "unknown transaction version")?;
         let strand = Strand::decode(input)?;
         let fee = u64::decode(input)?;
         let scale = DecimalScale::decode(input)?;
@@ -265,12 +266,11 @@ impl Decode for Transaction {
         let inputs = (0..count)
             .map(|_| Input::read(input, scale))
             .collect::<Result<Vec<_>>>()?;
-        let outputs: Vec<Output> = input.list(MAX_OUTPUTS)?;
-        require(!outputs.is_empty(), "empty transaction")?;
-        require(
-            outputs.iter().all(|o| o.scale() == scale),
-            "mixed output scales",
-        )?;
+        let count = usize::from(u8::decode(input)?);
+        require((1..=MAX_OUTPUTS).contains(&count), "invalid output count")?;
+        let outputs = (0..count)
+            .map(|_| Output::read_payment(input, scale))
+            .collect::<Result<_>>()?;
         let nonce = Point::decode(input)?;
         require(u8::decode(input)? == 0, "unsupported projection tag")?;
         let range = RangeProof::decode(input)?;
@@ -343,7 +343,10 @@ impl Encode for Core {
         self.fee.encode(out);
         self.scale.encode(out);
         put_list(&self.inputs, out);
-        put_list(&self.outputs, out);
+        (self.outputs.len() as u8).encode(out);
+        for output in &self.outputs {
+            output.write_payment(out);
+        }
         self.nonce.encode(out);
         0u8.encode(out);
         self.range.encode(out);
@@ -439,6 +442,7 @@ impl Transaction {
             }
         }
         for output in &self.core.outputs {
+            require(output.binding.is_some(), "missing amount binding")?;
             changes.add_output(view, output)?;
         }
         Ok(changes)
@@ -601,13 +605,30 @@ pub(crate) fn build(
     payments.shuffle(rng);
     let mut openings = Zeroizing::new(Vec::with_capacity(payments.len() + 3 * spends.len()));
     let mut outputs = Vec::new();
-    let mut remaining = Scalar::ZERO;
     for payment in payments {
-        let mask = random(rng);
-        outputs.push(payment.seal(view.strand(), scale, mask, rng)?);
+        let (output, mask) = payment.seal(view.strand(), scale, rng)?;
+        outputs.push(output);
         openings.push((payment.amount, mask));
-        remaining += mask;
     }
+    let nonce = crate::crypto::curve::G * random(rng);
+    finish(view, spends, &rings, outputs, openings, nonce, fee, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    view: &impl View,
+    spends: &[Spend],
+    rings: &[References],
+    outputs: Vec<Output>,
+    mut openings: Zeroizing<Vec<(u64, Scalar)>>,
+    nonce: Point,
+    fee: u64,
+    rng: &mut impl CryptoRngCore,
+) -> Result<Transaction> {
+    let scale = view.next_scale();
+    let mut remaining = openings
+        .iter()
+        .fold(Scalar::ZERO, |sum, (_, mask)| sum + *mask);
     let mut inputs = Vec::new();
     let mut differences = Vec::with_capacity(spends.len());
     let pseudo_masks = remaining;
@@ -632,7 +653,7 @@ pub(crate) fn build(
         inputs,
         outputs,
         range,
-        nonce: crate::crypto::curve::G * random(rng),
+        nonce,
     };
     let projection = core.prove_projection(&debits, pseudo_masks, rng);
     let mut tx = Transaction {

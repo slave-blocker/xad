@@ -6,11 +6,11 @@ use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode};
 use crate::ledger::SegmentReport;
 use crate::node::templates::INTERVAL_MS;
-use crate::node::{Miner, Node, choice};
+use crate::node::{FundingMode, Miner, Node, choice};
 use crate::protocol::Strand;
 use crate::relay::{Direction, Dispatch, Inventory, Packet, Peer, Reputation};
 use crate::ticket::{RandomX, Solution, VerifyWork};
-use crate::transaction::Transaction;
+use crate::transaction::{FundingProof, Transaction};
 use crate::{Error, Result, require};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -79,6 +79,70 @@ impl Network {
         local.reputation(remote).ok_or(Error("missing observation"))
     }
 
+    /// Current capability advertised by the other end of a simulated link.
+    pub fn funding_mode(&self, local: Peer, remote: Peer) -> Result<FundingMode> {
+        require(
+            self.links.contains_key(&(local, remote)),
+            "unconnected peer",
+        )?;
+        FundingMode::from_bytes(&self.node(remote)?.funding_mode().bytes())
+    }
+
+    pub fn submit_funded(
+        &mut self,
+        origin: Peer,
+        tx: Transaction,
+        extra: FundingProof,
+    ) -> Result<()> {
+        let now = self.clock;
+        if let Some(message) = self.node_mut(origin)?.submit_funded(tx, extra, now)? {
+            self.deliver(VecDeque::from([(origin, message)]));
+        }
+        Ok(())
+    }
+
+    pub fn fetch_funding(
+        &mut self,
+        local: Peer,
+        remote: Peer,
+        strand: Strand,
+        height: u64,
+        id: crate::Hash,
+    ) -> Result<()> {
+        require(
+            self.funding_mode(local, remote)? != FundingMode::Off,
+            "peer funding disabled",
+        )?;
+        let proof = self
+            .node(remote)?
+            .confirmed_funding(strand, &id)
+            .ok_or(Error("missing funding proof"))?;
+        let proof = FundingProof::from_bytes(proof.as_bytes())?;
+        self.node_mut(local)?
+            .import_funding(strand, height, id, proof)
+    }
+
+    // Only accompany a payment already being dispatched along this link.
+    // No additional inventory or request reveals private stem transactions.
+    fn transfer_attachment(&mut self, origin: Peer, to: Peer, strand: Strand, id: crate::Hash) {
+        if !matches!(
+            self.funding_mode(origin, to),
+            Ok(FundingMode::Relay | FundingMode::Miner)
+        ) {
+            return;
+        }
+        let Some(extra) = self.nodes[&origin].attachment(strand, &id) else {
+            return;
+        };
+        if let Ok(proof) = FundingProof::from_bytes(extra.as_bytes()) {
+            let _ = self
+                .nodes
+                .get_mut(&to)
+                .unwrap()
+                .attach_pending(strand, id, proof);
+        }
+    }
+
     pub fn submit(&mut self, origin: Peer, tx: Transaction) -> Result<()> {
         let now = self.clock;
         if let Some(message) = self.node_mut(origin)?.submit(tx, now)? {
@@ -138,8 +202,16 @@ impl Network {
             let now = self.clock;
             // Nodes can disagree about an input after a fork. A remote
             // rejection never changes the sender's local consensus state.
-            if let Ok(receiver) = self.node_mut(to) {
-                if let Ok(Some(out)) = receiver.receive(origin, packet, now) {
+            let strand = packet.transaction.strand();
+            let id = packet.transaction.id();
+            if let Ok(out) = self
+                .nodes
+                .get_mut(&to)
+                .unwrap()
+                .receive(origin, packet, now)
+            {
+                self.transfer_attachment(origin, to, strand, id);
+                if let Some(out) = out {
                     queue.push_back((to, out));
                 }
             }

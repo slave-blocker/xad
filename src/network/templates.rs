@@ -128,7 +128,9 @@ impl Network {
             let packet = Packet::from_bytes(&bytes)?;
             let now = self.clock;
             // A conflict or full pool at the recipient is local to this ID.
-            let _ = self.node_mut(local)?.receive(remote, packet, now);
+            if self.node_mut(local)?.receive(remote, packet, now).is_ok() {
+                self.transfer_attachment(remote, local, strand, id);
+            }
         }
         Ok(())
     }

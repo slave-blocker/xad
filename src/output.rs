@@ -8,6 +8,7 @@ use crate::crypto::{
     hash,
 };
 use crate::protocol::{MINER_SHARE, SPEND_AGE, Strand, expiry};
+use crate::transaction::fail_stop::funding::Binding;
 use crate::{Error, Hash, Result, require};
 use chacha20poly1305::{
     XChaCha20Poly1305,
@@ -16,7 +17,6 @@ use chacha20poly1305::{
 use rand_core::CryptoRngCore;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-#[cfg(feature = "experimental-fail-stop")]
 pub(crate) mod invoice;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,15 @@ impl Account {
         Self {
             view: random(rng),
             spend: random(rng),
+        }
+    }
+
+    pub(crate) fn invoice_account(&self, nonce: Hash) -> Self {
+        let secret = Zeroizing::new(crate::crypto::curve::pack(self.spend));
+        let fields: &[&[u8]] = &[&secret[..], &nonce];
+        Self {
+            spend: challenge(b"funding/spend", fields),
+            view: challenge(b"funding/view", fields),
         }
     }
 
@@ -106,6 +115,7 @@ struct Secrets {
     offset: Zeroizing<Scalar>,
     cipher: XChaCha20Poly1305,
     nonce: [u8; 24],
+    mask: Zeroizing<Scalar>,
 }
 
 impl Secrets {
@@ -121,6 +131,7 @@ impl Secrets {
         nonce.copy_from_slice(&hash(b"note/nonce", fields)[..24]);
         Self {
             offset,
+            mask: Zeroizing::new(challenge(b"note/mask/v1", fields)),
             cipher,
             nonce,
         }
@@ -175,9 +186,11 @@ impl Delivery {
         role: Role,
         value: Point,
         scale: DecimalScale,
+        compact: bool,
     ) -> Option<Opening> {
         let keys = Secrets::derive(self.ephemeral * account.view, self.ephemeral, strand, role);
-        let mut bytes = Zeroizing::new(self.ciphertext.to_vec());
+        let length = if compact { 24 } else { 76 };
+        let mut bytes = Zeroizing::new(self.ciphertext[..length].to_vec());
         keys.cipher
             .decrypt_in_place(
                 (&keys.nonce).into(),
@@ -187,7 +200,11 @@ impl Delivery {
             .ok()?;
         let mut input = Reader::new(&bytes);
         let amount = u64::decode(&mut input).ok()?;
-        let mask = Scalar::decode(&mut input).ok()?;
+        let mask = if compact {
+            *keys.mask
+        } else {
+            Scalar::decode(&mut input).ok()?
+        };
         let secret = account.spend + *keys.offset;
         if G * secret != self.key || commitment(amount, mask) != value {
             return None;
@@ -228,6 +245,8 @@ pub struct Output {
     value: Point,
     recipient: Delivery,
     lock: Option<Box<(Terms, Delivery)>>,
+    pub(crate) invoice: Option<Hash>,
+    pub(crate) binding: Option<Box<Binding>>,
 }
 
 /// Only the public part of a ring statement. It contains neither encrypted
@@ -304,30 +323,82 @@ impl Payment {
         &self,
         strand: Strand,
         scale: DecimalScale,
-        mask: Scalar,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<Output> {
+    ) -> Result<(Output, Scalar)> {
+        let Some((terms, refund)) = self.swap else {
+            return self.compact(strand, scale, rng);
+        };
+        let mask = random(rng);
         let value = commitment(self.amount, mask);
         require(!value.is_identity(), "identity commitment")?;
-        let role = if self.swap.is_some() {
-            Role::Claim
-        } else {
-            Role::Ordinary
-        };
         let opening = (self.amount, mask);
-        let recipient = Delivery::seal(self.recipient, strand, role, scale, opening, value, rng)?;
-        let lock = if let Some((terms, refund)) = self.swap {
-            let back = Delivery::seal(refund, strand, Role::Refund, scale, opening, value, rng)?;
-            Some(Box::new((terms, back)))
-        } else {
-            None
-        };
-        Ok(Output {
+        let recipient = Delivery::seal(
+            self.recipient,
+            strand,
+            Role::Claim,
             scale,
+            opening,
             value,
-            recipient,
-            lock,
-        })
+            rng,
+        )?;
+        let back = Delivery::seal(refund, strand, Role::Refund, scale, opening, value, rng)?;
+        let lock = Some(Box::new((terms, back)));
+        Ok((
+            Output {
+                scale,
+                value,
+                recipient,
+                lock,
+                invoice: None,
+                binding: Some(Box::new(Binding::opening(self.amount, mask))),
+            },
+            mask,
+        ))
+    }
+
+    // Ordinary recipients can derive the mask from the shared secret.
+    // A swap still delivers the same randomly chosen mask to both parties.
+    fn compact(
+        &self,
+        strand: Strand,
+        scale: DecimalScale,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(Output, Scalar)> {
+        let r = Zeroizing::new(random(rng));
+        let ephemeral = G * *r;
+        let keys = Secrets::derive(self.recipient.view * *r, ephemeral, strand, Role::Ordinary);
+        let key = self.recipient.spend + G * *keys.offset;
+        let mask = *keys.mask;
+        let value = commitment(self.amount, mask);
+        require(
+            !key.is_identity() && !value.is_identity(),
+            "invalid payment destination or commitment",
+        )?;
+        let mut bytes = Zeroizing::new(self.amount.bytes());
+        keys.cipher
+            .encrypt_in_place(
+                (&keys.nonce).into(),
+                &Delivery::associated_data(value, scale),
+                &mut *bytes,
+            )
+            .map_err(|_| Error("opening encryption failed"))?;
+        let mut ciphertext = [0; 76];
+        ciphertext[..24].copy_from_slice(&bytes);
+        Ok((
+            Output {
+                scale,
+                value,
+                recipient: Delivery {
+                    key,
+                    ephemeral,
+                    ciphertext,
+                },
+                lock: None,
+                invoice: None,
+                binding: Some(Box::new(Binding::opening(self.amount, mask))),
+            },
+            mask,
+        ))
     }
 }
 
@@ -377,8 +448,30 @@ impl Output {
     }
 
     pub(crate) fn open(&self, account: &Account, strand: Strand, role: Role) -> Option<Opening> {
-        self.delivery(role)?
-            .open(account, strand, role, self.value, self.scale)
+        let opening = if let Some(nonce) = self.invoice {
+            if role != Role::Ordinary {
+                return None;
+            }
+            let child = account.invoice_account(nonce);
+            self.invoice_delivery().open(&child, strand, false).ok()?
+        } else {
+            self.delivery(role)?.open(
+                account,
+                strand,
+                role,
+                self.value,
+                self.scale,
+                self.binding.is_some() && self.lock.is_none(),
+            )?
+        };
+        match &self.binding {
+            Some(binding) if **binding != Binding::opening(opening.amount, opening.mask) => {
+                return None;
+            }
+            None if opening.mask != Scalar::ZERO => return None,
+            _ => {}
+        }
+        Some(opening)
     }
 
     pub(crate) fn reward(
@@ -404,12 +497,18 @@ impl Output {
             value,
             recipient,
             lock: None,
+            invoice: None,
+            binding: None,
         })
     }
 
     pub(crate) fn check_reward(&self, amount: u64) -> Result<()> {
         require(
-            self.lock.is_none() && amount > 0 && self.value == reward_value(amount),
+            self.lock.is_none()
+                && self.invoice.is_none()
+                && self.binding.is_none()
+                && amount > 0
+                && self.value == reward_value(amount),
             "incorrect miner reward",
         )
     }
@@ -430,16 +529,95 @@ impl Output {
     }
 }
 
+// A zero tag is reserved for public rewards. Their integer amount is
+// authenticated by the existing coinbase checks, so no extra pair is sent.
 impl Encode for Output {
     fn encode(&self, out: &mut Vec<u8>) {
         self.value.encode(out);
         self.recipient.encode(out);
         self.scale.encode(out);
-        u8::from(self.lock.is_some()).encode(out);
-        if let Some(lock) = &self.lock {
+        if self.binding.is_none() {
+            0u8.encode(out);
+            return;
+        }
+        self.write_details(out);
+    }
+}
+
+impl Output {
+    fn write_details(&self, out: &mut Vec<u8>) {
+        if let Some(nonce) = self.invoice {
+            6u8.encode(out);
+            nonce.encode(out);
+        } else if let Some(lock) = &self.lock {
+            5u8.encode(out);
             lock.0.encode(out);
             lock.1.encode(out);
+        } else {
+            4u8.encode(out);
         }
+        self.binding.as_ref().expect("private payment").encode(out);
+    }
+
+    pub(crate) fn write_payment(&self, out: &mut Vec<u8>) {
+        self.value.encode(out);
+        self.recipient.key.encode(out);
+        self.recipient.ephemeral.encode(out);
+        out.extend_from_slice(&self.recipient.ciphertext[..24]);
+        self.write_details(out);
+        if self.lock.is_some() {
+            out.extend_from_slice(&self.recipient.ciphertext[24..]);
+        }
+    }
+
+    pub(crate) fn read_payment(input: &mut Reader<'_>, scale: DecimalScale) -> Result<Self> {
+        let value = Point::decode(input)?;
+        let key = Point::decode(input)?;
+        let ephemeral = Point::decode(input)?;
+        let mut ciphertext = [0; 76];
+        ciphertext[..24].copy_from_slice(input.take(24)?);
+        let recipient = Delivery {
+            key,
+            ephemeral,
+            ciphertext,
+        };
+        let mut output = Self::read_details(input, value, recipient, scale)?;
+        require(output.binding.is_some(), "missing amount binding")?;
+        if output.lock.is_some() {
+            output.recipient.ciphertext[24..].copy_from_slice(input.take(52)?);
+        }
+        Ok(output)
+    }
+
+    fn read_details(
+        input: &mut Reader<'_>,
+        value: Point,
+        recipient: Delivery,
+        scale: DecimalScale,
+    ) -> Result<Self> {
+        let tag = u8::decode(input)?;
+        require(matches!(tag, 0 | 4..=6), "unsupported output format")?;
+        require(
+            !matches!(tag, 4 | 6) || recipient.ciphertext[24..] == [0; 52],
+            "invalid payment padding",
+        )?;
+        let invoice = (tag == 6).then(|| input.array()).transpose()?;
+        let lock = if tag == 5 {
+            Some(Box::new((Terms::decode(input)?, Delivery::decode(input)?)))
+        } else {
+            None
+        };
+        let binding = (tag != 0)
+            .then(|| Binding::decode(input).map(Box::new))
+            .transpose()?;
+        Ok(Self {
+            value,
+            recipient,
+            scale,
+            lock,
+            invoice,
+            binding,
+        })
     }
 }
 
@@ -448,18 +626,6 @@ impl Decode for Output {
         let value = Point::decode(input)?;
         let recipient = Delivery::decode(input)?;
         let scale = DecimalScale::decode(input)?;
-        let tag = u8::decode(input)?;
-        require(tag <= 1, "invalid output tag")?;
-        let lock = if tag & 1 == 1 {
-            Some(Box::new((Terms::decode(input)?, Delivery::decode(input)?)))
-        } else {
-            None
-        };
-        Ok(Self {
-            scale,
-            value,
-            recipient,
-            lock,
-        })
+        Self::read_details(input, value, recipient, scale)
     }
 }

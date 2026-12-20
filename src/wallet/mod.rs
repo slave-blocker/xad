@@ -1,5 +1,6 @@
 //! A wallet has one set of private keys, but separate balances, inputs,
 //! change and settlement transactions for each of the eight strands.
+mod funding;
 mod scan;
 pub use scan::{SaleBound, ScanReport, ScanWarning, sale_bound};
 pub mod swap;
@@ -222,9 +223,9 @@ impl Wallet {
         Ok((inputs.into_iter().map(|(coin, _)| coin).collect(), total))
     }
 
-    fn pay(&self, chain: &Ledger, payment: Payment, fee: u64) -> Result<Transaction> {
-        require(payment.amount != 0, "zero payment")?;
-        let needed = u128::from(payment.amount) + u128::from(fee);
+    fn payment_inputs(&self, chain: &Ledger, amount: u64, fee: u64) -> Result<(Vec<Spend>, u64)> {
+        require(amount != 0, "zero payment")?;
+        let needed = u128::from(amount) + u128::from(fee);
         // Try current funds first so paying need not publish an older input
         // subtotal. Fall back to the ordinary oldest-first selection.
         let boundary = crate::protocol::previous_period(chain.next_height());
@@ -236,9 +237,14 @@ impl Wallet {
             total >= needed,
             "insufficient mature funds in one transaction",
         )?;
+        let change = u64::try_from(total - needed).map_err(|_| Error("change overflow"))?;
+        Ok((inputs, change))
+    }
+
+    fn pay(&self, chain: &Ledger, payment: Payment, fee: u64) -> Result<Transaction> {
+        let (inputs, change) = self.payment_inputs(chain, payment.amount, fee)?;
         let mut payments = vec![payment];
-        if total > needed {
-            let change = u64::try_from(total - needed).map_err(|_| Error("change overflow"))?;
+        if change > 0 {
             payments.push(Payment::ordinary(self.address(), change));
         }
         transaction::build(

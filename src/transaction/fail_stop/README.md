@@ -1,6 +1,7 @@
 # Experimental fail-stop payments
 
-This is an isolated protocol experiment. It keeps XAD's Curve41417 CLSAG
+The [single-ledger funding attachment](FUNDING.md) reuses the algebra below.
+The rest of this page describes the separate original Book experiment. It keeps XAD's Curve41417 CLSAG
 signature with 16 members and a Bulletproofs+ check on every payment. A
 separate BLS12-381 proof binds the funding record to the full 52-byte image,
 a response and a value. The ordinary node rejects this wire format.

@@ -11,7 +11,7 @@ pub(super) enum Work {
     Loaded(Job),
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut result = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         write!(result, "{byte:02x}").expect("writing to a string");
@@ -19,7 +19,7 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
-fn decode(text: &str, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn decode(text: &str, limit: usize) -> Result<Vec<u8>> {
     let invalid = Error("invalid or oversized hexadecimal input");
     if text.len() > limit * 2
         || text.len() % 2 != 0

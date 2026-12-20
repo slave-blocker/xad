@@ -237,6 +237,37 @@ balance outputs and fees, verifies spend authorization and checks range
 proofs. Preventing unauthorized issuance depends on these cryptographic
 assumptions, the consensus rules and their correct implementation.
 
+### Optional proof for an individual payment
+
+A wallet can receive an ordinary payment with no proof and later spend it
+with a [detached conservation proof](src/transaction/fail_stop/FUNDING.md).
+No earlier attachments or special mining rewards are needed. All payments
+use the same ledger, CLSAG rings, public pools and spent-image index.
+
+The following console example assumes open wallets and mature funds on
+strand 0. The fee and amount are in atoms.
+
+```text
+funding relay
+funding
+pay-funded Alice Bob 0 600 1
+funded Bob 0
+```
+
+Use `pay` for an ordinary payment. The recipient can also generate a
+private offline invoice with `invoice Bob` and give its hex to Alice in
+place of the wallet name. Use `funding miner` for a miner advertising
+verification, or `funding off` to skip extras. After confirmation,
+`funded` lists receipts whose **creating payment** was locally checked.
+Those coins are included in the ordinary balance. Earlier payments remain
+outside the claim. Missing or invalid evidence does not establish inflation.
+
+**Development format change.** Every new private output carries a 96-byte
+amount binding. The shorter delivery format brings a one-input, one-output
+payment to 3,476 bytes, up 33 bytes. All nodes must understand version 5
+even when proof verification is off. Earlier experimental payment histories
+and invoices are incompatible. Keep old data separate.
+
 ### If amount commitments lose all binding
 
 The [public pools](src/ledger/pools.rs) could still balance while confidential

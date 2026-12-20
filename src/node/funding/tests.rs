@@ -1,0 +1,187 @@
+use super::*;
+use crate::{
+    block::Block, codec::Decode, network::Network, protocol::MINER_SHARE, ticket::test_solution,
+    transaction::FundingInvoice,
+};
+
+struct Work;
+impl VerifyWork for Work {
+    fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
+        [0; 32]
+    }
+}
+
+fn accept(node: &mut Node, block: &Block) {
+    node.accept_with(
+        Block::from_bytes(&block.bytes()).unwrap(),
+        &mut Work,
+        block.timestamp(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn one_chain_optional_attachment_and_respend() {
+    let s = Strand::new(0).unwrap();
+    let mut node = Node::new();
+    let owner = Wallet::new();
+    let buyer = Wallet::new();
+    assert_eq!(node.funding_mode(), FundingMode::Off);
+    assert!(owner.funded_coins(&node, s).is_err());
+
+    for height in 1..=60 {
+        let block = node
+            .assemble(test_solution(node.tips()), height * 120, &owner)
+            .unwrap();
+        accept(&mut node, &block);
+    }
+    node.set_funding_mode(FundingMode::Relay);
+    let mut peer = Node::with_history(node.history.clone());
+    peer.set_funding_mode(FundingMode::Miner);
+    let ordinary = Node::with_history(node.history.clone());
+    let mut network = Network::default();
+    network.add(0, node).unwrap();
+    network.add(1, peer).unwrap();
+    network.add(2, ordinary).unwrap();
+    network.connect(0, 1).unwrap();
+    network.connect(2, 0).unwrap();
+    assert_eq!(network.funding_mode(0, 1).unwrap(), FundingMode::Miner);
+    assert_eq!(network.funding_mode(0, 2).unwrap(), FundingMode::Off);
+    let node = network.node(0).unwrap();
+    let invoice = buyer.funding_invoice().bytes();
+    assert_eq!(invoice.len(), 136);
+    let invoice = FundingInvoice::from_bytes(&invoice).unwrap();
+    assert_eq!(owner.funded_coins(node, s).unwrap().len(), 0);
+    assert!(
+        owner
+            .send_funded(node, s, invoice.clone(), 16 * MINER_SHARE + 1, 0)
+            .is_err()
+    );
+    let (multi, extra) = owner
+        .send_with_proof(node.ledger(s), buyer.address(), MINER_SHARE + 1, 3)
+        .unwrap();
+    assert_eq!(multi.images().count(), 2);
+    node.check_funding(&multi, &extra).unwrap();
+    let (tx, proof) = owner
+        .send_funded(node, s, invoice, MINER_SHARE - 101, 1)
+        .unwrap();
+    let id = tx.id();
+    println!("split {} + {}", tx.bytes().len(), proof.as_bytes().len());
+    assert_eq!(tx.bytes().len(), 3889);
+    assert_eq!(proof.as_bytes().len(), 15071);
+    let mut bad = proof.as_bytes().to_vec();
+    bad[0] ^= 1;
+    let bad = FundingProof::from_bytes(&bad).unwrap();
+    assert!(node.check_funding(&tx, &bad).is_err());
+    assert!(network.node(2).unwrap().check_funding(&tx, &proof).is_err());
+    assert!(
+        network
+            .node(2)
+            .unwrap()
+            .ledger(s)
+            .validate_transaction(&tx)
+            .is_ok()
+    );
+    network.submit_funded(0, tx.clone(), proof.clone()).unwrap();
+    network.tick(600_000).unwrap();
+    let miner = network.node(1).unwrap();
+    assert!(miner.attachment(s, &id).is_some());
+    assert!(network.node(2).unwrap().attachment(s, &id).is_none());
+    let block = miner
+        .assemble(test_solution(miner.tips()), 61 * 120, &owner)
+        .unwrap();
+    assert_eq!(block.fees().unwrap(), 1);
+    assert!(block.coinbase().outputs()[0].binding.is_none());
+    network.node_mut(1).unwrap().set_slave_window(s, 0).unwrap();
+    for peer in 0..=2 {
+        accept(network.node_mut(peer).unwrap(), &block);
+    }
+    let node = network.node(0).unwrap();
+    assert!(network.node(1).unwrap().confirmed_funding(s, &id).is_some());
+    assert_eq!(node.tips(), network.node(2).unwrap().tips());
+    assert!(node.confirmed_funding(s, &id).is_some());
+    assert!(node.ledger(s).validate_transaction(&tx).is_err());
+    assert_eq!(
+        buyer.funded_coins(node, s).unwrap()[0].amount,
+        MINER_SHARE - 101
+    );
+    assert_eq!(
+        owner
+            .funded_coins(node, s)
+            .unwrap()
+            .iter()
+            .map(|c| c.amount)
+            .sum::<u64>(),
+        100
+    );
+    let late = network.node_mut(2).unwrap();
+    late.set_funding_mode(FundingMode::Relay);
+    assert!(buyer.funded_coins(late, s).unwrap().is_empty());
+    assert_eq!(
+        buyer.balance(late.ledger(s)).unwrap().total,
+        u128::from(MINER_SHARE - 101)
+    );
+    assert!(late.import_funding(s, 61, id, bad).is_err());
+    assert!(buyer.funded_coins(late, s).unwrap().is_empty());
+    network.fetch_funding(2, 0, s, 61, id).unwrap();
+    let node = network.node_mut(2).unwrap();
+    node.set_slave_window(s, 0).unwrap();
+    assert_eq!(buyer.funded_coins(node, s).unwrap().len(), 1);
+    // A completely ordinary incoming payment, with proof checking off.
+    node.set_funding_mode(FundingMode::Off);
+    let alice = Wallet::new();
+    let plain = owner.send(node.ledger(s), alice.address(), 500, 0).unwrap();
+    let ordinary_id = plain.id();
+    node.submit(plain, 0).unwrap();
+    node.tick(u64::MAX / 2);
+    for height in 62..=71 {
+        let block = node
+            .assemble(test_solution(node.tips()), height * 120, &owner)
+            .unwrap();
+        accept(node, &block);
+    }
+    assert!(node.confirmed_funding(s, &ordinary_id).is_none());
+    assert_eq!(alice.balance(node.ledger(s)).unwrap().spendable, 500);
+    let (tx, extra) = alice
+        .send_with_proof(node.ledger(s), owner.address(), 500, 0)
+        .unwrap();
+    println!("transfer {} + {}", tx.bytes().len(), extra.as_bytes().len());
+    assert_eq!(tx.bytes().len(), 3476);
+    assert_eq!(extra.as_bytes().len(), 21455);
+    node.set_funding_mode(FundingMode::Relay);
+    assert!(alice.funded_coins(node, s).unwrap().is_empty());
+    assert!(buyer.funded_coins(node, s).unwrap().is_empty());
+    node.check_funding(&tx, &extra).unwrap();
+    assert!(node.check_funding(&tx, &proof).is_err());
+    let ordinary = alice.send(node.ledger(s), buyer.address(), 499, 1).unwrap();
+    node.submit_funded(tx, extra, 0).unwrap();
+    assert!(node.submit(ordinary, 0).is_err());
+}
+
+#[test]
+fn keep_new_cutoff_receipts_and_forget_detached_receipts() {
+    use crate::protocol::{HISTORY_LIMIT, RETAIN};
+    let mut cache = FundingCache::default();
+    let proof = FundingProof::from_bytes(&[1]).unwrap();
+    for (id, h) in [(0, RETAIN), (1, RETAIN + 1), (2, HISTORY_LIMIT)] {
+        cache.confirmed.insert([id; 32], (h, proof.clone()));
+    }
+    cache.retain_history(HISTORY_LIMIT, HISTORY_LIMIT - 1, false);
+    assert!(!cache.confirmed.contains_key(&[0; 32]));
+    assert!(cache.confirmed.contains_key(&[1; 32]));
+    assert!(cache.confirmed.contains_key(&[2; 32]));
+    cache.retain_history(HISTORY_LIMIT + 1, HISTORY_LIMIT - 1, true);
+    assert!(cache.confirmed.contains_key(&[1; 32]));
+    assert!(!cache.confirmed.contains_key(&[2; 32]));
+}
+
+#[test]
+fn capability_and_blob_limits() {
+    for mode in [FundingMode::Off, FundingMode::Relay, FundingMode::Miner] {
+        assert_eq!(FundingMode::from_bytes(&mode.bytes()), Ok(mode));
+    }
+    assert!(FundingMode::from_bytes(&[2]).is_err());
+    assert!(FundingMode::from_bytes(&[1, 3]).is_err());
+    assert!(FundingProof::from_bytes(&[]).is_err());
+    assert!(FundingProof::from_bytes(&vec![0; 1_100_001]).is_err());
+}

@@ -5,16 +5,16 @@ use files::Unlocked;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use xad::amount::DecimalScale;
-use xad::codec::Encode;
+use xad::codec::{Decode, Encode};
 use xad::ledger::Ledger;
 use xad::network::Network;
-use xad::node::Node;
+use xad::node::{FundingMode, Node};
 use xad::protocol::{
     ATOMS_PER_XAD, BLOCKS_PER_MONTH, HISTORY_LIMIT, RETAIN, Strand, first_retained,
 };
 use xad::relay::Peer;
 use xad::ticket::RandomX;
-use xad::transaction::Transaction;
+use xad::transaction::{FundingInvoice, Transaction};
 use xad::wallet::{
     SaleBound, Wallet, sale_bound,
     swap::{Leg, Offer},
@@ -102,6 +102,11 @@ pub const HELP: &str = "XAD isolated development console
   scan-for-scammers NAME STRAND      Review confirmed spending and check payment backing
   sale-bound STRAND BUYERS|any MIN_AMOUNT [FIRST LAST] [bodies]
                                      Add bodies if buyers checked local payment bodies
+  funding [off|relay|miner]          Show capabilities or opt in on this node
+  invoice NAME                       Print a private single-use funding invoice
+  pay-funded FROM NAME|HEX STRAND AMOUNT FEE  Submit a payment with a separate proof
+  funded NAME STRAND                 List checked unspent receipts only
+  fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
   pay FROM TO STRAND AMOUNT FEE      Prepare and submit a payment
   pay-offline FROM TO STRAND AMOUNT FEE  Alias for pay. All payments support offline assembly
   renew NAME STRAND FEE              Move expiring outputs to newer history
@@ -242,6 +247,41 @@ impl Console {
 
     fn admin(&mut self, words: &[&str]) -> Result<()> {
         match words {
+            ["funding"] => {
+                println!(
+                    "Local {:?}",
+                    self.network.node(self.selected)?.funding_mode()
+                );
+                for peer in self.network.peers(self.selected) {
+                    println!(
+                        "Peer {peer} {:?}",
+                        self.network.funding_mode(self.selected, peer)?
+                    );
+                }
+            }
+            ["funding", mode] => {
+                let mode = match *mode {
+                    "off" => FundingMode::Off,
+                    "relay" => FundingMode::Relay,
+                    "miner" => FundingMode::Miner,
+                    _ => return Err(Error("expected off, relay or miner")),
+                };
+                self.network.node_mut(self.selected)?.set_funding_mode(mode);
+                println!("Funding mode {mode:?}");
+            }
+            ["fetch-funding", peer, s, h, tx] => {
+                let id = mining::decode(tx, 32)?
+                    .try_into()
+                    .map_err(|_| Error("expected transaction ID"))?;
+                self.network.fetch_funding(
+                    self.selected,
+                    amount(peer)?,
+                    strand(s)?,
+                    amount(h)?,
+                    id,
+                )?;
+                println!("Funding proof verified");
+            }
             ["scale", s] | ["scale", s, _] => {
                 let chain = self.network.node(self.selected)?.ledger(strand(s)?);
                 let height = words
@@ -598,6 +638,54 @@ impl Console {
                     );
                 }
             }
+            ["invoice", name] => {
+                println!(
+                    "{}",
+                    mining::hex(&self.wallet(name)?.funding_invoice().bytes())
+                );
+            }
+            ["funded", name, s] => {
+                let coins = self.wallet(name)?.funded_coins(node, strand(s)?)?;
+                if coins.is_empty() {
+                    println!(
+                        "No locally verified unspent receipts. Missing evidence does not imply inflation."
+                    );
+                } else {
+                    println!(
+                        "Only the creating payment was checked. These coins are included in the ordinary balance."
+                    );
+                }
+                for coin in coins {
+                    println!(
+                        "height {} index {}   {} atoms with payment proof   spendable {}   last spend height {}",
+                        coin.id.height,
+                        coin.id.index,
+                        coin.amount,
+                        coin.spendable,
+                        coin.last_spend_height
+                    );
+                }
+            }
+            ["pay-funded", from, invoice, s, value, fee] => {
+                let strand = strand(s)?;
+                let chain = node.ledger(strand);
+                let scale = chain.next_scale();
+                let value = scale.exact_units(money(value)?)?;
+                let fee = scale.exact_units(money(fee)?)?;
+                let payer = self.wallet(from)?;
+                let (tx, proof) = if let Some(receiver) = self.wallets.get(*invoice) {
+                    payer.send_with_proof(chain, receiver.wallet.address(), value, fee)?
+                } else {
+                    let invoice = FundingInvoice::from_bytes(&mining::decode(invoice, 136)?)?;
+                    payer.send_funded(node, strand, invoice, value, fee)?
+                };
+                report_migration(&tx);
+                let id = mining::hex(&tx.id());
+                let bytes = tx.bytes().len();
+                let extra = proof.as_bytes().len();
+                self.network.submit_funded(self.selected, tx, proof)?;
+                println!("Submitted {id}   payment {bytes} bytes   detached proof {extra} bytes");
+            }
             ["pay" | "pay-offline", from, to, s, value, fee] => {
                 let recipient = self.wallet(to)?.address();
                 let tx = self.wallet(from)?.send_atoms(
@@ -772,7 +860,7 @@ impl Console {
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
             [
                 "wallet" | "balance" | "coins" | "scan-for-scammers" | "pay" | "pay-offline"
-                | "renew",
+                | "renew" | "invoice" | "funded" | "pay-funded",
                 ..,
             ] => self.payments(words),
             [

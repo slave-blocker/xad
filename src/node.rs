@@ -1,7 +1,10 @@
 //! A node runs all eight ledgers locally. It never initiates mining or
 //! opens any connections. Its owner supplies isolated transport links.
 pub(crate) mod choice;
+mod funding;
 mod history;
+pub use funding::FundingMode;
+use funding::{Checked, FundingCache};
 pub(crate) mod templates;
 use crate::block::{Block, Packing};
 use crate::codec::Encode;
@@ -55,6 +58,7 @@ struct Pending {
     bytes: usize,
     // First public template window, never the private stem arrival time.
     advertised: Option<u64>,
+    funding: Option<Checked>,
 }
 
 #[derive(Default)]
@@ -91,6 +95,7 @@ impl Pool {
                 embargo,
                 bytes,
                 advertised: None,
+                funding: None,
             },
         );
         Ok(id)
@@ -111,6 +116,7 @@ impl Pool {
             if let Ok(id) = self.insert(chain, pending.tx, pending.embargo) {
                 let entry = self.entries.get_mut(&id).expect("just inserted");
                 entry.advertised = pending.advertised;
+                entry.funding = pending.funding;
             }
         }
     }
@@ -139,6 +145,8 @@ pub struct Node {
     pools: [Pool; STRANDS],
     router: Router,
     signer: Signer,
+    funding_mode: FundingMode,
+    funding: [FundingCache; STRANDS],
 }
 
 /// One part of an atomic multichain replacement. An empty suffix rolls
@@ -162,6 +170,8 @@ impl Node {
             pools: std::array::from_fn(|_| Pool::default()),
             router: Router::default(),
             signer: Signer::new(),
+            funding_mode: FundingMode::Off,
+            funding: Default::default(),
         }
     }
 
@@ -379,12 +389,15 @@ impl Node {
             self.history.clone().append(block, engine, now)?;
             return self.review(vec![omission]);
         }
+        let positions = self.pending_positions(&block);
         self.history.append(block, engine, now)?;
-        self.recheck(strand);
+        self.confirm_positions(strand, positions);
+        self.recheck(strand, self.ledger(strand).height() - 1, false);
         Ok(())
     }
 
-    fn recheck(&mut self, strand: Strand) {
+    fn recheck(&mut self, strand: Strand, ancestor: u64, replaced: bool) {
+        self.refresh_funding(strand, ancestor, replaced);
         let pool = &mut self.pools[strand.index()];
         pool.recheck(self.history.ledger(strand));
         self.router.retain(strand, |id| pool.public(id).is_some());
@@ -486,8 +499,8 @@ impl Node {
             if old.tip() == self.ledger(strand).tip() {
                 continue;
             }
-            self.recheck(strand);
             let ancestor = fork.ancestors[strand.index()];
+            self.recheck(strand, ancestor, ancestor < old.height());
             if ancestor == old.height() {
                 continue;
             }

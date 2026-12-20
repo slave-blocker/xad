@@ -162,3 +162,12 @@ impl Solution {
         Proof::sign_ticket(message, *self.candidate.secret, rng)
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_solution(tips: Tips) -> Solution {
+    Solution {
+        candidate: Candidate::new(tips, &mut rand_core::OsRng),
+        strand: selected([0; 32]),
+        merged: None,
+    }
+}

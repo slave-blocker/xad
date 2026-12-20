@@ -99,7 +99,7 @@ impl Packing {
 
     fn push_with_limit(&mut self, tx: &Transaction, bytes: usize, limit: usize) -> bool {
         const SELF_TRANSFER: usize =
-            3_650 + 225 + WIDTH + SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER;
+            3_650 + 96 + 225 + WIDTH + SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER;
         let reserve = (self.missing_payments().saturating_sub(1) * SELF_TRANSFER)
             .max(self.remaining.saturating_sub(limit));
         if self.remaining < reserve {

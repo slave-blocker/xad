@@ -17,7 +17,7 @@ pub struct Member {
 
 pub type Ring = [Member; RING_SIZE];
 
-pub(super) fn image_base(destination: Point) -> Point {
+pub(crate) fn image_base(destination: Point) -> Point {
     Point::derive(b"clsag/hp", &[&destination.compress()])
 }
 
