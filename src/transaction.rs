@@ -27,6 +27,9 @@ pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
 mod expiry;
 use expiry::Projection;
 
+#[cfg(feature = "experimental-fail-stop")]
+pub mod fail_stop;
+
 const VERSION: u8 = 3;
 
 pub(crate) trait View {

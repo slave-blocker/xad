@@ -16,6 +16,9 @@ use chacha20poly1305::{
 use rand_core::CryptoRngCore;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+#[cfg(feature = "experimental-fail-stop")]
+pub(crate) mod invoice;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Address {
     view: Point,

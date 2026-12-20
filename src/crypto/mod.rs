@@ -12,7 +12,7 @@ use sha3::{
 pub type Hash = [u8; 32];
 
 /// Length prefixes separate fields even when a caller uses variable-length data.
-fn stream(domain: &[u8], fields: &[&[u8]]) -> impl XofReader {
+pub(crate) fn stream(domain: &[u8], fields: &[&[u8]]) -> impl XofReader {
     let mut state = Shake256::default();
     state.update(b"XAD/dev/1");
     for part in std::iter::once(domain).chain(fields.iter().copied()) {

@@ -5,13 +5,22 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
+[features]
+experimental-fail-stop = ["dep:bls12_381", "dep:sha2_09"]
+
+[[example]]
+name = "fail_stop"
+required-features = ["experimental-fail-stop"]
+
 [dependencies]
 argon2 = { version = "0.5.3", features = ["zeroize"] }
+bls12_381 = { version = "0.8.0", default-features = false, features = ["alloc", "pairings", "experimental", "zeroize"], optional = true }
 chacha20poly1305 = "0.10.1"
 crypto-bigint = { version = "0.6.1", default-features = false, features = ["zeroize"] }
 rand = { version = "0.8.5", default-features = false, features = ["alloc"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 rand_distr = "0.4.3"
+sha2_09 = { package = "sha2", version = "0.9.9", optional = true }
 sha3 = "0.10.8"
 subtle = "2.6.1"
 zeroize = { version = "1.8", features = ["derive"] }
