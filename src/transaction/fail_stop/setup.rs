@@ -3,12 +3,20 @@
 //! The proof runs once when a validator imports the shared parameters.
 use super::*;
 use factors::{LARGE, SMALL};
-use std::ops::{Add, Mul, Neg};
+use std::ops::{Add, Mul, Neg, Sub};
 
 const VERSION: [u8; 4] = *b"XFP\x01";
 
 pub(super) trait Element:
-    Copy + Eq + Add<Output = Self> + Mul<Fr, Output = Self> + Neg<Output = Self> + Encode + Decode
+    Copy
+    + Eq
+    + std::iter::Sum
+    + Sub<Output = Self>
+    + Add<Output = Self>
+    + Mul<Fr, Output = Self>
+    + Neg<Output = Self>
+    + Encode
+    + Decode
 {
     type Other: Element;
     fn base() -> Self;

@@ -34,7 +34,7 @@ fn split_and_spend_an_independent_receipt() {
     let change = Receiver::new(&mut OsRng);
     let value = MINER_SHARE - 123;
     let invoice = buyer.invoice().bytes();
-    assert_eq!(invoice.len(), 584);
+    assert_eq!(invoice.len(), 632);
     let targets = [
         (Invoice::from_bytes(&invoice).unwrap(), value),
         (change.invoice(), 120),

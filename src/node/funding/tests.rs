@@ -20,8 +20,20 @@ fn accept(node: &mut Node, block: &Block) {
     .unwrap();
 }
 
+// Every slave must remain available, including both the payment slaves
+// and the miner slave. Check each body against its signed master.
+fn assert_full_history(chain: &Ledger) {
+    for height in 1..=chain.height() {
+        let block = chain.block(height).expect("missing full block");
+        for index in 0..block.master().slave_count() {
+            let slave = chain.slave(height, index).expect("missing slave body");
+            block.master().check_slave(index, slave).unwrap();
+        }
+    }
+}
+
 #[test]
-fn one_chain_optional_attachment_and_respend() {
+fn full_history_optional_attachment_and_respend() {
     let s = Strand::new(0).unwrap();
     let mut node = Node::new();
     let owner = Wallet::new();
@@ -35,6 +47,7 @@ fn one_chain_optional_attachment_and_respend() {
             .unwrap();
         accept(&mut node, &block);
     }
+    assert_full_history(node.ledger(s));
     node.set_funding_mode(FundingMode::Relay);
     let mut peer = Node::with_history(node.history.clone());
     peer.set_funding_mode(FundingMode::Miner);
@@ -49,7 +62,7 @@ fn one_chain_optional_attachment_and_respend() {
     assert_eq!(network.funding_mode(0, 2).unwrap(), FundingMode::Off);
     let node = network.node(0).unwrap();
     let invoice = buyer.funding_invoice().bytes();
-    assert_eq!(invoice.len(), 136);
+    assert_eq!(invoice.len(), 184);
     let invoice = FundingInvoice::from_bytes(&invoice).unwrap();
     assert_eq!(owner.funded_coins(node, s).unwrap().len(), 0);
     assert!(
@@ -67,8 +80,8 @@ fn one_chain_optional_attachment_and_respend() {
         .unwrap();
     let id = tx.id();
     println!("split {} + {}", tx.bytes().len(), proof.as_bytes().len());
-    assert_eq!(tx.bytes().len(), 3889);
-    assert_eq!(proof.as_bytes().len(), 15071);
+    assert_eq!(tx.bytes().len(), 3917);
+    assert_eq!(proof.as_bytes().len(), 21472);
     let mut bad = proof.as_bytes().to_vec();
     bad[0] ^= 1;
     let bad = FundingProof::from_bytes(&bad).unwrap();
@@ -87,19 +100,27 @@ fn one_chain_optional_attachment_and_respend() {
     let miner = network.node(1).unwrap();
     assert!(miner.attachment(s, &id).is_some());
     assert!(network.node(2).unwrap().attachment(s, &id).is_none());
+    let marker = tx.serials().next().unwrap().marker();
     let block = miner
         .assemble(test_solution(miner.tips()), 61 * 120, &owner)
         .unwrap();
     assert_eq!(block.fees().unwrap(), 1);
     assert!(block.coinbase().outputs()[0].binding.is_none());
-    network.node_mut(1).unwrap().set_slave_window(s, 0).unwrap();
     for peer in 0..=2 {
-        accept(network.node_mut(peer).unwrap(), &block);
+        let receiver = network.node_mut(peer).unwrap();
+        accept(receiver, &block);
+        assert_full_history(receiver.ledger(s));
     }
     let node = network.node(0).unwrap();
     assert!(network.node(1).unwrap().confirmed_funding(s, &id).is_some());
     assert_eq!(node.tips(), network.node(2).unwrap().tips());
     assert!(node.confirmed_funding(s, &id).is_some());
+    for peer in 0..=2 {
+        assert_eq!(
+            network.node(peer).unwrap().ledger(s).spend_height(&marker),
+            Some(61)
+        );
+    }
     assert!(node.ledger(s).validate_transaction(&tx).is_err());
     assert_eq!(
         buyer.funded_coins(node, s).unwrap()[0].amount,
@@ -125,13 +146,13 @@ fn one_chain_optional_attachment_and_respend() {
     assert!(buyer.funded_coins(late, s).unwrap().is_empty());
     network.fetch_funding(2, 0, s, 61, id).unwrap();
     let node = network.node_mut(2).unwrap();
-    node.set_slave_window(s, 0).unwrap();
     assert_eq!(buyer.funded_coins(node, s).unwrap().len(), 1);
     // A completely ordinary incoming payment, with proof checking off.
     node.set_funding_mode(FundingMode::Off);
     let alice = Wallet::new();
     let plain = owner.send(node.ledger(s), alice.address(), 500, 0).unwrap();
     let ordinary_id = plain.id();
+    let original = plain.bytes();
     node.submit(plain, 0).unwrap();
     node.tick(u64::MAX / 2);
     for height in 62..=71 {
@@ -140,20 +161,32 @@ fn one_chain_optional_attachment_and_respend() {
             .unwrap();
         accept(node, &block);
     }
+    assert_full_history(node.ledger(s));
+    assert!(
+        node.ledger(s)
+            .block(62)
+            .unwrap()
+            .transactions()
+            .any(|tx| tx.bytes() == original)
+    );
     assert!(node.confirmed_funding(s, &ordinary_id).is_none());
     assert_eq!(alice.balance(node.ledger(s)).unwrap().spendable, 500);
     let (tx, extra) = alice
         .send_with_proof(node.ledger(s), owner.address(), 500, 0)
         .unwrap();
     println!("transfer {} + {}", tx.bytes().len(), extra.as_bytes().len());
-    assert_eq!(tx.bytes().len(), 3476);
-    assert_eq!(extra.as_bytes().len(), 21455);
+    assert!((3457..=3472).contains(&tx.bytes().len()));
+    assert_eq!(extra.as_bytes().len(), 27856);
+    crate::transaction::fail_stop::funding::check_exact_transfer(node.ledger(s), &tx, &extra);
     node.set_funding_mode(FundingMode::Relay);
     assert!(alice.funded_coins(node, s).unwrap().is_empty());
     assert!(buyer.funded_coins(node, s).unwrap().is_empty());
     node.check_funding(&tx, &extra).unwrap();
     assert!(node.check_funding(&tx, &proof).is_err());
     let ordinary = alice.send(node.ledger(s), buyer.address(), 499, 1).unwrap();
+    assert!(tx.serials().eq(ordinary.serials()));
+    let marker = tx.serials().next().unwrap().marker();
+    assert_eq!(node.ledger(s).spend_height(&marker), None);
     node.submit_funded(tx, extra, 0).unwrap();
     assert!(node.submit(ordinary, 0).is_err());
 }
@@ -183,5 +216,5 @@ fn capability_and_blob_limits() {
     assert!(FundingMode::from_bytes(&[2]).is_err());
     assert!(FundingMode::from_bytes(&[1, 3]).is_err());
     assert!(FundingProof::from_bytes(&[]).is_err());
-    assert!(FundingProof::from_bytes(&vec![0; 1_100_001]).is_err());
+    assert!(FundingProof::from_bytes(&vec![0; 1_200_001]).is_err());
 }

@@ -25,7 +25,7 @@ impl Wallet {
             let Some(opening) = output.open(&self.account, strand, Role::Ordinary) else {
                 continue;
             };
-            if chain.spent(&key_image(opening.secret).compress()) {
+            if spent_at(chain, &opening).is_some() {
                 continue;
             }
             let amount = output

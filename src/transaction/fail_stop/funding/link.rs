@@ -1,135 +1,117 @@
-//! A cyclic OR proof. Each branch uses one common challenge for the
-//! destination, its image, the original amount and any old-period amount.
-//! Only the responses use the different groups' native scalar fields.
+//! Use the lab selector with the pairing groups exchanged so that ledger
+//! keys and amount bindings stay in the 48-byte group. One set of weights
+//! chooses every row, including both constraints on the same scalar a.
 use super::*;
-use crate::crypto::{clsag::image_base, curve::G};
 
-// Both scalar moduli exceed 2^248. No challenge reduction in either field.
-type Challenge = [u8; 31];
+static BASES: LazyLock<Bases<G2>> = LazyLock::new(Bases::protocol);
 
-fn scalars(bytes: Challenge) -> (Scalar, Fr) {
-    let mut curve = [0; WIDTH];
-    curve[..31].copy_from_slice(&bytes);
-    let mut field = [0; 32];
-    field[..31].copy_from_slice(&bytes);
-    (
-        Scalar::from_bytes(&curve).expect("248 bits"),
-        Fr::from_bytes(&field).unwrap(),
-    )
+struct Equations<const R: usize, const C: usize> {
+    matrix: linear::Matrix<R, C, G1>,
+    rows: [[G1; R]; RING_SIZE],
 }
 
-struct Branch {
-    key: Point,
-    base: Point,
-    difference: Binding,
-    previous: Option<Binding>,
+impl<const R: usize, const C: usize> Equations<R, C> {
+    fn verify(&self, input: &mut Reader<'_>) -> Result<()> {
+        Selection::<R, C, G2>::decode(input)?.verify(&BASES, &self.matrix, &self.rows)
+    }
+
+    fn prove(
+        &self,
+        slot: usize,
+        witness: &[Fr; C],
+        out: &mut Vec<u8>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<()> {
+        Selection::prove(&BASES, &self.matrix, &self.rows, slot, witness, rng)?.encode(out);
+        Ok(())
+    }
+}
+
+struct Candidate {
+    key: G1,
+    amount: Binding,
     old: bool,
 }
 
-#[derive(zeroize::ZeroizeOnDrop)]
-struct Response {
-    key: Scalar,
-    delta: Mask,
-    prior: Mask,
+pub(super) struct RingLink<'a> {
+    sources: Vec<Candidate>,
+    serial: Serial,
+    debit: &'a Debit,
 }
 
-impl Response {
-    fn random(rng: &mut impl CryptoRngCore) -> Self {
-        Self {
-            key: random(rng),
-            delta: fresh(rng),
-            prior: fresh(rng),
-        }
-    }
-
-    fn read(input: &mut Reader<'_>, has_prior: bool) -> Result<Self> {
-        Ok(Self {
-            key: Scalar::decode(input)?,
-            delta: read_array(input)?,
-            prior: if has_prior {
-                read_array(input)?
-            } else {
-                [Fr::zero(); 2]
-            },
-        })
-    }
-
-    fn write(&self, out: &mut Vec<u8>, has_prior: bool) {
-        self.key.encode(out);
-        write(&self.delta, out);
-        if has_prior {
-            write(&self.prior, out);
-        }
-    }
-}
-
-pub(super) struct RingLink {
-    prefix: Hash,
-    image: Point,
-    branches: Vec<Branch>,
-}
-
-impl RingLink {
+impl<'a> RingLink<'a> {
     pub(super) fn new(
         chain: &Ledger,
         context: &Context,
         ids: &References,
-        image: Point,
-        debit: &Debit,
+        serial: Serial,
+        debit: &'a Debit,
     ) -> Result<Self> {
-        let mut bytes = context.strand.bytes();
-        context.scale.encode(&mut bytes);
-        context.boundary.encode(&mut bytes);
-        context.fee.encode(&mut bytes);
-        image.encode(&mut bytes);
-        debit.original.encode(&mut bytes);
-        debit.moved.encode(&mut bytes);
-        if let Some(prior) = debit.prior {
-            prior.encode(&mut bytes);
-        }
-        let mut branches = Vec::with_capacity(RING_SIZE);
+        let mut sources = Vec::with_capacity(RING_SIZE);
         for &id in ids {
             let key = chain
                 .output(id)
-                .ok_or(Error("missing payment source"))?
-                .record()
-                .public(Role::Ordinary)?;
-            let source = Binding::source(chain, id)?;
-            id.encode(&mut bytes);
-            key.encode(&mut bytes);
-            source.encode(&mut bytes);
-            let old = id.height <= context.boundary;
-            branches.push(Branch {
+                .and_then(|output| output.debit.as_deref())
+                .copied()
+                .ok_or(Error("missing ordinary debit key"))?;
+            sources.push(Candidate {
                 key,
-                base: image_base(key),
-                old,
-                difference: debit.original - source,
-                previous: debit.prior.map(|p| if old { p - source } else { p }),
+                amount: Binding::source(chain, id)?,
+                old: id.height <= context.boundary,
             });
         }
         Ok(Self {
-            prefix: hash(b"funding/link/v2", &[&bytes]),
-            image,
-            branches,
+            sources,
+            serial,
+            debit,
         })
     }
 
-    fn step(&self, i: usize, c: Challenge, response: &Response) -> Challenge {
-        let branch = &self.branches[i];
-        let (curve, field) = scalars(c);
-        let mut bytes = Vec::new();
-        (G * response.key + branch.key * curve).encode(&mut bytes);
-        (branch.base * response.key + self.image * curve).encode(&mut bytes);
-        (Binding::hidden(response.delta) + branch.difference * field).encode(&mut bytes);
-        if let Some(prior) = branch.previous {
-            (Binding::hidden(response.prior) + prior * field).encode(&mut bytes);
+    // aG = K_i, aS = G, V - amount_i = mask(delta).
+    fn current(&self) -> Equations<4, 3> {
+        let mut matrix = [[G1::identity(); 3]; 4];
+        matrix[0][0] = G1::generator();
+        matrix[1][0] = self.serial.0;
+        for i in 0..2 {
+            matrix[2 + i][1..].copy_from_slice(&PARAMS.range.left.row(factors::LARGE - i));
         }
-        hash(
-            b"funding/link/round/v2",
-            &[&self.prefix, &[i as u8], &bytes],
-        )[..31]
-            .try_into()
-            .unwrap()
+        let rows = std::array::from_fn(|i| {
+            let source = &self.sources[i];
+            let [x, y] = (self.debit.original - source.amount).0;
+            [source.key, G1::generator(), x, y]
+        });
+        Equations { matrix, rows }
+    }
+
+    // For the same i, P - (old_i ? amount_i : 0) = mask(prior_delta).
+    fn with_prior(&self, prior: Binding) -> Equations<6, 5> {
+        let current = self.current();
+        let mut matrix = [[G1::identity(); 5]; 6];
+        for (row, old) in matrix.iter_mut().zip(current.matrix) {
+            row[..3].copy_from_slice(&old);
+        }
+        for i in 0..2 {
+            matrix[4 + i][3..].copy_from_slice(&current.matrix[2 + i][1..]);
+        }
+        let rows = std::array::from_fn(|i| {
+            let source = &self.sources[i];
+            let [x, y] = if source.old {
+                prior - source.amount
+            } else {
+                prior
+            }
+            .0;
+            let [key, generator, u, v] = current.rows[i];
+            [key, generator, u, v, x, y]
+        });
+        Equations { matrix, rows }
+    }
+
+    pub(super) fn verify(&self, input: &mut Reader<'_>) -> Result<()> {
+        match self.debit.prior {
+            None => self.current().verify(input),
+            Some(prior) => self.with_prior(prior).verify(input),
+        }
     }
 
     pub(super) fn prove(
@@ -140,49 +122,31 @@ impl RingLink {
         out: &mut Vec<u8>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<()> {
-        let source = mask_of(opening.mask);
-        let real = &self.branches[slot];
-        let delta: Mask = std::array::from_fn(|j| masks.original[j] - source[j]);
-        let prior: Mask =
-            std::array::from_fn(|j| masks.prior[j] - if real.old { source[j] } else { Fr::zero() });
-        require(
-            real.key == G * opening.secret
-                && self.image == real.base * opening.secret
-                && real.difference == Binding::hidden(delta)
-                && real.previous.is_none_or(|p| p == Binding::hidden(prior)),
-            "funding witness mismatch",
-        )?;
-        let mut responses: [Response; RING_SIZE] = std::array::from_fn(|_| Response::random(rng));
-        let mut challenges = [[0; 31]; RING_SIZE];
-        let mut i = (slot + 1) % RING_SIZE;
-        challenges[i] = self.step(slot, [0; 31], &responses[slot]);
-        while i != slot {
-            let next = (i + 1) % RING_SIZE;
-            challenges[next] = self.step(i, challenges[i], &responses[i]);
-            i = next;
+        let source = Zeroizing::new(mask_of(opening.mask));
+        let delta: Zeroizing<Mask> =
+            Zeroizing::new(std::array::from_fn(|i| masks.original[i] - source[i]));
+        match self.debit.prior {
+            None => self.current().prove(
+                slot,
+                &Zeroizing::new([opening.debit, delta[0], delta[1]]),
+                out,
+                rng,
+            ),
+            Some(prior) => {
+                let mut witness = Zeroizing::new([
+                    opening.debit,
+                    delta[0],
+                    delta[1],
+                    masks.prior[0],
+                    masks.prior[1],
+                ]);
+                if self.sources[slot].old {
+                    witness[3] -= source[0];
+                    witness[4] -= source[1];
+                }
+                self.with_prior(prior).prove(slot, &witness, out, rng)
+            }
         }
-        let (curve, field) = scalars(challenges[slot]);
-        let response = &mut responses[slot];
-        response.key -= curve * opening.secret;
-        for j in 0..2 {
-            response.delta[j] -= field * delta[j];
-            response.prior[j] -= field * prior[j];
-        }
-        challenges[0].encode(out);
-        for response in responses {
-            response.write(out, real.previous.is_some());
-        }
-        Ok(())
-    }
-
-    pub(super) fn verify(&self, input: &mut Reader<'_>) -> Result<()> {
-        let initial = input.array()?;
-        let mut c = initial;
-        for (i, branch) in self.branches.iter().enumerate() {
-            let response = Response::read(input, branch.previous.is_some())?;
-            c = self.step(i, c, &response);
-        }
-        require(c == initial, "invalid funding ring link")
     }
 }
 
@@ -192,58 +156,92 @@ mod tests {
     use rand_core::OsRng;
 
     #[test]
-    fn one_branch_must_satisfy_all_rows() {
-        let slot = 7;
+    fn one_source_fixes_serial_amount_and_period() {
+        let slot = 15; // includes the implicit final weight
         let opening = Opening {
             amount: 45,
             mask: random(&mut OsRng),
             secret: random(&mut OsRng),
+            debit: nonzero(&mut OsRng),
         };
         let masks = DebitMasks {
             original: fresh(&mut OsRng),
             prior: fresh(&mut OsRng),
             moved: [Fr::zero(); 2],
         };
-        let real = Binding::opening(45, opening.mask);
-        let mut branches = Vec::new();
-        for i in 0..RING_SIZE {
-            let key = G * if i == slot {
-                opening.secret
-            } else {
-                random(&mut OsRng)
-            };
-            let source = if i == slot {
-                real
-            } else {
-                Binding::public(i as u64)
-            };
-            branches.push(Branch {
-                key,
-                base: image_base(key),
-                old: true,
-                difference: Binding::public(45) + Binding::hidden(masks.original) - source,
-                previous: Some(Binding::public(45) + Binding::hidden(masks.prior) - source),
-            });
-        }
-        let mut ring = RingLink {
-            prefix: [1; 32],
-            image: key_image(opening.secret),
-            branches,
+        let debit = Debit {
+            original: Binding::public(45) + Binding::hidden(masks.original),
+            prior: Some(Binding::public(45) + Binding::hidden(masks.prior)),
+            moved: Binding::public(0),
         };
-        let mut proof = Vec::new();
-        ring.prove(slot, &opening, &masks, &mut proof, &mut OsRng)
+        let mut sources = (0..RING_SIZE)
+            .map(|i| Candidate {
+                key: G1::generator() * nonzero(&mut OsRng),
+                amount: Binding::public(i as u64),
+                old: false,
+            })
+            .collect::<Vec<_>>();
+        sources[slot] = Candidate {
+            key: G1::generator() * opening.debit,
+            amount: Binding::opening(opening.amount, opening.mask),
+            old: true,
+        };
+        let serial = Serial::new(opening.debit).unwrap();
+        let mut ring = RingLink {
+            sources,
+            serial,
+            debit: &debit,
+        };
+        let mut wire = Vec::new();
+        ring.prove(slot, &opening, &masks, &mut wire, &mut OsRng)
             .unwrap();
-        ring.verify(&mut Reader::new(&proof)).unwrap();
-        let verify = |r: &RingLink| r.verify(&mut Reader::new(&proof));
-        let amount = ring.branches[slot].difference;
-        ring.branches[slot].difference = ring.branches[slot + 1].difference;
+        assert_eq!(wire.len(), 8832);
+        let verify = |ring: &RingLink| ring.verify(&mut Reader::new(&wire));
+        verify(&ring).unwrap();
+
+        // Go straight to the equations, without a transaction hash or CLSAG.
+        ring.serial = Serial::new(nonzero(&mut OsRng)).unwrap();
         assert!(verify(&ring).is_err());
-        ring.branches[slot].difference = amount;
-        let previous = ring.branches[slot].previous;
-        ring.branches[slot].previous = Some(Binding::public(0));
+        ring.serial = serial;
+        ring.sources[slot].old = false;
         assert!(verify(&ring).is_err());
-        ring.branches[slot].previous = previous;
-        ring.image = key_image(random(&mut OsRng));
+        ring.sources[slot].old = true;
+        ring.sources[slot].amount = Binding::opening(44, opening.mask);
         assert!(verify(&ring).is_err());
+        ring.sources[slot].amount = Binding::opening(45, opening.mask);
+        ring.sources[slot].key = ring.sources[0].key;
+        assert!(verify(&ring).is_err());
+        assert!(
+            ring.prove(slot, &opening, &masks, &mut Vec::new(), &mut OsRng)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn projected_equations_exhaustive_over_small_field() {
+        // An independent finite model enumerates all weights, claimed
+        // indices, debit keys and serials, including malformed choices.
+        const Q: usize = 7;
+        let mut accepted = 0;
+        for code in 0..Q.pow(3) {
+            let w = [code % Q, code / Q % Q, code / Q / Q];
+            if w.iter().sum::<usize>() % Q != 1 {
+                continue;
+            }
+            for t in 0..Q {
+                if w.iter().enumerate().any(|(i, x)| x * (t + Q - i) % Q != 0) {
+                    continue;
+                }
+                assert!(t < w.len());
+                assert_eq!(w[t], 1);
+                assert_eq!(w.iter().sum::<usize>(), 1);
+                for a in 0..Q {
+                    let allowed: Vec<_> = (0..Q).filter(|s| a * s % Q == 1).collect();
+                    assert_eq!(allowed.len(), usize::from(a != 0));
+                    accepted += allowed.len();
+                }
+            }
+        }
+        assert_eq!(accepted, 3 * (Q - 1));
     }
 }

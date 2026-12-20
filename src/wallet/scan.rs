@@ -11,7 +11,6 @@ pub use bounds::{SaleBound, sale_bound};
 use super::Wallet;
 use crate::amount::DecimalScale;
 use crate::block::SignedMaster;
-use crate::crypto::clsag::key_image;
 use crate::ledger::Ledger;
 use crate::output::{Output, Role};
 use crate::protocol::{
@@ -127,8 +126,7 @@ impl Wallet {
             return Some((opening.amount, chain.settlement_height(id)));
         }
         let opening = open(Role::Ordinary)?;
-        let image = key_image(opening.secret).compress();
-        Some((opening.amount, chain.spend_height(&image)))
+        Some((opening.amount, super::spent_at(chain, &opening)))
     }
 }
 

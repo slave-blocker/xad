@@ -111,6 +111,7 @@ impl InvoiceOutput {
             "wrong invoice opening",
         )?;
         Ok(Opening {
+            debit: serial::opening(account.spend, mask),
             secret,
             amount,
             mask,
@@ -124,6 +125,7 @@ impl InvoiceOutput {
 impl Output {
     pub(crate) fn from_invoice(
         delivery: InvoiceOutput,
+        address: Address,
         nonce: Hash,
         scale: DecimalScale,
         amount: u64,
@@ -141,6 +143,7 @@ impl Output {
             },
             lock: None,
             invoice: Some(nonce),
+            debit: Some(Box::new(serial::destination(address.debit, mask))),
             binding: Some(Box::new(Binding::opening(amount, mask))),
         }
     }

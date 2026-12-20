@@ -8,8 +8,9 @@ use crate::crypto::{
     hash,
 };
 use crate::protocol::{MINER_SHARE, SPEND_AGE, Strand, expiry};
-use crate::transaction::fail_stop::funding::Binding;
+use crate::transaction::fail_stop::funding::{Binding, serial};
 use crate::{Error, Hash, Result, require};
+use bls12_381::{G1Projective as G1, Scalar as Fr};
 use chacha20poly1305::{
     XChaCha20Poly1305,
     aead::{AeadInPlace, KeyInit},
@@ -23,12 +24,14 @@ pub(crate) mod invoice;
 pub struct Address {
     view: Point,
     spend: Point,
+    debit: G1,
 }
 
 impl Encode for Address {
     fn encode(&self, out: &mut Vec<u8>) {
         self.view.encode(out);
         self.spend.encode(out);
+        self.debit.encode(out);
     }
 }
 
@@ -37,7 +40,9 @@ impl Decode for Address {
         let view = Point::decode(input)?;
         let spend = Point::decode(input)?;
         require(view != spend, "address keys must differ")?;
-        Ok(Self { view, spend })
+        let debit = G1::decode(input)?;
+        require(debit != G1::identity(), "empty debit address")?;
+        Ok(Self { view, spend, debit })
     }
 }
 
@@ -68,6 +73,7 @@ impl Account {
         Address {
             view: G * self.view,
             spend: G * self.spend,
+            debit: serial::account_key(self.spend),
         }
     }
 }
@@ -75,6 +81,7 @@ impl Account {
 #[derive(ZeroizeOnDrop)]
 pub(crate) struct Opening {
     pub secret: Scalar,
+    pub debit: Fr,
     pub amount: u64,
     pub mask: Scalar,
 }
@@ -153,7 +160,7 @@ impl Delivery {
         opening: (u64, Scalar),
         value: Point,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Scalar)> {
         let r = Zeroizing::new(random(rng));
         let ephemeral = G * *r;
         let keys = Secrets::derive(to.view * *r, ephemeral, strand, role);
@@ -172,11 +179,14 @@ impl Delivery {
         let ciphertext = bytes[..]
             .try_into()
             .map_err(|_| Error("wrong delivery length"))?;
-        Ok(Self {
-            key,
-            ephemeral,
-            ciphertext,
-        })
+        Ok((
+            Self {
+                key,
+                ephemeral,
+                ciphertext,
+            },
+            *keys.offset,
+        ))
     }
 
     fn open(
@@ -210,6 +220,7 @@ impl Delivery {
             return None;
         }
         Some(Opening {
+            debit: serial::opening(account.spend, *keys.offset),
             secret,
             amount,
             mask,
@@ -247,6 +258,7 @@ pub struct Output {
     lock: Option<Box<(Terms, Delivery)>>,
     pub(crate) invoice: Option<Hash>,
     pub(crate) binding: Option<Box<Binding>>,
+    pub(crate) debit: Option<Box<G1>>,
 }
 
 /// Only the public part of a ring statement. It contains neither encrypted
@@ -332,7 +344,7 @@ impl Payment {
         let value = commitment(self.amount, mask);
         require(!value.is_identity(), "identity commitment")?;
         let opening = (self.amount, mask);
-        let recipient = Delivery::seal(
+        let (recipient, _) = Delivery::seal(
             self.recipient,
             strand,
             Role::Claim,
@@ -341,7 +353,7 @@ impl Payment {
             value,
             rng,
         )?;
-        let back = Delivery::seal(refund, strand, Role::Refund, scale, opening, value, rng)?;
+        let (back, _) = Delivery::seal(refund, strand, Role::Refund, scale, opening, value, rng)?;
         let lock = Some(Box::new((terms, back)));
         Ok((
             Output {
@@ -349,6 +361,7 @@ impl Payment {
                 value,
                 recipient,
                 lock,
+                debit: None,
                 invoice: None,
                 binding: Some(Box::new(Binding::opening(self.amount, mask))),
             },
@@ -394,6 +407,10 @@ impl Payment {
                     ciphertext,
                 },
                 lock: None,
+                debit: Some(Box::new(serial::destination(
+                    self.recipient.debit,
+                    *keys.offset,
+                ))),
                 invoice: None,
                 binding: Some(Box::new(Binding::opening(self.amount, mask))),
             },
@@ -464,6 +481,12 @@ impl Output {
                 self.binding.is_some() && self.lock.is_none(),
             )?
         };
+        if role == Role::Ordinary
+            && (opening.debit == Fr::zero()
+                || self.debit.as_deref() != Some(&(G1::generator() * opening.debit)))
+        {
+            return None;
+        }
         match &self.binding {
             Some(binding) if **binding != Binding::opening(opening.amount, opening.mask) => {
                 return None;
@@ -483,7 +506,7 @@ impl Output {
     ) -> Result<Self> {
         require(amount != 0, "empty miner payment")?;
         let value = reward_value(amount);
-        let recipient = Delivery::seal(
+        let (recipient, offset) = Delivery::seal(
             to,
             strand,
             Role::Ordinary,
@@ -499,6 +522,7 @@ impl Output {
             lock: None,
             invoice: None,
             binding: None,
+            debit: Some(Box::new(serial::destination(to.debit, offset))),
         })
     }
 
@@ -514,6 +538,13 @@ impl Output {
     }
 
     pub(crate) fn check_window(&self, at: u64) -> Result<()> {
+        require(
+            match &self.debit {
+                Some(key) => self.lock.is_none() && **key != G1::identity(),
+                None => self.lock.is_some(),
+            },
+            "invalid output debit key",
+        )?;
         if let Some(lock) = &self.lock {
             let end = expiry(at)?;
             require(
@@ -529,7 +560,7 @@ impl Output {
     }
 }
 
-// A zero tag is reserved for public rewards. Their integer amount is
+// Tag 7 is reserved for public rewards. Their integer amount is
 // authenticated by the existing coinbase checks, so no extra pair is sent.
 impl Encode for Output {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -537,7 +568,8 @@ impl Encode for Output {
         self.recipient.encode(out);
         self.scale.encode(out);
         if self.binding.is_none() {
-            0u8.encode(out);
+            7u8.encode(out);
+            self.debit.as_ref().expect("reward debit key").encode(out);
             return;
         }
         self.write_details(out);
@@ -547,16 +579,19 @@ impl Encode for Output {
 impl Output {
     fn write_details(&self, out: &mut Vec<u8>) {
         if let Some(nonce) = self.invoice {
-            6u8.encode(out);
+            10u8.encode(out);
             nonce.encode(out);
         } else if let Some(lock) = &self.lock {
-            5u8.encode(out);
+            9u8.encode(out);
             lock.0.encode(out);
             lock.1.encode(out);
         } else {
-            4u8.encode(out);
+            8u8.encode(out);
         }
         self.binding.as_ref().expect("private payment").encode(out);
+        if let Some(key) = &self.debit {
+            key.encode(out);
+        }
     }
 
     pub(crate) fn write_payment(&self, out: &mut Vec<u8>) {
@@ -596,21 +631,25 @@ impl Output {
         scale: DecimalScale,
     ) -> Result<Self> {
         let tag = u8::decode(input)?;
-        require(matches!(tag, 0 | 4..=6), "unsupported output format")?;
+        require(matches!(tag, 7..=10), "unsupported output format")?;
         require(
-            !matches!(tag, 4 | 6) || recipient.ciphertext[24..] == [0; 52],
+            !matches!(tag, 8 | 10) || recipient.ciphertext[24..] == [0; 52],
             "invalid payment padding",
         )?;
-        let invoice = (tag == 6).then(|| input.array()).transpose()?;
-        let lock = if tag == 5 {
+        let invoice = (tag == 10).then(|| input.array()).transpose()?;
+        let lock = if tag == 9 {
             Some(Box::new((Terms::decode(input)?, Delivery::decode(input)?)))
         } else {
             None
         };
-        let binding = (tag != 0)
+        let binding = (tag != 7)
             .then(|| Binding::decode(input).map(Box::new))
             .transpose()?;
+        let debit = (tag != 9)
+            .then(|| G1::decode(input).map(Box::new))
+            .transpose()?;
         Ok(Self {
+            debit,
             value,
             recipient,
             scale,

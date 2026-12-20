@@ -8,13 +8,26 @@ mod vault;
 
 use crate::crypto::{clsag::key_image, curve::Compressed};
 use crate::ledger::Ledger;
-use crate::output::{Account, Address, Payment, Role};
+use crate::output::{Account, Address, Opening, Payment, Role};
 use crate::protocol::{OutputId, expiry};
+use crate::transaction::fail_stop::funding::serial::Serial;
 use crate::transaction::{self, Action, MAX_INPUTS, Spend, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use rand_core::{CryptoRngCore, OsRng};
 use std::collections::{BTreeMap, BTreeSet};
 use swap::Session;
+
+// An ordinary receipt is unavailable once either identifier was consumed.
+// Check the actual per-strand index even when no proof was requested.
+fn spent_at(chain: &Ledger, opening: &Opening) -> Option<u64> {
+    let image = key_image(opening.secret).compress();
+    let serial = Serial::new(opening.debit).expect("nonzero wallet debit key");
+    chain
+        .spend_height(&image)
+        .into_iter()
+        .chain(chain.spend_height(&serial.marker()))
+        .min()
+}
 
 pub struct Wallet {
     account: Account,
@@ -87,8 +100,7 @@ impl Wallet {
             .filter(move |(id, _)| id.height > after)
             .filter_map(|(id, output)| {
                 let opening = output.open(&self.account, chain.strand(), Role::Ordinary)?;
-                let image = key_image(opening.secret).compress();
-                (!chain.spent(&image)).then_some(Spend {
+                spent_at(chain, &opening).is_none().then_some(Spend {
                     id,
                     action: Action::Ordinary,
                     opening,
@@ -146,7 +158,10 @@ impl Wallet {
                 continue;
             }
             let amount = coin.units(chain.next_scale())?;
-            if amount > 0 && reserved.insert(key_image(coin.opening.secret).compress()) {
+            if amount > 0
+                && reserved.insert(key_image(coin.opening.secret).compress())
+                && reserved.insert(Serial::new(coin.opening.debit)?.marker())
+            {
                 coins.push((coin, amount));
                 if coins.len() == count {
                     break;

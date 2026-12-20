@@ -262,11 +262,20 @@ verification, or `funding off` to skip extras. After confirmation,
 Those coins are included in the ordinary balance. Earlier payments remain
 outside the claim. Missing or invalid evidence does not establish inflation.
 
-**Development format change.** Every new private output carries a 96-byte
-amount binding. The shorter delivery format brings a one-input, one-output
-payment to 3,476 bytes, up 33 bytes. All nodes must understand version 5
-even when proof verification is off. Earlier experimental payment histories
-and invoices are incompatible. Keep old data separate.
+For a fixed ledger and transaction, the algebraic proof selects a distinct
+source for each debit and checks exact integer conservation, even for an
+unbounded prover. All ordinary spends carry a one-use serial. Only the
+optional proof checks that the serial matches the selected source. An
+unchecked payment can violate that link. A later check cannot establish
+that earlier transfers were sound. See the [argument and limitations](src/transaction/fail_stop/FUNDING.md).
+
+**Development format change.** Version 6 uses shorter ring references,
+a 48-byte debit key on each ordinary output and reward, and a 48-byte
+serial with a 64-byte possession proof on each ordinary input. The
+bootstrap one-input, one-output payment is 3,456 bytes. The large
+conservation proof stays off chain. All nodes need the new format, even
+with verification off. Keep earlier histories, invoices, addresses and
+saved swap sessions separate.
 
 ### If amount commitments lose all binding
 

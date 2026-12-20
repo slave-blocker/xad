@@ -9,6 +9,7 @@ use crate::crypto::range::MAX_OUTPUTS;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::Output;
 use crate::protocol::{FIRST_PAYMENT_INDEX, HISTORY_LIMIT, OutputId, RETAIN};
+use crate::transaction::fail_stop::funding::serial::Serial;
 use crate::transaction::{Action, Effects, Transaction, View};
 use crate::{Error, Hash, RING_SIZE, Result, require};
 use std::collections::BTreeSet;
@@ -32,6 +33,7 @@ pub(super) struct Compact {
     outputs: Vec<Output>,
     funding: Vec<Hash>,
     settlements: Vec<Action>,
+    serials: Vec<Serial>,
     // Only IDs that will require witnesses at the next consensus cut.
     references: Vec<OutputId>,
     // Keep the public inputs and credits needed to rebuild the trail.
@@ -84,6 +86,10 @@ impl Compact {
             outputs,
             funding,
             settlements,
+            serials: block
+                .transactions()
+                .flat_map(Transaction::serials)
+                .collect(),
             references: references.into_iter().collect(),
             trail: block.transactions().map(Transfer::project).collect(),
         }
@@ -97,6 +103,13 @@ impl Compact {
             require(
                 !view.spent(&image) && effects.images.insert(image),
                 "spent key image",
+            )?;
+        }
+        for serial in &self.serials {
+            let marker = serial.marker();
+            require(
+                !view.spent(&marker) && effects.images.insert(marker),
+                "spent debit serial",
             )?;
         }
         self.master
@@ -134,6 +147,7 @@ impl Encode for Compact {
         put_list(&self.outputs, out);
         put_list(&self.funding, out);
         put_list(&self.settlements, out);
+        put_list(&self.serials, out);
         put_list(&self.references, out);
         put_list(&self.trail, out);
     }
@@ -158,6 +172,11 @@ impl Decode for Compact {
             "invalid compact outputs",
         )?;
         let settlements = input.list(images)?;
+        let serials = input.list(images)?;
+        require(
+            serials.len() + settlements.len() == images,
+            "wrong compact serial count",
+        )?;
         let references = input.list(images * RING_SIZE)?;
         require(
             input.remaining() != 0,
@@ -177,6 +196,7 @@ impl Decode for Compact {
             outputs,
             funding,
             settlements,
+            serials,
             references,
             trail: trail.into(),
         })

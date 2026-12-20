@@ -7,6 +7,7 @@ use bls12_381::{
     hash_to_curve::{ExpandMsgXmd, HashToCurve},
     multi_miller_loop,
 };
+use setup::Element;
 use sha2_09::Sha256;
 
 pub(super) fn scalar(rng: &mut impl CryptoRngCore) -> Fr {
@@ -104,26 +105,26 @@ pub(super) fn check(terms: &[(G1, G2)]) -> Result<()> {
 }
 
 #[derive(Clone)]
-pub(super) struct Bases {
-    pub blind: [G1; 2],
-    pub value: [G1; 2],
-    pub other_blind: [G2; 2],
-    pub other_value: [G2; 2],
+pub(super) struct Bases<P: Element = G1> {
+    pub blind: [P; 2],
+    pub value: [P; 2],
+    pub other_blind: [P::Other; 2],
+    pub other_value: [P::Other; 2],
 }
 
-impl Bases {
+impl<P: Element> Bases<P> {
     // Each matrix is triangular with determinant one. The second row
     // of the blinding column only affects privacy, never independence.
     pub fn protocol() -> Self {
         Self {
-            blind: [G1::generator(), fixed_left(b"selector/weight")],
-            value: [G1::identity(), G1::generator()],
-            other_blind: [G2::generator(), fixed(b"selector/index")],
-            other_value: [G2::identity(), G2::generator()],
+            blind: [P::base(), P::fixed(b"selector/weight")],
+            value: [P::zero(), P::base()],
+            other_blind: [P::Other::base(), P::Other::fixed(b"selector/index")],
+            other_value: [P::Other::zero(), P::Other::base()],
         }
     }
 
-    pub fn hide(&self, value: Fr, mask: Fr) -> [G1; 2] {
+    pub fn hide(&self, value: Fr, mask: Fr) -> [P; 2] {
         std::array::from_fn(|i| self.blind[i] * mask + self.value[i] * value)
     }
 }

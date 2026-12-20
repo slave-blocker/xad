@@ -3,29 +3,30 @@
 //! equal one. The same weights select all the funding and response rows.
 use super::*;
 use linear::{Linear, Matrix};
+use setup::Element;
 
 #[derive(Clone, Copy)]
-struct Product {
-    left: [G1; 2],
-    right: [G2; 2],
+struct Product<P: Element> {
+    left: [P; 2],
+    right: [P::Other; 2],
 }
 
 #[derive(Clone)]
-pub(super) struct Selection<const ROWS: usize, const COLS: usize> {
-    index: [G2; 2],
-    weights: [[G1; 2]; RING_SIZE - 1],
-    products: [Product; RING_SIZE],
-    link: Linear<ROWS, COLS>,
+pub(super) struct Selection<const ROWS: usize, const COLS: usize, P: Element = G1> {
+    index: [P::Other; 2],
+    weights: [[P; 2]; RING_SIZE - 1],
+    products: [Product<P>; RING_SIZE],
+    link: Linear<ROWS, COLS, P>,
 }
 
-fn difference(bases: &Bases, index: &[G2; 2], slot: usize) -> [G2; 2] {
+fn difference<P: Element>(bases: &Bases<P>, index: &[P::Other; 2], slot: usize) -> [P::Other; 2] {
     std::array::from_fn(|i| index[i] - bases.other_value[i] * Fr::from(slot as u64))
 }
 
-impl Product {
+impl<P: Element> Product<P> {
     fn prove(
-        bases: &Bases,
-        delta: [G2; 2],
+        bases: &Bases<P>,
+        delta: [P::Other; 2],
         weight: Fr,
         mask: Fr,
         index_mask: Fr,
@@ -38,13 +39,13 @@ impl Product {
         }
     }
 
-    fn verify(&self, bases: &Bases, weight: [G1; 2], delta: [G2; 2]) -> Result<()> {
+    fn verify(&self, bases: &Bases<P>, weight: [P; 2], delta: [P::Other; 2]) -> Result<()> {
         for (i, &x) in weight.iter().enumerate() {
             for (j, &y) in delta.iter().enumerate() {
                 check(&[
-                    (x, y),
-                    (-bases.blind[i], self.right[j]),
-                    (-self.left[i], bases.other_blind[j]),
+                    P::pair(x, y),
+                    P::pair(-bases.blind[i], self.right[j]),
+                    P::pair(-self.left[i], bases.other_blind[j]),
                 ])?;
             }
         }
@@ -52,11 +53,11 @@ impl Product {
     }
 }
 
-impl<const R: usize, const C: usize> Selection<R, C> {
+impl<const R: usize, const C: usize, P: Element> Selection<R, C, P> {
     pub fn prove(
-        bases: &Bases,
-        matrix: &Matrix<R, C>,
-        rows: &[[G2; R]; RING_SIZE],
+        bases: &Bases<P>,
+        matrix: &Matrix<R, C, P::Other>,
+        rows: &[[P::Other; R]; RING_SIZE],
         slot: usize,
         witness: &[Fr; C],
         rng: &mut impl CryptoRngCore,
@@ -92,7 +93,7 @@ impl<const R: usize, const C: usize> Selection<R, C> {
         let target_masks = std::array::from_fn(|i| {
             rows.iter()
                 .zip(masks.iter())
-                .map(|(row, mask)| row[i] * mask)
+                .map(|(row, mask)| row[i] * *mask)
                 .sum()
         });
         let link = Linear::prove(bases, matrix, witness, &target_masks, rng);
@@ -106,13 +107,13 @@ impl<const R: usize, const C: usize> Selection<R, C> {
 
     pub fn verify(
         &self,
-        bases: &Bases,
-        matrix: &Matrix<R, C>,
-        rows: &[[G2; R]; RING_SIZE],
+        bases: &Bases<P>,
+        matrix: &Matrix<R, C, P::Other>,
+        rows: &[[P::Other; R]; RING_SIZE],
     ) -> Result<()> {
         // Deriving the final weight enforces the sum without an extra proof.
         let last =
-            std::array::from_fn(|j| bases.value[j] - self.weights.iter().map(|w| w[j]).sum::<G1>());
+            std::array::from_fn(|j| bases.value[j] - self.weights.iter().map(|w| w[j]).sum::<P>());
         let mut targets = Vec::with_capacity(RING_SIZE);
         for (i, row) in rows.iter().enumerate() {
             let weight = self.weights.get(i).copied().unwrap_or(last);
@@ -123,14 +124,14 @@ impl<const R: usize, const C: usize> Selection<R, C> {
     }
 }
 
-impl Encode for Product {
+impl<P: Element> Encode for Product<P> {
     fn encode(&self, out: &mut Vec<u8>) {
         write(&self.left, out);
         write(&self.right, out);
     }
 }
 
-impl Decode for Product {
+impl<P: Element> Decode for Product<P> {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             left: read_array(input)?,
@@ -139,7 +140,7 @@ impl Decode for Product {
     }
 }
 
-impl<const R: usize, const C: usize> Encode for Selection<R, C> {
+impl<const R: usize, const C: usize, P: Element> Encode for Selection<R, C, P> {
     fn encode(&self, out: &mut Vec<u8>) {
         write(&self.index, out);
         for weight in &self.weights {
@@ -150,10 +151,10 @@ impl<const R: usize, const C: usize> Encode for Selection<R, C> {
     }
 }
 
-impl<const R: usize, const C: usize> Decode for Selection<R, C> {
+impl<const R: usize, const C: usize, P: Element> Decode for Selection<R, C, P> {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let index = read_array(input)?;
-        let mut weights = [[G1::identity(); 2]; RING_SIZE - 1];
+        let mut weights = [[P::zero(); 2]; RING_SIZE - 1];
         for weight in &mut weights {
             *weight = read_array(input)?;
         }

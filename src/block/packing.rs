@@ -13,7 +13,7 @@ pub const SLAVE_TARGET_BYTES: usize = 64 * 1024;
 const SLAVE_HEADER: usize = 8 + 2 + 2; // height, transaction count, reserved
 const SUMMARY_HEADER: usize = size_of::<Hash>() + 2 + 4; // hash, payments, image count
 const TICKET: usize = STRANDS * size_of::<Hash>() + WIDTH + 8;
-const REWARD_OUTPUT: usize = 3 * WIDTH + 76 + 8 + 1; // commitment, delivery, epoch and lock flag
+const REWARD_OUTPUT: usize = 3 * WIDTH + 76 + 8 + 1 + 48; // commitment, delivery, epoch, tag and debit key
 // Coinbase total and the mandatory final slave summary are on the master.
 const EMPTY_MASTER: usize = 1 + 8 + 8 + TICKET + 8 + HEADER_BYTES + 4 + SUMMARY_HEADER + 2 * WIDTH;
 const COINBASE_HEADER: usize = 1 + 8 + 8 + 1; // strand, height, amount, outputs
@@ -99,7 +99,7 @@ impl Packing {
 
     fn push_with_limit(&mut self, tx: &Transaction, bytes: usize, limit: usize) -> bool {
         const SELF_TRANSFER: usize =
-            3_650 + 96 + 225 + WIDTH + SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER;
+            3_650 + 96 + 225 + 160 + WIDTH + SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER;
         let reserve = (self.missing_payments().saturating_sub(1) * SELF_TRANSFER)
             .max(self.remaining.saturating_sub(limit));
         if self.remaining < reserve {

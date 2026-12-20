@@ -8,6 +8,8 @@ use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, LazyLock};
 
 mod link;
+pub(crate) mod serial;
+use serial::Serial;
 
 static PARAMS: LazyLock<Parameters> = LazyLock::new(|| {
     Parameters::from_bytes(include_bytes!("funding.bin")).expect("checked funding parameters")
@@ -15,7 +17,7 @@ static PARAMS: LazyLock<Parameters> = LazyLock::new(|| {
 
 // At most three independent ranges and one ring link per input, plus
 // two output ranges. No attachment bytes enter the block weight.
-pub const MAX_PROOF_BYTES: usize = 1_100_000;
+pub const MAX_PROOF_BYTES: usize = 1_200_000;
 type Mask = [Fr; 2];
 
 fn mask_of(mask: Scalar) -> Mask {
@@ -148,8 +150,8 @@ impl FundingProof {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-    fn nonce(&self) -> Point {
-        Point::derive(b"funding/attachment/v2", &[&self.0])
+    fn nonce(&self) -> Hash {
+        hash(b"funding/attachment/v3", &[&self.0])
     }
 }
 
@@ -232,10 +234,8 @@ fn public_ring(ids: &References) -> bool {
 }
 
 struct Context {
-    strand: Strand,
     scale: DecimalScale,
     boundary: u64,
-    fee: u64,
 }
 
 impl Context {
@@ -341,17 +341,16 @@ impl FundingProof {
         let rings: Vec<_> = tx.rings().copied().collect();
         let layout = limits(&rings, tx.outputs().len(), tx.fee())?;
         let context = Context {
-            strand: tx.strand(),
             scale: tx.scale(),
             boundary: tx.expiry_boundary(),
-            fee: tx.fee(),
         };
         let mut reader = Reader::new(&self.0);
         let mut balance = Binding::public(0) - Binding::public(tx.fee());
         let mut prior = Binding::public(0) - Binding::public(tx.migration());
         for item in &tx.core.inputs {
             let debit = Debit::read(&mut reader, &item.ids, &context)?;
-            let ring = link::RingLink::new(chain, &context, &item.ids, item.image, &debit)?;
+            let serial = item.serial.ok_or(Error("missing funding serial"))?;
+            let ring = link::RingLink::new(chain, &context, &item.ids, serial, &debit)?;
             ring.verify(&mut reader)?;
             balance = balance + debit.effective();
             prior = prior + debit.moved;
@@ -375,7 +374,12 @@ impl FundingProof {
             "funding amount mismatch",
         )?;
         require(
-            prior == Binding::hidden(read_array(&mut reader)?),
+            prior
+                == if context.boundary == 0 {
+                    Binding::public(0)
+                } else {
+                    Binding::hidden(read_array(&mut reader)?)
+                },
             "funding migration mismatch",
         )?;
         require(reader.remaining() == 0, "trailing funding bytes")?;
@@ -392,18 +396,16 @@ fn prove(
     rng: &mut impl CryptoRngCore,
 ) -> Result<FundingProof> {
     let context = Context {
-        strand: chain.strand(),
         scale: chain.next_scale(),
         boundary: previous_period(chain.next_height()),
-        fee,
     };
     let mut wire = Vec::new();
     let mut total = Zeroizing::new([Fr::zero(); 2]);
     let mut prior = Zeroizing::new([Fr::zero(); 2]);
     for (spend, ids) in spends.iter().zip(rings) {
         let (debit, masks) = context.debit(ids, spend, &mut wire, rng)?;
-        let image = key_image(spend.opening.secret);
-        let ring = link::RingLink::new(chain, &context, ids, image, &debit)?;
+        let serial = Serial::new(spend.opening.debit)?;
+        let ring = link::RingLink::new(chain, &context, ids, serial, &debit)?;
         let slot = ids
             .binary_search(&spend.id)
             .map_err(|_| Error("missing funding source"))?;
@@ -424,7 +426,9 @@ fn prove(
         }
     }
     write(&*total, &mut wire);
-    write(&*prior, &mut wire);
+    if context.boundary != 0 {
+        write(&*prior, &mut wire);
+    }
     FundingProof::from_bytes(&wire)
 }
 
@@ -466,7 +470,14 @@ pub(crate) fn pay(
                 let (delivery, mask) =
                     InvoiceOutput::create(invoice.address, chain.strand(), value, false, rng)?;
                 (
-                    Output::from_invoice(delivery, invoice.nonce, scale, value, mask),
+                    Output::from_invoice(
+                        delivery,
+                        invoice.address,
+                        invoice.nonce,
+                        scale,
+                        value,
+                        mask,
+                    ),
                     mask,
                 )
             }
@@ -488,6 +499,25 @@ pub(crate) fn pay(
     Ok((tx, extra))
 }
 
+// Exercise the monetary verifier directly. These mutations leave the
+// attachment and its digest untouched and skip all authorization checks.
+#[cfg(test)]
+pub(crate) fn check_exact_transfer(chain: &Ledger, tx: &Transaction, proof: &FundingProof) {
+    assert_eq!(tx.outputs().len(), 1);
+    let mut changed = tx.clone();
+    changed.auth.clear();
+    proof.verify(chain, &changed).unwrap();
+    let credit = changed.core.outputs[0].binding.as_deref_mut().unwrap();
+    *credit = *credit + Binding::public(1);
+    assert_eq!(
+        proof.verify(chain, &changed),
+        Err(Error("funding amount mismatch"))
+    );
+    let mut changed = tx.clone();
+    changed.core.fee += 1;
+    assert!(proof.verify(chain, &changed).is_err());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,18 +534,22 @@ mod tests {
             .unwrap();
         let mut bytes = Vec::new();
         output.write_payment(&mut bytes);
-        assert_eq!(bytes.len(), 277);
+        assert_eq!(bytes.len(), 325);
         let mut copy = Output::read_payment(&mut Reader::new(&bytes), scale).unwrap();
         assert_eq!(
             copy.open(&owner, strand, Role::Ordinary).unwrap().amount,
             42
         );
+        let key = copy.debit.take().unwrap();
+        copy.debit = Some(Box::new(*key + G1::generator()));
+        assert!(copy.open(&owner, strand, Role::Ordinary).is_none());
+        copy.debit = Some(key);
         copy.binding = Some(Box::new(Binding::opening(43, mask)));
         assert!(copy.open(&owner, strand, Role::Ordinary).is_none());
         let mut bad = bytes.clone();
         bad[180] = 0;
         assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
-        bad[180] = 4;
+        bad[180] = 8;
         bad[181..].fill(0xff);
         assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
         assert!(Output::read_payment(&mut Reader::new(&bytes[..bytes.len() - 1]), scale).is_err());
@@ -525,10 +559,8 @@ mod tests {
     fn old_amount_rounding_is_bound_without_the_ordinary_commitment() {
         let scale = DecimalScale::at_height(HISTORY_LIMIT + 1).with_shortfall(100);
         let context = Context {
-            strand: Strand::new(0).unwrap(),
             scale,
             boundary: HISTORY_LIMIT,
-            fee: 2,
         };
         let ids = std::array::from_fn(|i| OutputId {
             height: RETAIN + 1 + i as u64,
@@ -539,6 +571,7 @@ mod tests {
             action: Action::Ordinary,
             opening: Opening {
                 amount: 1000,
+                debit: nonzero(&mut OsRng),
                 mask: random(&mut OsRng),
                 secret: random(&mut OsRng),
             },

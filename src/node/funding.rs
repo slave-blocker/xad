@@ -242,7 +242,12 @@ impl Node {
         let mut first = FIRST_PAYMENT_INDEX;
         for tx in block.transactions() {
             let id = tx.id();
-            if pool.entries.get(&id).is_some_and(|p| p.funding.is_some()) {
+            // The txid is only a lookup hint. Certify the exact checked bytes.
+            if pool
+                .entries
+                .get(&id)
+                .is_some_and(|p| p.funding.is_some() && p.tx.bytes() == tx.bytes())
+            {
                 positions.push((id, first));
             }
             first += tx.outputs().len() as u32;
@@ -288,7 +293,7 @@ impl Node {
             };
             let mut first = FIRST_PAYMENT_INDEX;
             for tx in block.transactions() {
-                if tx.id() == id {
+                if tx.id() == id && pending.tx.bytes() == tx.bytes() {
                     cache.confirm(height, first, id, pending.funding.take().unwrap());
                     break;
                 }

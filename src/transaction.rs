@@ -23,14 +23,16 @@ pub const MAX_INPUTS: usize = 16;
 // References, action tag, image, pseudo-output and the mandatory CLSAG.
 // Swap inputs carry additional bytes. Used only to bound wire list lengths.
 pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
-    RING_SIZE * (8 + 4) + 1 + 2 * WIDTH + (RING_SIZE + 2) * WIDTH;
+    RING_SIZE * 2 + 1 + 2 * WIDTH + (RING_SIZE + 2) * WIDTH;
 mod expiry;
+mod references;
 use expiry::Projection;
+use fail_stop::funding::serial::{Possession, Serial};
 
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 
 pub(crate) trait View {
     fn strand(&self) -> Strand;
@@ -109,6 +111,7 @@ impl Decode for Action {
 struct Input {
     ids: References,
     action: Action,
+    serial: Option<Serial>,
     image: Point,
     pseudo: Point,
     conversion: Option<Conversion>,
@@ -117,10 +120,11 @@ struct Input {
 
 impl Encode for Input {
     fn encode(&self, out: &mut Vec<u8>) {
-        for id in self.ids {
-            id.encode(out);
-        }
+        references::encode(&self.ids, out);
         self.action.encode(out);
+        if let Some(serial) = self.serial {
+            serial.encode(out);
+        }
         self.image.encode(out);
         self.pseudo.encode(out);
         if let Some(conversion) = self.conversion {
@@ -132,16 +136,17 @@ impl Encode for Input {
 
 impl Input {
     fn read(input: &mut Reader<'_>, scale: DecimalScale) -> Result<Self> {
-        let mut ids = [OutputId {
-            height: 0,
-            index: 0,
-        }; RING_SIZE];
-        for id in &mut ids {
-            *id = OutputId::decode(input)?;
-        }
+        let ids = references::decode(input)?;
+        let action = Action::decode(input)?;
+        let serial = action
+            .lock()
+            .is_none()
+            .then(|| Serial::decode(input))
+            .transpose()?;
         Ok(Self {
             ids,
-            action: Action::decode(input)?,
+            action,
+            serial,
             image: Point::decode(input)?,
             pseudo: Point::decode(input)?,
             conversion: if Conversion::required(ids[0], scale)? {
@@ -212,6 +217,11 @@ impl Input {
         } else {
             require(auth.link.is_none(), "extraneous swap binding")?;
         }
+        match (self.serial, &auth.possession) {
+            (Some(serial), Some(proof)) => proof.verify(&message, serial)?,
+            (None, None) => {}
+            _ => return Err(Error("missing serial possession")),
+        }
         self.statement(&ring, message).verify(&auth.clsag)
     }
 }
@@ -219,6 +229,7 @@ impl Input {
 #[derive(Clone)]
 struct Authorization {
     clsag: Signature,
+    possession: Option<Possession>,
     link: Option<Proof>,
 }
 
@@ -239,7 +250,7 @@ struct Core {
     outputs: Vec<Output>,
     range: RangeProof,
     // A detached funding proof can occupy this transcript nonce.
-    nonce: Point,
+    nonce: Hash,
 }
 
 impl Encode for Transaction {
@@ -247,6 +258,9 @@ impl Encode for Transaction {
         self.encode_statement(out);
         for auth in &self.auth {
             auth.clsag.encode(out);
+            if let Some(proof) = &auth.possession {
+                proof.encode(out);
+            }
             if let Some(proof) = &auth.link {
                 proof.encode(out);
             }
@@ -271,7 +285,7 @@ impl Decode for Transaction {
         let outputs = (0..count)
             .map(|_| Output::read_payment(input, scale))
             .collect::<Result<_>>()?;
-        let nonce = Point::decode(input)?;
+        let nonce = input.array()?;
         require(u8::decode(input)? == 0, "unsupported projection tag")?;
         let range = RangeProof::decode(input)?;
         let projection = Projection::decode(input)?;
@@ -283,7 +297,12 @@ impl Decode for Transaction {
                 .lock()
                 .map(|_| Proof::decode(input))
                 .transpose()?;
-            auth.push(Authorization { clsag, link });
+            let possession = item.serial.map(|_| Possession::decode(input)).transpose()?;
+            auth.push(Authorization {
+                clsag,
+                link,
+                possession,
+            });
         }
         Ok(Self {
             core: Core {
@@ -373,6 +392,10 @@ impl Transaction {
         self.core.inputs.iter().map(|item| item.image.compress())
     }
 
+    pub(crate) fn serials(&self) -> impl Iterator<Item = Serial> + '_ {
+        self.core.inputs.iter().filter_map(|input| input.serial)
+    }
+
     pub(crate) fn actions(&self) -> impl Iterator<Item = Action> + '_ {
         self.core.inputs.iter().map(|item| item.action)
     }
@@ -434,6 +457,17 @@ impl Transaction {
                 !view.spent(&image) && changes.images.insert(image),
                 "spent key image",
             )?;
+            require(
+                input.serial.is_some() == input.action.lock().is_none(),
+                "wrong serial mode",
+            )?;
+            if let Some(serial) = input.serial {
+                let marker = serial.marker();
+                require(
+                    !view.spent(&marker) && changes.images.insert(marker),
+                    "spent debit serial",
+                )?;
+            }
             if let Some(lock) = input.action.lock() {
                 require(
                     !view.consumed(lock) && changes.locks.insert(lock),
@@ -523,6 +557,12 @@ impl Spend {
         let input = Input {
             ids,
             action: self.action,
+            serial: self
+                .action
+                .lock()
+                .is_none()
+                .then(|| Serial::new(self.opening.debit))
+                .transpose()?,
             image: key_image(self.opening.secret),
             pseudo: commitment(units, mask),
             conversion,
@@ -563,7 +603,15 @@ impl Spend {
             .action
             .lock()
             .map(|_| Proof::bind_image(&message, secret, rng));
-        Ok(Authorization { clsag, link })
+        let possession = input
+            .serial
+            .map(|serial| Possession::prove(&message, serial, self.opening.debit, rng))
+            .transpose()?;
+        Ok(Authorization {
+            clsag,
+            link,
+            possession,
+        })
     }
 }
 
@@ -610,7 +658,8 @@ pub(crate) fn build(
         outputs.push(output);
         openings.push((payment.amount, mask));
     }
-    let nonce = crate::crypto::curve::G * random(rng);
+    let mut nonce = [0; 32];
+    rng.fill_bytes(&mut nonce);
     finish(view, spends, &rings, outputs, openings, nonce, fee, rng)
 }
 
@@ -621,7 +670,7 @@ fn finish(
     rings: &[References],
     outputs: Vec<Output>,
     mut openings: Zeroizing<Vec<(u64, Scalar)>>,
-    nonce: Point,
+    nonce: Hash,
     fee: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {

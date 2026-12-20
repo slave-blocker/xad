@@ -676,7 +676,7 @@ impl Console {
                 let (tx, proof) = if let Some(receiver) = self.wallets.get(*invoice) {
                     payer.send_with_proof(chain, receiver.wallet.address(), value, fee)?
                 } else {
-                    let invoice = FundingInvoice::from_bytes(&mining::decode(invoice, 136)?)?;
+                    let invoice = FundingInvoice::from_bytes(&mining::decode(invoice, 184)?)?;
                     payer.send_funded(node, strand, invoice, value, fee)?
                 };
                 report_migration(&tx);

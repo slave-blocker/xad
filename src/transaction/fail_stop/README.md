@@ -42,7 +42,7 @@ have zero fee. The mixed ring includes a previously created private output.
 | Reward split, 3-atom fee | 23,707 |
 | Mixed-ring split, 1-atom fee, 32 reference bytes | 36,483 |
 
-One invoice is 584 bytes off-chain. Validators share 13,636 bytes of
+One invoice is 632 bytes off-chain with the version 6 address. Validators share 13,636 bytes of
 parameters once. Each signature is 936 bytes, the accompanying response
 64 bytes and the selection proof 7,104 bytes. The last figure includes
 15 pairs of G1 points, a pair of G2 points, 16 product proofs of 288
