@@ -12,7 +12,7 @@ own history. Mining tickets link the eight histories, and the wallet can
 exchange funds between them. The console runs all peers locally and opens
 no network sockets.
 
-[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [Security disclaimer](#security-disclaimer) · [Monero donations](#monero-donations)
+[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [Optional proof](#optional-proof-for-an-individual-payment) · [Benchmarks](#optional-proof-benchmarks) · [Security disclaimer](#security-disclaimer) · [Monero donations](#monero-donations)
 
 ## ⛏️ Mining across eight strands
 
@@ -33,6 +33,7 @@ no network sockets.
 ## 🔍 Supply, storage and expiry
 
 - 🧮 **Public accounting** tracks issuance, fees, live balances and expired value using integer arithmetic.
+- 🔎 **Optional conservation proofs** let a recipient check that a confidential payment balanced exactly. [A valid deposit proof can still accompany counterfeit funds](#what-an-exchange-could-miss).
 - ✂️ **Rolling history** discards the oldest 16 months when a strand reaches 32 months of retained history.
 - ♻️ **Wallet renewal** moves funds into newer outputs before the old ones expire.
 - 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
@@ -239,10 +240,52 @@ assumptions, the consensus rules and their correct implementation.
 
 ### Optional proof for an individual payment
 
-A wallet can receive an ordinary payment with no proof and later spend it
-with a [detached conservation proof](src/transaction/fail_stop/FUNDING.md).
-No earlier attachments or special mining rewards are needed. All payments
-use the same ledger, CLSAG rings, public pools and spent-image index.
+**Version 6 lets a sender prove that the current payment conserves value.**
+The sender can attach a proof when spending an ordinary receipt even if
+the previous sender provided none. Both kinds of payment share the same
+ledger on each strand, the same public integer pools and the same spent
+index. Amounts remain confidential and CLSAG still authorizes each input
+in a ring of 16.
+
+The verifier checks that each input selects a distinct ring source and
+that its one-use serial matches that source. It then checks a precise
+equality in atoms, including any scheduled reduction at a history cutoff.
+
+```text
+sum of converted input amounts = sum of output amounts + fee
+```
+
+The [algebraic argument](src/transaction/fail_stop/FUNDING.md) applies to
+the independently bound amounts even if the prover has unlimited computing
+power and knows the scalar of the ordinary amount generator H. It assumes
+fixed, validated ledger records, checked parameters and correct group,
+pairing and integer arithmetic. The proof does not identify the CLSAG
+signer or establish ownership. The construction is experimental and
+unaudited.
+
+#### What an exchange could miss
+
+Suppose an earlier transfer created unbacked XAD worth **$1 million**
+and escaped detection. The holder could deposit that XAD at an exchange
+and supply a **valid proof**. The deposit can move exactly the amount
+recorded in the earlier outputs, accounting for fees, without creating
+another atom. An exchange that credits the deposit solely on that proof
+could let the holder cash out counterfeit funds.
+
+Even a node with **every slave block** can be missing the earlier proof.
+The blocks contain the payments. Senders choose whether to supply the
+extra evidence separately. Without it, validators check that the serial
+has not been used before, but cannot independently establish that it
+matches the source. A missing or invalid proof alone establishes neither
+inflation nor theft.
+
+To extend the argument back to issuance, every validator would have to
+check each reward against the issuance and fee rules and enforce conservation
+on every transfer from genesis, including renewals and swap settlements.
+The current protocol leaves verification optional. The proof builder
+supports ordinary payments with up to 16 inputs and one or two outputs.
+
+#### Trying it locally
 
 The following console example assumes open wallets and mature funds on
 strand 0. The fee and amount are in atoms.
@@ -259,15 +302,9 @@ private offline invoice with `invoice Bob` and give its hex to Alice in
 place of the wallet name. Use `funding miner` for a miner advertising
 verification, or `funding off` to skip extras. After confirmation,
 `funded` lists receipts whose **creating payment** was locally checked.
-Those coins are included in the ordinary balance. Earlier payments remain
-outside the claim. Missing or invalid evidence does not establish inflation.
-
-For a fixed ledger and transaction, the algebraic proof selects a distinct
-source for each debit and checks exact integer conservation, even for an
-unbounded prover. All ordinary spends carry a one-use serial. Only the
-optional proof checks that the serial matches the selected source. An
-unchecked payment can violate that link. A later check cannot establish
-that earlier transfers were sound. See the [argument and limitations](src/transaction/fail_stop/FUNDING.md).
+Those coins are included in the ordinary balance. Peers that carry the
+proof can see that the sender opted in. The proof stays outside blocks
+and adds no bytes to the on-chain payment.
 
 **Development format change.** Version 6 uses shorter ring references,
 a 48-byte debit key on each ordinary output and reward, and a 48-byte
@@ -276,6 +313,52 @@ bootstrap one-input, one-output payment is 3,456 bytes. The large
 conservation proof stays off chain. All nodes need the new format, even
 with verification off. Keep earlier histories, invoices, addresses and
 saved swap sessions separate.
+
+### Optional proof benchmarks
+
+The creator’s machine runs an **Intel Xeon E3-1270 v3 @ 3.50 GHz**
+(4 cores, 8 hardware threads). The [benchmark](src/transaction/fail_stop/funding/benchmark.rs)
+used one thread on x86-64 Linux, Rust 1.88.0 and a release build of
+XAD version 6 at `256ce04`. Each time is the median of five runs after
+one warm-up per case. Sizes are serialized bytes. Payment sizes show
+the observed range when the randomly selected decoys changed it.
+
+| Input source | Inputs → outputs | Create proof | Verify proof | Proof bytes | Payment bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bootstrap rewards | 1 → 1 | 0.298 s | 0.344 s | 8,512 | 3,456 |
+| Bootstrap rewards | 1 → 2 | 0.996 s | 1.064 s | 21,472 | 3,885 |
+| Bootstrap rewards | 2 → 2 | 2.940 s | 3.357 s | 55,840 | 5,902 |
+| Private receipts | 1 → 1 | 1.447 s | 1.626 s | 27,856 | 3,458–3,459 |
+| Private receipts | 1 → 2 | 3.702 s | 4.083 s | 66,736 | 3,886–3,891 |
+| Private receipts | 2 → 2 | 5.118 s | 5.762 s | 94,528 | 5,908–5,911 |
+
+**Why the difference?** In a ring made entirely of public rewards,
+the verifier already knows the possible amounts. A ring containing a
+private receipt needs an independent range proof. For two inputs this
+adds 38,688 bytes to the detached proof. The payment itself still
+carries only the standard version 6 fields.
+
+Creation includes encoding the proof and hashing it for the signed
+payment. Verification includes reading the proof bytes and checking
+all its equations. The benchmark separately builds, signs, decodes and
+validates each payment. These timings exclude that work, ledger setup,
+mining and network latency.
+
+The test retains every slave body. It measures individual candidate
+payments at heights 61 and 71 on strand 0, before any history cut.
+Single-output transfers pay zero fees. Two-output payments pay one atom.
+At height 61 the two-input case measures an individual payment only.
+The block must use all 16 mature rewards for 16 separate payments.
+The test confirms those ordinary payments without attachments and uses
+their mature outputs for the private cases. Later expiry conversions
+can require larger proofs.
+
+Reproduce the measurements from the repository root with the following
+command. The test uses simulated ticket work and runs only on request.
+
+```sh
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --release --locked --lib benchmark_optional_funding -- --ignored --nocapture
+```
 
 ### If amount commitments lose all binding
 

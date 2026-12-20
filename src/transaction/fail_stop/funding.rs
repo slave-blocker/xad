@@ -7,6 +7,8 @@ use crate::protocol::{FIRST_PAYMENT_INDEX, coinbase_outputs, previous_period};
 use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, LazyLock};
 
+#[cfg(test)]
+mod benchmark;
 mod link;
 pub(crate) mod serial;
 use serial::Serial;
