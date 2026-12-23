@@ -7,15 +7,11 @@ use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::hash;
 use crate::ledger::Ledger;
 use crate::output::{Address, Payment, Role, Terms};
-use crate::protocol::{OutputId, SPEND_AGE, Strand, expiry};
+use crate::protocol::{OutputId, SWAP_MARGIN, Strand, check_swap_window, previous_period};
 use crate::transaction::{self, Action, Spend, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
-
-// Development wallet safety margins, measured separately on each strand.
-// Proof of work provides no absolute finality or bound on relative speed.
-const MARGIN: u64 = SPEND_AGE * 2;
 
 #[derive(Clone, Copy)]
 pub struct Leg {
@@ -40,6 +36,9 @@ impl Leg {
 
 impl Encode for Leg {
     fn encode(&self, out: &mut Vec<u8>) {
+        // A legacy leg starts with a strand number (0..7). Never
+        // reinterpret one of its amounts at the four-place scale.
+        out.push(0x74);
         self.strand.encode(out);
         self.scale.encode(out);
         self.amount.encode(out);
@@ -49,6 +48,7 @@ impl Encode for Leg {
 
 impl Decode for Leg {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        require(u8::decode(input)? == 0x74, "unsupported swap denomination")?;
         Ok(Self {
             strand: Strand::decode(input)?,
             scale: DecimalScale::decode(input)?,
@@ -124,35 +124,24 @@ impl Offer {
         )
     }
 
+    // Both calendars are local. Proof of work provides no absolute
+    // finality or bound on the relative speed of the two strands.
+    fn funding_deadlines(&self, first_at: u64, second_at: u64) -> Result<()> {
+        check_swap_window(first_at, self.first.refund_at)?;
+        check_swap_window(second_at, self.second.refund_at)?;
+        let long = self.first.refund_at - first_at;
+        let short = self.second.refund_at - second_at;
+        require(
+            long.saturating_sub(short) >= SWAP_MARGIN,
+            "unsafe relative deadlines",
+        )
+    }
+
     fn funding_windows(&self, first: &Ledger, second: &Ledger) -> Result<()> {
         self.pair(first, second)?;
-        let long = self.first.refund_at.saturating_sub(first.next_height());
-        let short = self.second.refund_at.saturating_sub(second.next_height());
-        require(
-            short >= SPEND_AGE + MARGIN && long.saturating_sub(short) >= MARGIN,
-            "unsafe relative deadlines",
-        )?;
+        self.funding_deadlines(first.next_height(), second.next_height())?;
         for (leg, chain) in [(self.first, first), (self.second, second)] {
-            let active = chain.next_scale();
-            let units = leg.units(active)?;
-            require(units > 0, "swap rounded to zero")?;
-            // If recovery crosses a cut, no expiry is the worst case.
-            // Use this bound only to protect the refund, never to set a rate.
-            let deadline = leg.refund_at.saturating_add(MARGIN);
-            if let Some(cut) = active.next_cut_height().filter(|&cut| cut < deadline) {
-                let issuance = (cut - chain.height()) * crate::protocol::subsidy(cut);
-                let maximum = chain.supply().remaining.saturating_add(issuance);
-                let loss = maximum.saturating_sub(crate::amount::RETAINED_LIMIT);
-                let worst = DecimalScale::at_height(cut + 1).with_shortfall(loss);
-                require(
-                    active.value_at(units, worst)? > 0,
-                    "swap would round to zero before recovery",
-                )?;
-            }
-            require(
-                expiry(chain.next_height())?.saturating_sub(leg.refund_at) >= MARGIN,
-                "insufficient time to refund before truncation",
-            )?;
+            require(leg.units(chain.next_scale())? > 0, "swap rounded to zero")?;
         }
         Ok(())
     }
@@ -168,6 +157,20 @@ pub enum State {
     Claimed,
     Refunded,
     Expired,
+}
+
+fn unspent_state(id: OutputId, at: u64, refund_at: u64) -> State {
+    if previous_period(at) != previous_period(id.height)
+        || check_swap_window(id.height, refund_at).is_err()
+    {
+        State::Expired
+    } else if !id.eligible(at) {
+        State::Immature
+    } else if at < refund_at {
+        State::Claimable
+    } else {
+        State::Refundable
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,7 +230,7 @@ impl Session {
         } else {
             0u8.encode(out);
         }
-        // Funding can be prepared on both sides of a cut.
+        // Keep the existing wire format for saved funding variants.
         (self.funding.len() as u8).encode(out);
         for funding in &self.funding {
             funding.encode(out);
@@ -312,16 +315,14 @@ impl Session {
                 // The condition is public once a leg is funded. An
                 // unrelated deposit with a copied condition cannot
                 // satisfy the offer or obstruct the correct leg.
-                if opening.amount != leg.units(output.scale())?
-                    || expiry(id.height)?.saturating_sub(leg.refund_at) < MARGIN
-                {
+                if opening.amount != leg.units(output.scale())? {
                     continue;
                 }
                 require(found.replace(id).is_none(), "ambiguous swap funding")?;
             }
         }
         let Some(id) = found else {
-            let state = if chain.next_height() >= leg.refund_at {
+            let state = if check_swap_window(chain.next_height(), leg.refund_at).is_err() {
                 State::Expired
             } else if own && !self.funding.is_empty() {
                 State::Pending
@@ -335,13 +336,7 @@ impl Session {
             });
         };
         let mut revealed = None;
-        let mut state = if !id.eligible(chain.next_height()) {
-            State::Immature
-        } else if chain.next_height() < leg.refund_at {
-            State::Claimable
-        } else {
-            State::Refundable
-        };
+        let mut state = unspent_state(id, chain.next_height(), leg.refund_at);
         if chain.consumed(id) {
             for action in chain.settlements() {
                 match action {
@@ -480,7 +475,7 @@ impl Wallet {
                 "different fee on a prepared swap",
             )?;
             if saved.scale() == chain.next_scale()
-                && saved.expiry_boundary() == crate::protocol::previous_period(chain.height() + 1)
+                && saved.expiry_boundary() == previous_period(chain.next_height())
             {
                 chain.validate_transaction(saved)?;
                 return Ok(saved.clone());
@@ -518,7 +513,7 @@ impl Wallet {
                 let long = offer.first.refund_at.saturating_sub(first.next_height());
                 let short = offer.second.refund_at.saturating_sub(second.next_height());
                 require(
-                    short >= MARGIN && long.saturating_sub(short) >= MARGIN,
+                    short >= SWAP_MARGIN && long.saturating_sub(short) >= SWAP_MARGIN,
                     "unsafe claim window",
                 )?;
             }
@@ -586,5 +581,88 @@ impl Wallet {
             fee,
             &mut OsRng,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FIRST_PAYMENT_INDEX, HISTORY_LIMIT, RETAIN, SPEND_AGE, expiry};
+
+    #[test]
+    fn both_strands_need_time_to_refund_before_their_own_rollover() -> Result<()> {
+        let first = Leg {
+            strand: Strand::new(0)?,
+            scale: DecimalScale::default(),
+            amount: 1,
+            refund_at: RETAIN - SWAP_MARGIN,
+        };
+        let second = Leg {
+            strand: Strand::new(1)?,
+            refund_at: HISTORY_LIMIT - SWAP_MARGIN,
+            ..first
+        };
+        let mut offer = Offer {
+            initiator: Wallet::new().address(),
+            counterparty: Wallet::new().address(),
+            first,
+            second,
+            condition: [1; 32],
+        };
+        let short = SPEND_AGE + SWAP_MARGIN;
+        let a = first.refund_at - short - 2 * SWAP_MARGIN;
+        let b = second.refund_at - short;
+        offer.funding_deadlines(a, b)?;
+        assert!(offer.funding_deadlines(a, b + 1).is_err());
+        assert!(offer.funding_deadlines(a + SWAP_MARGIN + 1, b).is_err());
+        offer.first.refund_at += 1;
+        assert!(offer.funding_deadlines(a, b).is_err());
+        offer.first = first;
+        offer.second.refund_at += 1;
+        assert!(offer.funding_deadlines(a, b).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn swap_window_is_checked_at_confirmation_and_ends_before_output_expiry() -> Result<()> {
+        let refund = RETAIN - SWAP_MARGIN;
+        let start = refund - SPEND_AGE - SWAP_MARGIN;
+        check_swap_window(start, refund)?;
+        assert!(check_swap_window(start + 1, refund).is_err());
+        assert!(check_swap_window(start, RETAIN + 1).is_err());
+        assert!(check_swap_window(u64::MAX - 100, u64::MAX).is_err());
+        let id = OutputId {
+            height: start,
+            index: FIRST_PAYMENT_INDEX,
+        };
+        let status = |at| unspent_state(id, at, refund);
+        assert_eq!(status(start + SPEND_AGE - 1), State::Immature);
+        assert_eq!(status(start + SPEND_AGE), State::Claimable);
+        assert_eq!(status(refund - 1), State::Claimable);
+        assert_eq!(status(refund), State::Refundable);
+        assert!(id.eligible(RETAIN + 1) && expiry(start)? > RETAIN + 1);
+        assert_eq!(status(RETAIN + 1), State::Expired);
+        assert_eq!(unspent_state(id, RETAIN + 1, RETAIN + 50), State::Expired);
+        // A reorg back into the funding period restores the refund path.
+        assert_eq!(status(RETAIN), State::Refundable);
+        Ok(())
+    }
+
+    #[test]
+    fn one_atom_swap_leg_rejects_the_legacy_denomination() -> Result<()> {
+        let leg = Leg {
+            strand: Strand::new(0)?,
+            scale: DecimalScale::default(),
+            amount: 1,
+            refund_at: 100,
+        };
+        let wire = leg.bytes();
+        let decoded = Leg::from_bytes(&wire)?;
+        assert_eq!(
+            decoded.scale.format_xad(decoded.amount.into()),
+            "0.0001 XAD"
+        );
+        assert!(Leg::from_bytes(&wire[1..]).is_err());
+        Ok(())
     }
 }

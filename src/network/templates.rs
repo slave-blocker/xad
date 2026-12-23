@@ -17,7 +17,7 @@ impl Network {
             .nodes
             .keys()
             .copied()
-            .filter(|&p| self.peers(p).next().is_some())
+            .filter(|&p| self.nodes[&p].halt_proof().is_none() && self.peers(p).next().is_some())
             .collect();
         for strand in Strand::all() {
             if !peers
@@ -53,7 +53,9 @@ impl Network {
         let mut missing = BTreeMap::new();
         let links: Vec<_> = self.peers(local).collect();
         for remote in links {
-            let ballot = &snapshots[&remote];
+            let Some(ballot) = snapshots.get(&remote) else {
+                continue;
+            };
             if ballot.parent != parent {
                 continue;
             }

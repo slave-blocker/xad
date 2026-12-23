@@ -1,0 +1,346 @@
+use super::*;
+use crate::output::{Account, Terms};
+use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, HISTORY_LIMIT, RETAIN};
+use rand_core::OsRng;
+use std::collections::BTreeMap;
+
+pub(super) struct Chain {
+    pub(super) height: u64,
+    pub(super) scale: DecimalScale,
+    pub(super) outputs: BTreeMap<OutputId, Output>,
+}
+
+impl View for Chain {
+    fn strand(&self) -> Strand {
+        Strand::new(0).unwrap()
+    }
+    fn next_height(&self) -> u64 {
+        self.height
+    }
+    fn next_scale(&self) -> DecimalScale {
+        self.scale
+    }
+    fn record(&self, id: OutputId) -> Option<RingRecord> {
+        let output = self.outputs.get(&id)?;
+        let mut record = output.record();
+        if id.index < FIRST_PAYMENT_INDEX {
+            record.credit = Credit::reward(output, 1000);
+        }
+        Some(record)
+    }
+    fn spent(&self, _: &Compressed) -> bool {
+        false
+    }
+    fn consumed(&self, _: OutputId) -> bool {
+        false
+    }
+    fn used(&self, _: &Compressed) -> bool {
+        false
+    }
+}
+
+impl Chain {
+    pub(super) fn new(height: u64, shortfall: u64, owner: &Account) -> Self {
+        let scale = DecimalScale::at_height(height).with_shortfall(shortfall);
+        let mut chain = Self {
+            height,
+            scale,
+            outputs: BTreeMap::new(),
+        };
+        for i in 0..RING_SIZE {
+            let at = if height <= RETAIN {
+                1
+            } else {
+                RETAIN + 1 + i as u64 * BLOCKS_PER_MONTH
+            };
+            let id = OutputId {
+                height: at,
+                index: if height <= RETAIN { i as u32 } else { 0 },
+            };
+            let reward = Output::reward(
+                owner.address(),
+                chain.strand(),
+                1000,
+                DecimalScale::at_height(at),
+                &mut OsRng,
+            )
+            .unwrap();
+            reward.check_reward(1000).unwrap();
+            chain.outputs.insert(id, reward);
+        }
+        chain
+    }
+
+    pub(super) fn spend(&self, owner: &Account, id: OutputId, action: Action, role: Role) -> Spend {
+        let opening = self.outputs[&id].open(owner, self.strand(), role).unwrap();
+        Spend {
+            id,
+            action,
+            opening,
+        }
+    }
+
+    pub(super) fn pay(&self, spends: &[Spend], mut payments: Vec<Payment>) -> Transaction {
+        let index: Vec<_> = self
+            .outputs
+            .keys()
+            .filter(|id| self.outputs[id].terms().is_none())
+            .copied()
+            .collect();
+        let tx = build(self, &index, spends, &mut payments, 1, &mut OsRng).unwrap();
+        let wire = tx.bytes();
+        let tx = Transaction::from_bytes(&wire).unwrap();
+        assert_eq!(wire, tx.bytes());
+        tx.verify(self).unwrap();
+        tx
+    }
+}
+
+#[test]
+fn payment_and_swap_settlement() {
+    let owner = Account::generate(&mut OsRng);
+    let buyer = Account::generate(&mut OsRng);
+    let mut chain = Chain::new(61, 0, &owner);
+    let id = *chain.outputs.keys().next().unwrap();
+    let preimage = [7; 32];
+    let terms = Terms {
+        condition: hash(b"swap/condition", &[&preimage]),
+        refund_at: 100,
+    };
+    let spend = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
+    let tx = chain.pay(
+        &[spend],
+        vec![
+            Payment::ordinary(owner.address(), 599),
+            Payment {
+                recipient: buyer.address(),
+                amount: 400,
+                swap: Some((terms, owner.address())),
+            },
+        ],
+    );
+    assert_eq!(tx.migration(), 0);
+    let mut wire = tx.bytes();
+    assert_eq!(wire[0], VERSION);
+    wire[0] = 6;
+    assert!(Transaction::from_bytes(&wire).is_err());
+    let mut bad = tx.clone();
+    bad.core.inputs[0].pseudo += *H;
+    assert!(bad.verify(&chain).is_err());
+    let mut bad = tx.clone();
+    bad.auth.clear();
+    assert_eq!(
+        bad.verify(&chain).err(),
+        Some(Error("wrong signature count"))
+    );
+    let output = tx.outputs().iter().find(|o| o.terms().is_some()).unwrap();
+    let lock = OutputId {
+        height: 61,
+        index: FIRST_PAYMENT_INDEX,
+    };
+    chain.outputs.insert(lock, output.clone());
+    chain.height = 71;
+    let claim = chain.spend(&buyer, lock, Action::Claim(lock, preimage), Role::Claim);
+    chain.pay(&[claim], vec![Payment::ordinary(buyer.address(), 399)]);
+    chain.height = terms.refund_at;
+    let refund = chain.spend(&owner, lock, Action::Refund(lock), Role::Refund);
+    chain.pay(&[refund], vec![Payment::ordinary(owner.address(), 399)]);
+}
+
+#[test]
+fn swaps_cannot_move_a_lock_across_the_horizon() {
+    let seller = Account::generate(&mut OsRng);
+    let buyer = Account::generate(&mut OsRng);
+    let mut chain = Chain::new(HISTORY_LIMIT + 1, 0, &seller);
+    let lock = OutputId {
+        height: HISTORY_LIMIT - 20,
+        index: FIRST_PAYMENT_INDEX,
+    };
+    let preimage = [4; 32];
+    let terms = Terms {
+        condition: hash(b"swap/condition", &[&preimage]),
+        refund_at: HISTORY_LIMIT + 50,
+    };
+    let (deposit, _) = Payment {
+        recipient: buyer.address(),
+        amount: 400,
+        swap: Some((terms, seller.address())),
+    }
+    .seal(
+        chain.strand(),
+        DecimalScale::at_height(lock.height),
+        &mut OsRng,
+    )
+    .unwrap();
+    assert!(deposit.check_window(lock.height).is_err());
+    chain.outputs.insert(lock, deposit);
+    for (account, action, role) in [
+        (&buyer, Action::Claim(lock, preimage), Role::Claim),
+        (&seller, Action::Refund(lock), Role::Refund),
+    ] {
+        if role == Role::Refund {
+            chain.height = terms.refund_at;
+        }
+        let spend = chain.spend(account, lock, action, role);
+        let mut payments = [Payment::ordinary(account.address(), 399)];
+        assert_eq!(
+            build(&chain, &[], &[spend], &mut payments, 1, &mut OsRng).err(),
+            Some(Error("older inputs require a renewal batch"))
+        );
+    }
+}
+
+#[test]
+fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
+    let owner = Account::generate(&mut OsRng);
+    let mut chain = Chain::new(HISTORY_LIMIT + 1, 100, &owner);
+    let id = *chain.outputs.keys().next().unwrap();
+    let old = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
+    let ring: References = chain
+        .outputs
+        .keys()
+        .copied()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let payment = Payment::ordinary(owner.address(), 998);
+    assert_eq!(
+        build(
+            &chain,
+            &ring,
+            std::slice::from_ref(&old),
+            &mut [payment],
+            1,
+            &mut OsRng
+        )
+        .err(),
+        Some(Error("older inputs require a renewal batch"))
+    );
+    assert_eq!(old.units(chain.scale)?, 999);
+    let (output, mask) = payment.seal(chain.strand(), chain.scale, &mut OsRng)?;
+    let tx = finish(
+        &chain,
+        &[old],
+        &[ring],
+        vec![output],
+        Zeroizing::new(vec![(998, mask)]),
+        Mode::Member {
+            directory: [7; 32],
+            commitment: [3; 32],
+        },
+        1,
+        &mut OsRng,
+    )?;
+    let tx = Transaction::from_bytes(&tx.bytes())?;
+    tx.verify_payment(&chain)?;
+    assert_eq!(tx.verify(&chain).err(), Some(Error("incomplete renewal")));
+    assert!(Projection::from_bytes(&[1]).is_err());
+    // Simulate inclusion as one member of a verified batch.
+    let current_id = OutputId {
+        height: chain.height,
+        index: FIRST_PAYMENT_INDEX,
+    };
+    chain.outputs.insert(current_id, tx.outputs()[0].clone());
+    chain.height += 10;
+    // The old ring is still eligible. Its members cannot fill a new ring.
+    let index = chain.outputs.keys().copied().collect::<Vec<_>>();
+    assert!(select::rings(&index, &[current_id], chain.height, &mut OsRng).is_err());
+    for i in 1..RING_SIZE {
+        let (mut decoy, mask) = Payment::ordinary(owner.address(), 998).seal(
+            chain.strand(),
+            chain.scale,
+            &mut OsRng,
+        )?;
+        decoy.bounds = tx.outputs()[0].bounds;
+        decoy.binding = Some(Box::new(fail_stop::funding::Binding::normalized(998, mask)));
+        chain.outputs.insert(
+            OutputId {
+                index: FIRST_PAYMENT_INDEX + i as u32,
+                ..current_id
+            },
+            decoy,
+        );
+    }
+    let current = chain.spend(&owner, current_id, Action::Ordinary, Role::Ordinary);
+    let second = chain.pay(&[current], vec![Payment::ordinary(owner.address(), 997)]);
+    assert_eq!(second.migration(), 0);
+    assert!(
+        second
+            .references()
+            .all(|member| member.height > HISTORY_LIMIT)
+    );
+    let mut mixed = tx.clone();
+    mixed.projection = Projection::Current;
+    mixed.core.inputs.push(second.core.inputs[0].clone());
+    mixed.auth.push(second.auth[0].clone());
+    assert_eq!(
+        mixed.effects(&chain).err(),
+        Some(Error("transaction crosses expiry periods"))
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_input_payment_and_change() {
+    let owner = Account::generate(&mut OsRng);
+    let chain = Chain::new(61, 0, &owner);
+    let spends: Vec<_> = chain
+        .outputs
+        .keys()
+        .take(2)
+        .map(|&id| chain.spend(&owner, id, Action::Ordinary, Role::Ordinary))
+        .collect();
+    let tx = chain.pay(
+        &spends,
+        vec![
+            Payment::ordinary(owner.address(), 700),
+            Payment::ordinary(owner.address(), 1299),
+        ],
+    );
+    assert!(tx.outputs().iter().all(|o| o.bounds.is_some()));
+    let mut broken = tx.clone();
+    broken.core.proofs[0].funding = FundingProof::from_bytes(&[1]).unwrap();
+    assert!(broken.verify(&chain).is_err());
+    let mut wrong = tx.clone();
+    wrong.core.outputs[0].binding = tx.core.outputs[1].binding.clone();
+    assert!(compact::verify(&chain, &wrong, &tx.core.proofs[0].funding).is_err());
+    let mut bad = tx.clone();
+    bad.core.inputs[1].serial = tx.core.inputs[0].serial;
+    assert_eq!(bad.effects(&chain).err(), Some(Error("spent debit serial")));
+    let mut bad = tx.clone();
+    bad.core.inputs[1].image = tx.core.inputs[0].image;
+    assert_eq!(bad.verify(&chain).err(), Some(Error("spent key image")));
+    let mut bad = tx.clone();
+    bad.core.fee += 1;
+    assert!(bad.verify(&chain).is_err());
+}
+
+#[test]
+fn explicit_payment_dimensions_and_single_period() {
+    for n in 0..=MAX_INPUTS + 1 {
+        for m in 0..=MAX_OUTPUTS + 1 {
+            let payment = (1..=2).contains(&n) && (1..=2).contains(&m);
+            assert_eq!(Projection::Current.check_counts(n, m).is_ok(), payment);
+            assert_eq!(
+                Projection::Member([0; 32]).check_counts(n, m).is_ok(),
+                (n, m) == (1, 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_period_cannot_reclassify_a_pending_payment() {
+    let owner = Account::generate(&mut OsRng);
+    let mut chain = Chain::new(61, 0, &owner);
+    let source = *chain.outputs.keys().next().unwrap();
+    let spend = chain.spend(&owner, source, Action::Ordinary, Role::Ordinary);
+    let tx = chain.pay(&[spend], vec![Payment::ordinary(owner.address(), 999)]);
+    chain.height = RETAIN + 1;
+    assert!(tx.verify(&chain).is_err());
+    let mut relabeled = tx;
+    relabeled.core.boundary = RETAIN;
+    assert!(relabeled.check_period().is_err());
+    assert!(Transaction::from_bytes(&relabeled.bytes()).is_err());
+    assert!(relabeled.verify(&chain).is_err());
+}

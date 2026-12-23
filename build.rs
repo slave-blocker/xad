@@ -1,5 +1,5 @@
 fn main() {
-    let root = env!("CARGO_MANIFEST_DIR");
+    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let target = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let lib = format!("{root}/build/sysroot/usr/lib/{target}-linux-gnu");
     println!("cargo:rerun-if-changed=build.rs");

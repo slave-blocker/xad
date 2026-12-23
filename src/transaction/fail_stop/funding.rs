@@ -1,5 +1,5 @@
-//! Detached conservation check for one signed payment. Every confidential
-//! output commits to an independent value, even without an attachment.
+//! Shared amount bindings, mandatory compact credit proofs and the
+//! independent detached check for an individual payment.
 use super::*;
 use crate::ledger::Ledger;
 use crate::output::{Account, Address};
@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 #[cfg(test)]
 mod benchmark;
+pub(crate) mod compact;
 mod link;
 pub(crate) mod serial;
 use serial::Serial;
@@ -332,7 +333,7 @@ impl FundingProof {
     // before recording any result or forwarding the payment.
     pub(crate) fn verify(&self, chain: &Ledger, tx: &Transaction) -> Result<()> {
         require(
-            tx.core.nonce == self.nonce(),
+            tx.core.proofs.len() == 1 && tx.core.proofs[0].nonce == self.nonce(),
             "different funding attachment",
         )?;
         require(
@@ -419,7 +420,7 @@ fn prove(
     }
     let layout = limits(rings, openings.len(), fee)?;
     for (&(value, mask), limit) in openings.iter().zip(layout) {
-        let masks = mask_of(mask);
+        let masks = [compact::audit_mask(mask); 2];
         if let Some(limit) = limit {
             prove_range(value, limit, masks, &mut wire, rng)?;
         }
@@ -494,7 +495,7 @@ pub(crate) fn pay(
         &rings,
         outputs,
         openings,
-        extra.nonce(),
+        Mode::Payment(extra.nonce()),
         fee,
         rng,
     )?;

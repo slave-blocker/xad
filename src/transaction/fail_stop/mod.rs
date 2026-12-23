@@ -1,5 +1,5 @@
-//! The lab Envelope remains isolated. The node only uses the detached
-//! funding module with ordinary XAD transactions. See FUNDING.md.
+//! The lab Envelope remains isolated. The node embeds compact credit
+//! proofs and optionally relays the older detached funding checks.
 use super::*;
 use crate::output::invoice::InvoiceOutput;
 use crate::protocol::MINER_SHARE;

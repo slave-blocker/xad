@@ -10,7 +10,8 @@ pub(crate) fn previous_period(height: u64) -> u64 {
 
 pub const STRANDS: usize = 8;
 pub const TARGET_SECONDS: u64 = 120;
-pub const ATOMS_PER_XAD: u64 = 1_000_000_000_000;
+pub const DECIMAL_PLACES: usize = 4;
+pub const ATOMS_PER_XAD: u64 = 10u64.pow(DECIMAL_PLACES as u32);
 pub const INITIAL_SUBSIDY: u64 = 264 * ATOMS_PER_XAD / 10;
 pub const TAIL_SUBSIDY: u64 = 6 * ATOMS_PER_XAD / 10;
 
@@ -20,6 +21,8 @@ pub const RETAIN: u64 = 16 * BLOCKS_PER_MONTH;
 /// A full history has two halves. Only the newer half survives each cut.
 pub const HISTORY_LIMIT: u64 = 2 * RETAIN;
 pub const SPEND_AGE: u64 = 10;
+/// Blocks reserved for each of the claim and refund windows on a strand.
+pub(crate) const SWAP_MARGIN: u64 = 2 * SPEND_AGE;
 pub const REWARD_AGE: u64 = 60;
 pub const BOOTSTRAP_HEIGHTS: u64 = 60;
 pub const BOOTSTRAP_OUTPUTS: usize = 16;
@@ -114,7 +117,7 @@ impl GenesisBlock {
     }
 
     pub fn id(&self) -> crate::Hash {
-        crate::crypto::hash(b"genesis/expiry-pools/v1", &[&self.bytes()])
+        crate::crypto::hash(b"genesis/expiry-pools/4dp/v7", &[&self.bytes()])
     }
 }
 
@@ -178,6 +181,22 @@ pub fn expiry(height: u64) -> Result<u64> {
         .ok_or(Error("expiry overflow"))
 }
 
+/// A conditional output must settle in its funding period. It cannot
+/// enter a renewal batch, even though its record survives the rollover.
+pub(crate) fn check_swap_window(funded_at: u64, refund_at: u64) -> Result<()> {
+    require(
+        funded_at > 0 && refund_at.saturating_sub(funded_at) >= SPEND_AGE + SWAP_MARGIN,
+        "insufficient time to claim after maturity",
+    )?;
+    let last = funded_at
+        .checked_next_multiple_of(RETAIN)
+        .ok_or(Error("swap rollover overflow"))?;
+    require(
+        last.saturating_sub(refund_at) >= SWAP_MARGIN,
+        "insufficient time to refund before rollover",
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputId {
     pub height: u64,
@@ -219,21 +238,53 @@ impl Decode for OutputId {
 
 pub type References = [OutputId; RING_SIZE];
 
-/// Probability distributions are wallet policy. Validators check only
-/// eligibility, unique canonical order, and (after bootstrap) distinct months.
+/// The first reward of month 16 is an ordinary decoy even if every
+/// earlier payment in that month created only conditional swap outputs.
+pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
+    at.saturating_sub(start) > RETAIN - BLOCKS_PER_MONTH + REWARD_AGE
+}
+
+/// A ring belongs to its source period. At rollover old rings keep their
+/// monthly rule while the new period starts its own decoy population.
 pub fn validate_references(ids: &References, at: u64) -> Result<()> {
     require(
         ids.iter().all(|id| id.eligible(at)),
         "expired or immature ring member",
     )?;
+    let start = previous_period(ids[0].height);
+    let monthly = monthly_rings(start, at);
     for pair in ids.windows(2) {
         require(pair[0] < pair[1], "unordered or duplicate ring member")?;
-        if at > RETAIN {
+        require(
+            previous_period(pair[1].height) == start,
+            "ring crosses an expiry period",
+        )?;
+        if monthly {
             require(
                 pair[0].month() != pair[1].month(),
                 "two ring members in one month",
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Checking every input separately would still allow a transaction to
+/// combine one legal older ring with a legal current one.
+pub(crate) fn validate_transaction_rings<'a>(
+    rings: impl IntoIterator<Item = &'a References>,
+    at: u64,
+) -> Result<()> {
+    let mut rings = rings.into_iter();
+    let first = rings.next().ok_or(Error("missing input ring"))?;
+    validate_references(first, at)?;
+    let start = previous_period(first[0].height);
+    for ring in rings {
+        validate_references(ring, at)?;
+        require(
+            previous_period(ring[0].height) == start,
+            "transaction crosses expiry periods",
+        )?;
     }
     Ok(())
 }

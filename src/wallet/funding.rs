@@ -16,7 +16,7 @@ impl Wallet {
     pub fn funded_coins(&self, node: &Node, strand: Strand) -> Result<Vec<Coin>> {
         let chain = node.ledger(strand);
         let records = node.funding_records(strand)?;
-        let enough = crate::select::has_ring(chain.ordinary_outputs(), chain.next_height());
+        let available = AvailableRings::new(chain);
         let mut coins = Vec::new();
         for &id in records {
             let Some(output) = chain.output(id) else {
@@ -31,12 +31,7 @@ impl Wallet {
             let amount = output
                 .scale()
                 .value_at(opening.amount, chain.next_scale())?;
-            coins.push(Coin {
-                id,
-                amount,
-                spendable: amount > 0 && enough && id.eligible(chain.next_height()),
-                last_spend_height: expiry(id.height)?,
-            });
+            coins.push(available.coin(id, amount)?);
         }
         Ok(coins)
     }
@@ -76,5 +71,33 @@ impl Wallet {
             targets.push((Target::Address(self.address()), change));
         }
         funding::pay(chain, &spends, targets, fee, &mut OsRng)
+    }
+}
+
+impl Wallet {
+    /// Build one offline self-renewal. Only the signed submission and
+    /// masked share leave the wallet. Never send the source ID separately.
+    pub fn renewal_submission(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+    ) -> Result<transaction::RenewalSubmission> {
+        let output = chain.output(id).ok_or(Error("missing renewal output"))?;
+        let opening = output
+            .open(&self.account, chain.strand(), Role::Ordinary)
+            .ok_or(Error("not a wallet receipt"))?;
+        require(
+            spent_at(chain, &opening).is_none(),
+            "already spent renewal receipt",
+        )?;
+        transaction::RenewalSubmission::for_coin(
+            chain,
+            Spend {
+                id,
+                action: Action::Ordinary,
+                opening,
+            },
+            self.address(),
+        )
     }
 }

@@ -3,9 +3,8 @@
 use super::super::Stored;
 use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
-use crate::crypto::range::MAX_OUTPUTS;
 use crate::protocol::{FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, coinbase_outputs};
-use crate::transaction::{MAX_INPUTS, Transaction};
+use crate::transaction::{BATCH_SIZE, PAYMENT_LIMIT, Transaction};
 use crate::{Error, RING_SIZE, Result, require};
 use std::sync::Arc;
 
@@ -53,8 +52,11 @@ impl Decode for Transfer {
         let outputs = u8::decode(input)?;
         let count = u8::decode(input)?;
         require(
-            (1..=MAX_OUTPUTS).contains(&usize::from(outputs))
-                && (1..=MAX_INPUTS).contains(&usize::from(count)),
+            match (moved, usize::from(count), usize::from(outputs)) {
+                (0, 1..=PAYMENT_LIMIT, 1..=PAYMENT_LIMIT) => true,
+                (1.., BATCH_SIZE, BATCH_SIZE) => fee == BATCH_SIZE as u64 && moved > fee,
+                _ => false,
+            },
             "invalid payment trail counts",
         )?;
         let mut rows = Vec::new();

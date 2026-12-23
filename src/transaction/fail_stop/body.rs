@@ -3,6 +3,7 @@
 //! movement between expiry periods can occur in the experiment.
 use super::*;
 use crate::protocol::RETAIN;
+use crate::protocol::validate_references;
 
 // The only initial amounts are MINER_SHARE, and each spend has one
 // input. By induction no descendant can exceed that public upper bound.

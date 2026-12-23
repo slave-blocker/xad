@@ -1,14 +1,16 @@
 //! A strand checks its reserve after expiry at each consensus cutoff.
-//! Every XAD always has 10^12 atoms, including across a reduction.
+//! Every XAD always has 10,000 atoms, including across a reduction.
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{
-    ATOMS_PER_XAD, HISTORY_LIMIT, INITIAL_SUBSIDY, RETAIN, TAIL_SUBSIDY, last_cutoff,
+    ATOMS_PER_XAD, DECIMAL_PLACES, HISTORY_LIMIT, INITIAL_SUBSIDY, RETAIN, TAIL_SUBSIDY,
+    last_cutoff,
 };
 use crate::{Error, Result, require};
 
 /// One full period of new rewards must fit after each cut.
 pub const RESERVE: u64 = RETAIN * TAIL_SUBSIDY;
-pub const CAPACITY: u64 = u64::MAX;
+// Preserve the original XAD ceiling, rounded down to a whole atom.
+pub const CAPACITY: u64 = 184_467_440_737;
 
 const _: () = assert!(HISTORY_LIMIT as u128 * INITIAL_SUBSIDY as u128 <= CAPACITY as u128);
 pub const RETAINED_LIMIT: u64 = CAPACITY - RESERVE;
@@ -108,7 +110,7 @@ impl DecimalScale {
     }
 
     pub fn places(self) -> i8 {
-        12
+        DECIMAL_PLACES as i8
     }
     pub fn atoms_per_unit(self) -> u64 {
         1
@@ -143,6 +145,6 @@ impl DecimalScale {
 
     pub fn format_xad(self, units: u128) -> String {
         let base = u128::from(ATOMS_PER_XAD);
-        format!("{}.{:012} XAD", units / base, units % base)
+        format!("{}.{:04} XAD", units / base, units % base)
     }
 }

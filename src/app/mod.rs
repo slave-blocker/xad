@@ -10,25 +10,19 @@ use xad::ledger::Ledger;
 use xad::network::Network;
 use xad::node::{FundingMode, Node};
 use xad::protocol::{
-    ATOMS_PER_XAD, BLOCKS_PER_MONTH, HISTORY_LIMIT, RETAIN, Strand, first_retained,
+    ATOMS_PER_XAD, BLOCKS_PER_MONTH, DECIMAL_PLACES, HISTORY_LIMIT, RETAIN, Strand, first_retained,
 };
 use xad::relay::Peer;
 use xad::ticket::RandomX;
-use xad::transaction::{FundingInvoice, Transaction};
+use xad::transaction::{BATCH_SIZE, FundingInvoice, RenewalBatch, RenewalSubmission};
 use xad::wallet::{
     SaleBound, Wallet, sale_bound,
     swap::{Leg, Offer},
 };
-use xad::{Error, Result};
+use xad::{Error, Result, SafetyProof};
 
-pub const PRIVACY_WARNING: &str = "XAD expiry pools. Every transaction publishes its previous-period input total. Even zero can identify the real input.";
-
-fn report_migration(tx: &Transaction) {
-    eprintln!(
-        "Public previous-period inputs total {} atoms.",
-        tx.migration()
-    );
-}
+pub const PRIVACY_WARNING: &str =
+    "Renewals require a full batch. All 64 submissions together reveal the total before mining.";
 
 fn scan_wallet(wallet: &Wallet, chain: &Ledger, automatic_after: Option<u64>) -> Result<()> {
     let strand = chain.strand().index();
@@ -48,16 +42,16 @@ fn scan_wallet(wallet: &Wallet, chain: &Ledger, automatic_after: Option<u64>) ->
             .is_some_and(|&h| h > after)
         {
             eprintln!(
-                "Ordinary wallet spending on strand {strand}. Review with scan-for-scammers NAME {strand}, including expected self-transfers."
+                "Wallet spending on strand {strand}. Review with scan-for-scammers NAME {strand}, including expected self-transfers."
             );
         }
     } else {
         println!(
-            "Strand {strand}   {} pruned masters without payment grouping",
+            "Strand {strand}   {} pruned masters with retained payment records",
             report.pruned_masters
         );
         for (height, count) in &report.ordinary_spends {
-            println!("Height {height}   ordinary wallet inputs spent {count}");
+            println!("Height {height}   payment inputs spent {count}");
         }
     }
     match report.warning {
@@ -100,23 +94,28 @@ pub const HELP: &str = "XAD isolated development console
   wallet new NAME | wallet open NAME | wallet close NAME
   balance NAME STRAND | coins NAME STRAND
   scan-for-scammers NAME STRAND      Review confirmed spending and check payment backing
+  prove-exclusion NAME STRAND        Print proof of a spent image outside its source ring
+  report-proof HEX                   Verify and relay evidence, halting nodes that confirm it
   sale-bound STRAND BUYERS|any MIN_AMOUNT [FIRST LAST] [bodies]
-                                     Add bodies if buyers checked local payment bodies
+                                     Add bodies to use retained per-payment records
   funding [off|relay|miner]          Show capabilities or opt in on this node
   invoice NAME                       Print a private single-use funding invoice
   pay-funded FROM NAME|HEX STRAND AMOUNT FEE  Submit a payment with a separate proof
   funded NAME STRAND                 List checked unspent receipts only
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
-  pay FROM TO STRAND AMOUNT FEE      Prepare and submit a payment
+  pay FROM TO STRAND AMOUNT FEE      Send a compact payment with the conservation proof
   pay-offline FROM TO STRAND AMOUNT FEE  Alias for pay. All payments support offline assembly
-  renew NAME STRAND FEE              Move expiring outputs to newer history
+  renew-share NAME STRAND HEIGHT INDEX  Print one masked renewal submission
+  renew-add HEX                      Check and add one submission to a local batch
+  renew-submit STRAND DIRECTORY      Verify and relay a complete batch
+  renew-drop STRAND DIRECTORY        Discard an unfinished local batch
   offer FROM TO SEND_STRAND AMOUNT DEADLINE RECEIVE_STRAND AMOUNT DEADLINE
   accept NAME FROM OFFER_ID          Accept a local swap offer
   offers NAME | swap NAME OFFER_ID   List offers or refresh settlement state
   fund NAME OFFER_ID FEE | claim NAME OFFER_ID FEE | refund NAME OFFER_ID FEE
   help | quit
 
-Use original integer atoms or exact XAD (e.g. 0.6XAD) for amounts and fees.
+Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts and fees.
 Deadlines are absolute strand heights.
 Slave indices start at zero. Shortening a window discards older local bodies.
 Use XAD_WALLET_PASSWORD through the process environment. No mining starts.";
@@ -132,7 +131,7 @@ fn money(s: &str) -> Result<u128> {
         return s.parse().map_err(|_| invalid);
     };
     let (whole, fraction) = match xad.split_once('.') {
-        Some((a, b)) if digits(b) && b.len() <= 12 => (a, b),
+        Some((a, b)) if digits(b) && b.len() <= DECIMAL_PLACES => (a, b),
         Some(_) => return Err(invalid),
         None => (xad, ""),
     };
@@ -140,7 +139,7 @@ fn money(s: &str) -> Result<u128> {
         return Err(invalid);
     }
     let whole = whole.parse::<u128>().map_err(|_| invalid)?;
-    let fraction = format!("{fraction:0<12}")
+    let fraction = format!("{fraction:0<4}")
         .parse::<u128>()
         .map_err(|_| invalid)?;
     whole
@@ -193,6 +192,7 @@ pub struct Console {
     engine: Option<RandomX>,
     merge: Option<(Peer, mining::Work)>,
     wallets: BTreeMap<String, Unlocked>,
+    renewals: BTreeMap<(Peer, Strand, xad::Hash), RenewalBatch>,
 }
 
 impl Console {
@@ -205,6 +205,7 @@ impl Console {
             engine: None,
             merge: None,
             wallets: BTreeMap::new(),
+            renewals: BTreeMap::new(),
         })
     }
 
@@ -219,6 +220,12 @@ impl Console {
         let node = self.network.node(self.selected)?;
         let peers: Vec<_> = self.network.peers(self.selected).collect();
         println!("{PRIVACY_WARNING}");
+        if let Some(proof) = node.halt_proof() {
+            println!(
+                "HALTED on all strands. Verified evidence {}",
+                mining::hex(&proof.bytes())
+            );
+        }
         println!(
             "XAD dev   node {}   peers {:?}   mining off",
             self.selected, peers
@@ -294,7 +301,7 @@ impl Console {
                     .next_cut_height()
                     .map_or_else(|| "none".into(), |h| h.to_string());
                 println!(
-                    "Height {height}   epoch {}   decimal places 12   next cutoff {next}   maximum {}   reserve {}   subsidy {}",
+                    "Height {height}   epoch {}   decimal places 4   next cutoff {next}   maximum {}   reserve {}   subsidy {}",
                     scale.epoch(),
                     scale.format_xad(xad::amount::CAPACITY.into()),
                     scale.format_xad(xad::amount::RESERVE.into()),
@@ -391,7 +398,7 @@ impl Console {
                     "Assumes one buyer per sale and a scan at every height. These limits do not measure inflation."
                 );
                 if bodies {
-                    println!("Assumes every buyer checked all payment bodies available here.");
+                    println!("Assumes every buyer checked the retained per-payment records.");
                 }
             }
             ["pool", s, h] => {
@@ -612,8 +619,9 @@ impl Console {
                     scale.format_xad(value.total)
                 );
                 println!(
-                    "Up to {} in one payment before fees, using confirmed outputs.",
-                    scale.format_xad(value.one_payment)
+                    "Up to {} in one payment before fees. {} in potential batch inputs.",
+                    scale.format_xad(value.one_payment),
+                    scale.format_xad(value.renewable)
                 );
             }
             ["coins", name, s] => {
@@ -631,6 +639,8 @@ impl Console {
                             "rounded to zero"
                         } else if coin.spendable {
                             "available"
+                        } else if coin.renewable {
+                            "batch candidate"
                         } else {
                             "waiting for maturity or decoys"
                         },
@@ -652,16 +662,17 @@ impl Console {
                     );
                 } else {
                     println!(
-                        "Only the creating payment was checked. These coins are included in the ordinary balance."
+                        "Only the creating payment was checked. These coins are included in the wallet balance."
                     );
                 }
                 for coin in coins {
                     println!(
-                        "height {} index {}   {} atoms with payment proof   spendable {}   last spend height {}",
+                        "height {} index {}   {} atoms with payment proof   spendable {}   batch candidate {}   last spend height {}",
                         coin.id.height,
                         coin.id.index,
                         coin.amount,
                         coin.spendable,
+                        coin.renewable,
                         coin.last_spend_height
                     );
                 }
@@ -679,7 +690,6 @@ impl Console {
                     let invoice = FundingInvoice::from_bytes(&mining::decode(invoice, 184)?)?;
                     payer.send_funded(node, strand, invoice, value, fee)?
                 };
-                report_migration(&tx);
                 let id = mining::hex(&tx.id());
                 let bytes = tx.bytes().len();
                 let extra = proof.as_bytes().len();
@@ -694,16 +704,58 @@ impl Console {
                     money(value)?,
                     money(fee)?,
                 )?;
-                report_migration(&tx);
                 self.network.submit(self.selected, tx)?;
             }
-            ["renew", name, s, fee] => {
+            ["renew-share", name, s, height, index] => {
                 let chain = node.ledger(strand(s)?);
-                let tx = self
-                    .wallet(name)?
-                    .renew(chain, chain.next_scale().exact_units(money(fee)?)?)?;
-                report_migration(&tx);
-                self.network.submit(self.selected, tx)?;
+                let id = xad::protocol::OutputId {
+                    height: amount(height)?,
+                    index: amount(index)?
+                        .try_into()
+                        .map_err(|_| Error("invalid output index"))?,
+                };
+                let submission = self.wallet(name)?.renewal_submission(chain, id)?;
+                println!("{}", mining::hex(&submission.bytes()));
+            }
+            ["renew-add", hex] => {
+                let submission = RenewalSubmission::from_bytes(&mining::decode(hex, 32 * 1024)?)?;
+                let strand = submission.strand();
+                let directory = submission.directory();
+                let key = (self.selected, strand, directory);
+                let chain = node.ledger(strand);
+                let batch = if let Some(batch) = self.renewals.get_mut(&key) {
+                    batch.append(chain, submission)?;
+                    batch
+                } else {
+                    if self.renewals.len() >= 32 {
+                        return Err(Error("local renewal queue full"));
+                    }
+                    let mut batch = RenewalBatch::new(directory);
+                    batch.append(chain, submission)?;
+                    self.renewals.entry(key).or_insert(batch)
+                };
+                println!(
+                    "Directory {}   {} of {BATCH_SIZE} checked",
+                    mining::hex(&directory),
+                    batch.count()
+                );
+            }
+            [cmd @ ("renew-submit" | "renew-drop"), s, hex] => {
+                let directory = mining::decode(hex, 32)?
+                    .try_into()
+                    .map_err(|_| Error("invalid directory"))?;
+                let key = (self.selected, strand(s)?, directory);
+                let batch = self
+                    .renewals
+                    .get(&key)
+                    .ok_or(Error("unknown renewal directory"))?;
+                if *cmd == "renew-submit" {
+                    let tx = batch.settle(node.ledger(key.1))?;
+                    let total = tx.scale().format_xad(tx.migration().into());
+                    self.network.submit(self.selected, tx)?;
+                    println!("Batch total {total} across {BATCH_SIZE} renewals.");
+                }
+                self.renewals.remove(&key);
             }
             _ => return Err(Error("invalid wallet command")),
         }
@@ -804,8 +856,9 @@ impl Console {
                         _ => item.wallet.refund_swap(id, a, b, fee)?,
                     };
                     item.save()?;
-                    report_migration(&tx);
+                    let total = tx.scale().format_xad(tx.migration().into());
                     self.network.submit(self.selected, tx)?;
+                    println!("Batch total {total} across {BATCH_SIZE} renewals.");
                 }
             }
             _ => return Err(Error("invalid swap command")),
@@ -856,11 +909,35 @@ impl Console {
                 Ok(())
             }
             ["status"] => self.status(),
+            ["prove-exclusion", name, s] => {
+                let chain = self.network.node(self.selected)?.ledger(strand(s)?);
+                let wallet = self.wallet(name)?;
+                for (id, _) in chain.outputs() {
+                    if let Ok(proof) = wallet.prove_exclusion(chain, id) {
+                        println!(
+                            "Sharing this proof publicly links output {}:{} to its key image.",
+                            id.height, id.index
+                        );
+                        println!("{}", mining::hex(&proof.bytes()));
+                        return Ok(());
+                    }
+                }
+                Err(Error("no provable exclusion in retained history"))
+            }
+            ["report-proof", hex] => {
+                let proof = SafetyProof::from_bytes(&mining::decode(hex, 202)?)?;
+                let count = self.network.report(self.selected, proof)?;
+                println!(
+                    "Verified safety proof. {count} additional nodes halted across all strands."
+                );
+                Ok(())
+            }
             ["merge", rest @ ..] => self.mining(rest),
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
             [
                 "wallet" | "balance" | "coins" | "scan-for-scammers" | "pay" | "pay-offline"
-                | "renew" | "invoice" | "funded" | "pay-funded",
+                | "renew-share" | "renew-add" | "renew-submit" | "renew-drop" | "invoice"
+                | "funded" | "pay-funded",
                 ..,
             ] => self.payments(words),
             [
@@ -868,6 +945,29 @@ impl Console {
                 ..,
             ] => self.swaps(words),
             _ => self.admin(words),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn amounts_are_exact_to_four_places() {
+        assert_eq!(money("0.0001XAD"), Ok(1));
+        assert_eq!(money("0.6XAD"), Ok(6000));
+        assert_eq!(money("26.4XAD"), Ok(264000));
+        assert_eq!(money("1XAD"), Ok(10_000));
+        assert_eq!(money("5"), Ok(5));
+        assert_eq!(DecimalScale::default().format_xad(1), "0.0001 XAD");
+        for bad in [
+            "0.00001XAD",
+            "1.00000XAD",
+            "1.000000000001XAD",
+            "-1XAD",
+            "1.0",
+        ] {
+            assert!(money(bad).is_err());
         }
     }
 }

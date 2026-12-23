@@ -6,12 +6,12 @@ use super::records::{Frame, Payment};
 use super::support::{Counts, Span, Sums, Term};
 use crate::amount::DecimalScale;
 use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, previous_period};
-use crate::transaction::MAX_INPUTS;
+use crate::transaction::BATCH_SIZE;
 use crate::{Error, Result, require};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-const _: () = assert!(MAX_INPUTS <= u16::BITS as usize);
+const _: () = assert!(BATCH_SIZE <= u64::BITS as usize);
 
 /// One source for every miner allocation, one shared source for all
 /// outputs of the same ordinary transaction. Indices are local ordinals.
@@ -72,7 +72,7 @@ pub(super) struct Graph<'a> {
 }
 
 pub(super) struct Budget {
-    pub lower: [u64; MAX_INPUTS],
+    pub lower: [u64; BATCH_SIZE],
     pub additional: u64,
     pub prepaid: u64,
     pub available: u64,
@@ -83,7 +83,7 @@ pub(super) struct Budget {
 #[derive(Default)]
 struct Reach {
     slots: BTreeSet<u32>,
-    rings: u16,
+    rings: u64,
 }
 
 /// All still-available positions of an origin share this one total.
@@ -159,23 +159,58 @@ impl Graph<'_> {
             .filter(|id| !self.held.contains_key(id))
     }
 
-    /// Matching must respect each payment's public migration too.
-    /// A single input supplies the entire subtotal. With several
-    /// inputs no one old contribution can exceed that subtotal.
+    /// Give every other ring its largest possible contribution on each
+    /// side of the boundary. Any shortfall must come from this one input.
+    /// A discarded older history can supply up to the whole migration.
+    fn minimum_contribution(&self, input: Input) -> (u64, u64) {
+        let payment = input.payment;
+        let tx = self.payment(payment);
+        let boundary = previous_period(payment.height);
+        let mut prior = tx.moved();
+        let mut current = tx.fee().saturating_sub(prior);
+        for index in 0..tx.count() as u8 {
+            if prior == 0 && current == 0 {
+                break;
+            }
+            if index == input.index {
+                continue;
+            }
+            let mut old_max = 0;
+            let mut new_max = 0;
+            for id in self.choices(Input { payment, index }) {
+                if id.height <= boundary && !self.includes(boundary) {
+                    old_max = tx.moved();
+                    continue;
+                }
+                let Some((_, high)) = self.source(id) else {
+                    continue;
+                };
+                if id.height <= boundary {
+                    old_max = old_max.max(self.scale.ratio().divide(high).0);
+                } else {
+                    new_max = new_max.max(high);
+                }
+            }
+            prior = prior.saturating_sub(old_max);
+            current = current.saturating_sub(new_max);
+        }
+        (prior, current)
+    }
+
+    /// The distinct-output matching and the amount checks must agree.
+    /// A small decoy cannot substitute for a source needed to pay a fee.
     pub fn funding_choices(&self, input: Input) -> impl Iterator<Item = OutputId> + '_ {
-        let tx = self.payment(input.payment);
         let boundary = previous_period(input.payment.height);
-        let single = tx.count() == 1;
-        let moved = tx.moved();
+        let moved = self.payment(input.payment).moved();
+        let (prior, current) = self.minimum_contribution(input);
         self.choices(input).filter(move |&id| {
             if id.height > boundary {
-                return !single || moved == 0;
+                return prior == 0
+                    && (current == 0 || self.source(id).is_some_and(|(_, high)| high >= current));
             }
-            if single && moved < tx.fee() {
+            if current > 0 {
                 return false;
             }
-            // Only the active period can see all earlier source bodies.
-            // When revisiting an older row allow its unknown old amounts.
             if !self.includes(boundary) {
                 return true;
             }
@@ -185,9 +220,10 @@ impl Graph<'_> {
             let group = self.total(origin);
             let amounts = group.single(self.receipts.get(&id).copied());
             let ratio = self.scale.ratio();
-            amounts.possible().iter().any(|span| {
-                ratio.divide(span.low).0 <= moved && (!single || ratio.divide(span.high).0 >= moved)
-            })
+            amounts
+                .possible()
+                .iter()
+                .any(|span| ratio.divide(span.low).0 <= moved && ratio.divide(span.high).0 >= prior)
         })
     }
 
@@ -299,7 +335,7 @@ impl Graph<'_> {
                     .source(id)
                     .ok_or(Error("missing payment trail source"))?;
                 let reach = sources.entry(source).or_default();
-                reach.rings |= 1u16 << index;
+                reach.rings |= 1u64 << index;
                 reach.slots.insert(id.index);
             }
         }
@@ -372,7 +408,7 @@ impl Graph<'_> {
     pub fn budget(&self, origin: Origin, claims: &super::Claims) -> Result<Budget> {
         let tx = self.payment(origin);
         let moved = tx.moved();
-        let mut lower = [0; MAX_INPUTS];
+        let mut lower = [0; BATCH_SIZE];
         let mut sums = Sums::default();
         for (index, minimum) in lower.iter_mut().enumerate().take(tx.count()) {
             let input = Input {

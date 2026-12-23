@@ -12,10 +12,12 @@ use crate::{Error, Hash, Result, require};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"XADDEV02";
-const LOCAL_MAGIC: &[u8; 8] = b"XADLOC03";
+const MAGIC: &[u8; 8] = b"XADDEV07";
+const LOCAL_MAGIC: &[u8; 8] = b"XADLOC07";
 const COMPACT: u64 = 1 << 63;
-const MAX_MANIFEST: u64 = (4 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32;
+const MAX_MANIFEST: u64 = (4 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
+// An ordinary local manifest starts with a window no greater than HISTORY_LIMIT.
+const HALT: &[u8; 4] = b"HALT";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pins {
@@ -139,6 +141,11 @@ impl Node {
     fn local_manifest(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut local = false;
+        if let Some(proof) = self.halt_proof() {
+            bytes.extend_from_slice(HALT);
+            proof.encode(&mut bytes);
+            local = true;
+        }
         for strand in Strand::all() {
             let chain = self.ledger(strand);
             (chain.window as u32).encode(&mut bytes);
@@ -217,6 +224,12 @@ impl Node {
     ) -> Result<Self> {
         let bytes = read_manifest(input, pins)?;
         let mut manifest = Reader::new(&bytes);
+        let halt = if bytes.starts_with(HALT) {
+            manifest.take(HALT.len())?;
+            Some(crate::SafetyProof::decode(&mut manifest)?)
+        } else {
+            None
+        };
         let mut windows = [HISTORY_LIMIT; STRANDS];
         if pins.manifest.is_some() {
             for window in &mut windows {
@@ -264,6 +277,10 @@ impl Node {
             matches!(input.read(&mut extra), Ok(0)),
             "trailing snapshot data",
         )?;
-        Ok(Self::with_history(History::from_ledgers(ledgers, sides)?))
+        let mut node = Self::with_history(History::from_ledgers(ledgers, sides)?);
+        if let Some(proof) = halt {
+            node.report(proof)?;
+        }
+        Ok(node)
     }
 }

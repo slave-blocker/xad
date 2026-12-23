@@ -83,7 +83,12 @@ impl Pool {
             self.entries.len() < MAX_INVENTORY && bytes <= POOL_BYTES - self.bytes,
             "pool full",
         )?;
-        require(bytes <= chain.weight_limit(), "transaction too heavy")?;
+        let limit = if tx.signed_payments() == crate::transaction::BATCH_SIZE {
+            chain.weight_limit().max(crate::block::BATCH_BLOCK_FLOOR)
+        } else {
+            chain.weight_limit()
+        };
+        require(bytes <= limit, "transaction too heavy")?;
         let effects = tx.verify(chain)?;
         chain.check_payment_trail([tx.as_ref()])?;
         self.effects.merge(effects)?;
@@ -145,6 +150,7 @@ pub struct Node {
     pools: [Pool; STRANDS],
     router: Router,
     signer: Signer,
+    halt: Option<crate::SafetyProof>,
     funding_mode: FundingMode,
     funding: [FundingCache; STRANDS],
 }
@@ -170,6 +176,7 @@ impl Node {
             pools: std::array::from_fn(|_| Pool::default()),
             router: Router::default(),
             signer: Signer::new(),
+            halt: None,
             funding_mode: FundingMode::Off,
             funding: Default::default(),
         }
@@ -184,6 +191,21 @@ impl Node {
             history,
             ..Self::new()
         }
+    }
+
+    pub fn halt_proof(&self) -> Option<&crate::SafetyProof> {
+        self.halt.as_ref()
+    }
+
+    pub fn report(&mut self, proof: crate::SafetyProof) -> Result<()> {
+        proof.verify(self)?;
+        self.halt.get_or_insert(proof);
+        self.pools = std::array::from_fn(|_| Pool::default());
+        Ok(())
+    }
+
+    pub(crate) fn ensure_running(&self) -> Result<()> {
+        require(self.halt.is_none(), "node halted by verified safety proof")
     }
 
     pub fn ledger(&self, strand: Strand) -> &Ledger {
@@ -207,6 +229,7 @@ impl Node {
     }
 
     pub fn difficulties(&self) -> Result<Difficulties> {
+        self.ensure_running()?;
         let mut result = [0; STRANDS];
         for strand in Strand::all() {
             result[strand.index()] = self.ledger(strand).difficulty()?;
@@ -273,6 +296,7 @@ impl Node {
     }
 
     fn relay(&mut self, from: Option<Peer>, packet: Packet, now: u64) -> Result<Option<Dispatch>> {
+        self.ensure_running()?;
         let strand = packet.transaction.strand();
         let pool = &mut self.pools[strand.index()];
         let id = packet.transaction.id();
@@ -303,6 +327,9 @@ impl Node {
 
     /// Drive fail-safe embargoes and randomized per-link diffusion batches.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Dispatch> {
+        if self.halt.is_some() {
+            return Vec::new();
+        }
         for pool in &mut self.pools {
             pool.agreement.expire(now_ms);
             for (&id, pending) in &mut pool.entries {
@@ -336,6 +363,7 @@ impl Node {
         timestamp: u64,
         miner: impl Into<Miner<'a>>,
     ) -> Result<Block> {
+        self.ensure_running()?;
         let miner = miner.into();
         let strand = solution.strand();
         let chain = self.ledger(strand);
@@ -367,7 +395,7 @@ impl Node {
         let block = Block::assemble(solution, timestamp, miner.address, packing, &mut OsRng)?;
         chain.check_payment_trail(block.transactions())?;
         require(
-            block.bytes().len() <= chain.weight_limit(),
+            block.bytes().len() <= block.master().weight_limit(chain.weight_limit()),
             "assembled block exceeds weight",
         )?;
         Ok(block)
@@ -383,6 +411,7 @@ impl Node {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<()> {
+        self.ensure_running()?;
         let strand = block.strand();
         if let Some(omission) = self.omission(&block) {
             // Validate on a private candidate before recording a local delay.
@@ -449,6 +478,7 @@ impl Node {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<()> {
+        self.ensure_running()?;
         let mut ancestors = self.history.heights();
         let mut heights = ancestors;
         let multiple = branches.len() > 1;

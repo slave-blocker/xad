@@ -57,6 +57,11 @@ impl Network {
         }
         self.links.insert((from, to), rtt_ms);
         self.links.insert((to, from), rtt_ms);
+        for peer in [from, to] {
+            if let Some(proof) = self.node(peer)?.halt_proof().copied() {
+                self.report(peer, proof)?;
+            }
+        }
         Ok(())
     }
 
@@ -77,6 +82,28 @@ impl Network {
         let local = self.node_mut(local)?;
         local.observe(remote, &Inventory::from_bytes(&wire)?)?;
         local.reputation(remote).ok_or(Error("missing observation"))
+    }
+
+    /// Flood evidence over simulated links. Each receiver validates it
+    /// against its own history, including when a peer selected another fork.
+    pub fn report(&mut self, origin: Peer, proof: crate::SafetyProof) -> Result<usize> {
+        proof.verify(self.node(origin)?)?;
+        let wire = proof.bytes();
+        let mut pending = VecDeque::from([origin]);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stopped = 0;
+        while let Some(peer) = pending.pop_front() {
+            if !seen.insert(peer) {
+                continue;
+            }
+            let node = self.node_mut(peer)?;
+            let running = node.halt_proof().is_none();
+            if node.report(crate::SafetyProof::from_bytes(&wire)?).is_ok() {
+                stopped += usize::from(running);
+                pending.extend(self.peers(peer));
+            }
+        }
+        Ok(stopped)
     }
 
     /// Current capability advertised by the other end of a simulated link.
@@ -353,6 +380,7 @@ impl Network {
             "unconnected peer",
         )?;
         let ours = self.node(local)?;
+        ours.ensure_running()?;
         let theirs = self.node(remote)?;
         let Some(fork) = choice::best(&ours.history, &theirs.history)? else {
             return Ok(false);
@@ -385,6 +413,9 @@ impl Network {
         }
         self.node_mut(local)?.review(omissions)?;
         self.node_mut(local)?.install(fork, next);
+        if let Some(proof) = self.node(remote)?.halt_proof().copied() {
+            self.report(remote, proof)?;
+        }
         Ok(true)
     }
 }

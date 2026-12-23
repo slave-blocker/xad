@@ -79,9 +79,7 @@ fn full_history_optional_attachment_and_respend() {
         .send_funded(node, s, invoice, MINER_SHARE - 101, 1)
         .unwrap();
     let id = tx.id();
-    println!("split {} + {}", tx.bytes().len(), proof.as_bytes().len());
-    assert_eq!(tx.bytes().len(), 3917);
-    assert_eq!(proof.as_bytes().len(), 21472);
+    assert!(tx.outputs().iter().all(|o| o.bounds.is_some()));
     let mut bad = proof.as_bytes().to_vec();
     bad[0] ^= 1;
     let bad = FundingProof::from_bytes(&bad).unwrap();
@@ -147,7 +145,7 @@ fn full_history_optional_attachment_and_respend() {
     network.fetch_funding(2, 0, s, 61, id).unwrap();
     let node = network.node_mut(2).unwrap();
     assert_eq!(buyer.funded_coins(node, s).unwrap().len(), 1);
-    // A completely ordinary incoming payment, with proof checking off.
+    // The embedded proof remains mandatory with the optional cache off.
     node.set_funding_mode(FundingMode::Off);
     let alice = Wallet::new();
     let plain = owner.send(node.ledger(s), alice.address(), 500, 0).unwrap();
@@ -174,9 +172,7 @@ fn full_history_optional_attachment_and_respend() {
     let (tx, extra) = alice
         .send_with_proof(node.ledger(s), owner.address(), 500, 0)
         .unwrap();
-    println!("transfer {} + {}", tx.bytes().len(), extra.as_bytes().len());
-    assert!((3457..=3472).contains(&tx.bytes().len()));
-    assert_eq!(extra.as_bytes().len(), 27856);
+    assert!(tx.outputs()[0].bounds.is_some());
     crate::transaction::fail_stop::funding::check_exact_transfer(node.ledger(s), &tx, &extra);
     node.set_funding_mode(FundingMode::Relay);
     assert!(alice.funded_coins(node, s).unwrap().is_empty());
@@ -217,4 +213,56 @@ fn capability_and_blob_limits() {
     assert!(FundingMode::from_bytes(&[1, 3]).is_err());
     assert!(FundingProof::from_bytes(&[]).is_err());
     assert!(FundingProof::from_bytes(&vec![0; 1_200_001]).is_err());
+}
+
+#[test]
+fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
+    const FEE: u64 = 1;
+    let s = Strand::new(0)?;
+    let mut node = Node::new();
+    let owner = Wallet::new();
+    let buyer = Wallet::new();
+    for height in 1..=60 {
+        let block = node.assemble(test_solution(node.tips()), height * 120, &owner)?;
+        accept(&mut node, &block);
+    }
+    let chain = node.ledger(s);
+    assert!(owner.send(chain, buyer.address(), 0, FEE).is_err());
+    let mut first = None;
+    for (n, m, amount) in [
+        (1, 1, MINER_SHARE - FEE),
+        (2, 1, 2 * MINER_SHARE - FEE),
+        (1, 2, MINER_SHARE / 2),
+        (2, 2, MINER_SHARE + FEE),
+    ] {
+        let tx = owner.send(chain, buyer.address(), amount, FEE)?;
+        let bytes = tx.bytes();
+        let copy = Transaction::from_bytes(&bytes)?;
+        assert_eq!(copy.bytes(), bytes);
+        assert_eq!(copy.images().count(), n);
+        assert_eq!(copy.outputs().len(), m);
+        assert_eq!(copy.migration(), 0);
+        assert!(copy.outputs().iter().all(|o| o.bounds.is_some()));
+        chain.validate_transaction(&copy)?;
+        if (n, m) == (1, 2) {
+            first = Some(copy);
+        }
+    }
+    let tx = first.unwrap();
+    let id = tx.id();
+    assert_eq!(node.funding_mode(), FundingMode::Off);
+    node.submit(tx, 0)?;
+    node.tick(u64::MAX / 2);
+    let block = node.assemble(test_solution(node.tips()), 61 * 120, &owner)?;
+    assert!(
+        block
+            .transactions()
+            .any(|t| t.id() == id && t.conservation_bytes() > 0)
+    );
+    accept(&mut node, &block);
+    assert_eq!(
+        buyer.balance(node.ledger(s))?.total,
+        u128::from(MINER_SHARE / 2)
+    );
+    Ok(())
 }

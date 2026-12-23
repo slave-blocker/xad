@@ -1,6 +1,5 @@
 //! Public integer backing for outputs with the same expiry date.
 mod expiry;
-pub(crate) mod proof;
 
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{INITIAL_SUBSIDY, TAIL_SUBSIDY, subsidy};

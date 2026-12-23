@@ -1,0 +1,97 @@
+# Version 7 renewal batches
+
+A wallet spends current funds with one or two inputs and one or two
+outputs. **Only a complete renewal batch may move value from the older
+16-month period.** The previous standalone tag is invalid. No miner,
+swap, invoice or wallet command has a separate renewal path.
+
+## What the wallet sends
+
+The wallet identifies an unlocked old receipt locally. It needs a positive
+amount after conversion and the one-atom fee. A detached submission
+contains one signed 1 → 1 payment, a masked contribution and a work nonce.
+The CLSAG statement includes the directory ID and a digest of the share.
+It can be copied to competing collectors without another wallet message.
+Neither the source index nor private opening should accompany it.
+
+The wallet ranks old outputs by height and index within each month. Public
+rewards, the first output of each unlocked two-output split, and other
+unlocked credits have separate rankings. This keeps both sides of one
+split out of a single group. Each group uses four consecutive ranks across
+16 months. The wallet keeps spent outputs in the rankings. Otherwise two
+wallets could compute different groups using private spend information.
+
+The verifier checks four ordered rings of 16 distinct destinations from one
+category, with one member per old month in each ring. It recomputes the
+directory from the strand, scale, boundary and ordered source records.
+The particular rank grouping is wallet policy. A verifier cannot assume
+every participant followed that policy. A signature binds one submission
+to its chosen directory.
+
+## What the collector and the block reveal
+
+For each pair of directory keys the two owners derive the same pad, domain
+separated by directory and positions. They apply opposite signs. When all
+64 contributions are present the pads cancel. A collector learns the gross
+amount and both aggregate masks. Knowing all but one input value reveals
+the remaining value. The full spent set is visible. Anonymity of the mapping
+from sources to renewals and the privacy of the combined proofs are unproved.
+Do not treat another submission for the same source as an independent trial.
+
+Each wallet stamp and each link in the collector's ordering requires a hash
+with a zero first byte. The collector chooses a fresh starting seed. These
+are small local work checks. The RandomX master ticket is independent.
+Anyone holding the messages can compute the total on completion, including
+a collector who withholds the batch or never wins a ticket. Reorganization
+cannot reverse disclosure.
+
+The [batch verifier](renewal.rs) checks the stamps, links, individual
+signatures, serials, ranges and [amount proofs](fail_stop/funding/compact.rs).
+It also verifies the aggregate opening against both commitment systems.
+The block omits the individual shares. Their digests remain signed. A bad
+share can prevent assembly even though the signature on its digest is valid.
+No guarantee of progress or attribution follows from these checks.
+
+For gross amount M, the new output amounts sum to M − 64 atoms. Fees add
+64 atoms to the miner reward. The master debits M from the prior pool and
+credits M to the new pool before accounting for issuance. At a proportional
+cut, public rewards can be converted directly from the authenticated source
+amount. A private credit additionally proves the quotient and the bounded
+remainder of that conversion. Integer pool checks and cryptographic payment
+checks have different assumptions. A passing test does not establish
+unconditional inflation detection or theft resistance.
+
+## Rollover and availability
+
+One complete group occupies one payment slave. Its 64 separately authorized
+payments satisfy the minimum of 16. The master commits to a single group
+and 64 images. A block carrying just this group and the coinbase has a
+2 MiB minimum weight limit to accommodate conversion proofs. The standard
+dynamic limit still applies to mixed blocks. No additional reward is created.
+
+For the first ten heights of a new period there are no mature current
+outputs. At least one complete batch is needed at **each** of those heights.
+Spent sources, missing keys, late contributions, unavailable monthly ranks
+or an invalid share can prevent a group from completing. If no other
+complete batch is available, the strand can stall. A candidate balance is
+neither a reservation nor a guaranteed renewal. Confirmation must precede
+expiry. Conditional swap outputs cannot join a batch and must settle within
+their funding period.
+
+## Local verification
+
+Use the local toolchain and dependency cache. The full signed test runs
+with a sparse parent view and a simulated ticket digest. It signs and
+checks a real batch and master, including the slave body, fees, debit,
+pruned record and malformed submissions. It does not replay 16 months of
+masters. Other tests cover the integer trail and reduced individual credits.
+
+```sh
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_NET_OFFLINE=true
+cargo test --release --locked --offline --all-targets --all-features -- \
+  --include-ignored --skip benchmark --skip generate_radix_parameters --test-threads=2
+```
+
+The embedded digit parameters are pinned in
+[`radix.bin`](fail_stop/funding/compact/radix.bin). Their generation and the
+joint use of one-time keys for CLSAG and pairwise pads remain unaudited.

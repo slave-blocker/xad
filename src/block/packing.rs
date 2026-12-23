@@ -38,6 +38,7 @@ pub(crate) struct Packing {
     fee_budget: u64,
     has_migration: bool,
     remaining: usize,
+    batch_extra: usize,
     priority_left: usize,
     current_bytes: usize,
     target: usize,
@@ -51,10 +52,22 @@ impl Packing {
         } else {
             chain.pool_balance(chain.height()).expect("retained tip")
         };
-        Self::new(height, limit, chain.next_scale(), carry)
+        Self::new(
+            height,
+            limit,
+            chain.weight_limit(),
+            chain.next_scale(),
+            carry,
+        )
     }
 
-    fn new(height: u64, limit: usize, scale: DecimalScale, carry: u64) -> Self {
+    #[cfg(test)]
+    pub(crate) fn at_rollover(height: u64, scale: DecimalScale) -> Self {
+        let limit = crate::difficulty::History::default().weight_limit();
+        Self::new(height, limit, limit, scale, 0)
+    }
+
+    fn new(height: u64, limit: usize, standard: usize, scale: DecimalScale, carry: u64) -> Self {
         let carry_bytes = usize::from(carry > 0) * SLOT_BYTES;
         let remaining = limit
             .min(MAX_BLOCK_BYTES)
@@ -67,6 +80,7 @@ impl Packing {
             carry,
             fee_budget: u64::MAX - subsidy(height),
             remaining,
+            batch_extra: super::BATCH_BLOCK_FLOOR.saturating_sub(standard),
             priority_left: remaining / 4,
             current_bytes: 0,
             target: SLAVE_TARGET_BYTES,
@@ -77,15 +91,30 @@ impl Packing {
         let count = self
             .bodies
             .iter()
-            .map(|b| b.transactions.len())
+            .flat_map(Slave::transactions)
+            .map(Transaction::signed_payments)
             .sum::<usize>();
         minimum_payments(self.height).saturating_sub(count)
     }
 
-    /// Keep room for a one-input, one-output self-transfer per unfilled
-    /// slot. Allow for conversion, both expiry proofs and a new slave.
+    /// Keep room for one current self-payment per unfilled slot.
     pub(crate) fn push_public(&mut self, tx: &Transaction, bytes: usize) -> bool {
-        self.push_with_limit(tx, bytes, self.remaining)
+        if self.push_with_limit(tx, bytes, self.remaining) {
+            return true;
+        }
+        // Exceed the standard limit only for an indivisible batch alone.
+        // Never spend the priority reservation or merge-mining allowance.
+        if self.batch_extra == 0
+            || !self.bodies.is_empty()
+            || tx.signed_payments() != crate::transaction::BATCH_SIZE
+        {
+            return false;
+        }
+        let prior = self.remaining;
+        self.remaining += self.batch_extra;
+        let accepted = self.push(tx, bytes);
+        self.remaining = if accepted { 0 } else { prior };
+        accepted
     }
 
     /// The reserved pass runs first. Charge its exact incremental wire cost.
@@ -98,9 +127,9 @@ impl Packing {
     }
 
     fn push_with_limit(&mut self, tx: &Transaction, bytes: usize, limit: usize) -> bool {
-        const SELF_TRANSFER: usize =
-            3_650 + 96 + 225 + 160 + WIDTH + SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER;
-        let reserve = (self.missing_payments().saturating_sub(1) * SELF_TRANSFER)
+        const SELF_TRANSFER: usize = 7 * 1024 + WIDTH + SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER;
+        let reserve = (self.missing_payments().saturating_sub(tx.signed_payments())
+            * SELF_TRANSFER)
             .max(self.remaining.saturating_sub(limit));
         if self.remaining < reserve {
             return false;

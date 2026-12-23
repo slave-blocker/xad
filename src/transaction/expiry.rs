@@ -1,110 +1,103 @@
-//! Wallet-only witnesses. The miner learns the net transfer between
-//! expiry periods and never obtains an opening for each source height.
+//! Only a complete batch may debit the older pool. Tag 1 is retired.
 use super::*;
-use crate::protocol::previous_period;
 
 #[derive(Clone)]
-pub(super) struct Projection {
-    boundary: u64,
-    moved: u64,
-    balance: Proof,
-    prior: Option<Proof>,
+pub(super) enum Projection {
+    Current,
+    Member(Hash),
+    Batch(Box<renewal::Seal>),
+}
+
+impl Projection {
+    pub(super) fn check_counts(&self, inputs: usize, outputs: usize) -> Result<()> {
+        let valid = match self {
+            Self::Current => {
+                (1..=PAYMENT_LIMIT).contains(&inputs) && (1..=PAYMENT_LIMIT).contains(&outputs)
+            }
+            Self::Member(_) => inputs == 1 && outputs == 1,
+            Self::Batch(_) => inputs == BATCH_SIZE && outputs == BATCH_SIZE,
+        };
+        require(valid, "invalid transaction dimensions")
+    }
 }
 
 impl Encode for Projection {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.boundary.encode(out);
-        self.moved.encode(out);
-        self.balance.encode(out);
-        u8::from(self.prior.is_some()).encode(out);
-        if let Some(proof) = self.prior {
-            proof.encode(out);
+        match self {
+            Self::Current => out.push(0),
+            Self::Member(directory) => {
+                out.push(2);
+                directory.encode(out);
+            }
+            Self::Batch(seal) => {
+                out.push(3);
+                seal.encode(out);
+            }
         }
     }
 }
 
 impl Decode for Projection {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            boundary: u64::decode(input)?,
-            moved: u64::decode(input)?,
-            balance: Proof::decode(input)?,
-            prior: match u8::decode(input)? {
-                0 => None,
-                1 => Some(Proof::decode(input)?),
-                _ => return Err(Error("invalid expiry proof tag")),
-            },
-        })
+        match u8::decode(input)? {
+            0 => Ok(Self::Current),
+            2 => Ok(Self::Member(input.array()?)),
+            3 => Ok(Self::Batch(Box::new(renewal::Seal::decode(input)?))),
+            _ => Err(Error("invalid expiry proof tag")),
+        }
     }
 }
 
 impl Core {
-    fn projection_message(&self, boundary: u64, moved: u64, role: u8) -> Hash {
-        let mut bytes = Vec::new();
-        self.encode(&mut bytes);
-        boundary.encode(&mut bytes);
-        moved.encode(&mut bytes);
-        role.encode(&mut bytes);
-        hash(b"expiry/statement/v1", &[&bytes])
+    pub(super) fn old(&self) -> bool {
+        self.inputs[0].ids[0].height <= self.boundary
     }
 
-    pub(super) fn prove_projection(
-        &self,
-        debits: &DebitWitness,
-        pseudo_masks: Scalar,
-        rng: &mut impl CryptoRngCore,
-    ) -> Projection {
-        let boundary = debits.boundary;
-        let moved = debits.moved;
-        let message = |role| self.projection_message(boundary, moved, role);
-        let balance = Proof::prove_debit(&message(0), debits.total_mask - pseudo_masks, rng);
-        let prior = self
+    pub(super) fn projection_message(&self, moved: u64) -> Hash {
+        hash(
+            b"expiry/statement/v7",
+            &[&self.bytes(), &moved.to_le_bytes()],
+        )
+    }
+
+    pub(super) fn verify_debit(&self, moved: u64, proof: Proof) -> Result<()> {
+        let paid = self
             .inputs
             .iter()
-            .flat_map(|i| i.ids)
-            .any(|id| id.height <= boundary)
-            .then(|| Proof::prove_debit(&message(1), debits.previous_mask, rng));
-        Projection {
-            boundary,
-            moved,
-            balance,
-            prior,
-        }
+            .fold(Point::IDENTITY, |p, i| p + i.pseudo);
+        proof.verify_debit(&self.projection_message(moved), paid - *H * scalar(moved))
     }
 }
 
 impl Transaction {
-    /// Public input subtotal from the preceding expiry period, in atoms.
     pub fn migration(&self) -> u64 {
-        self.projection.moved
+        match self.projection {
+            Projection::Current | Projection::Member(_) => 0,
+            Projection::Batch(ref seal) => seal.moved,
+        }
     }
 
     pub(crate) fn expiry_boundary(&self) -> u64 {
-        self.projection.boundary
+        self.core.boundary
     }
 
-    pub(super) fn verify_projection(&self, height: u64) -> Result<()> {
-        let p = &self.projection;
-        require(p.boundary == previous_period(height), "stale expiry period")?;
-        let message = |role| self.core.projection_message(p.boundary, p.moved, role);
-        let mut difference = Point::IDENTITY;
-        let mut old = Point::IDENTITY;
-        let mut has_old = false;
-        for input in &self.core.inputs {
-            for (id, point) in input.ids.iter().zip(input.columns.cells()) {
-                difference += point;
-                if id.height <= p.boundary {
-                    has_old = true;
-                    old += point;
-                }
-            }
-            difference = difference - input.pseudo;
+    /// A batch is one indivisible group in storage. Each member is a
+    /// separate authorized payment for the block minimum.
+    pub(crate) fn signed_payments(&self) -> usize {
+        match self.projection {
+            Projection::Batch(_) => BATCH_SIZE,
+            _ => 1,
         }
-        p.balance.verify_debit(&message(0), difference)?;
-        if !has_old {
-            return require(p.prior.is_none() && p.moved == 0, "unexpected migration");
-        }
-        let proof = p.prior.ok_or(Error("missing migration proof"))?;
-        proof.verify_debit(&message(1), old - *H * scalar(p.moved))
+    }
+
+    pub(super) fn check_period(&self) -> Result<()> {
+        require(
+            self.core.old()
+                == matches!(
+                    self.projection,
+                    Projection::Batch(_) | Projection::Member(_)
+                ),
+            "older inputs require a renewal batch",
+        )
     }
 }

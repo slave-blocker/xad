@@ -5,12 +5,11 @@ use super::trail::Transfer;
 use super::{Entry, Ledger};
 use crate::block::{Block, SLAVE_TARGET_BYTES, SignedMaster, Slave};
 use crate::codec::{Decode, Encode, Reader, put_list};
-use crate::crypto::range::MAX_OUTPUTS;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::Output;
 use crate::protocol::{FIRST_PAYMENT_INDEX, HISTORY_LIMIT, OutputId, RETAIN};
 use crate::transaction::fail_stop::funding::serial::Serial;
-use crate::transaction::{Action, Effects, Transaction, View};
+use crate::transaction::{Action, Effects, PAYMENT_LIMIT, Transaction, View};
 use crate::{Error, Hash, RING_SIZE, Result, require};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -164,11 +163,13 @@ impl Decode for Compact {
             "invalid compact master",
         )?;
         let fees = u64::decode(input)?;
-        let outputs: Vec<Output> = input.list(images * MAX_OUTPUTS)?;
+        let outputs: Vec<Output> = input.list(images * PAYMENT_LIMIT)?;
         let locked = outputs.iter().filter(|o| o.terms().is_some()).count();
         let funding = input.list(locked)?;
         require(
-            !outputs.is_empty() && funding.len() == locked,
+            !outputs.is_empty()
+                && outputs.iter().all(|o| o.bounds.is_some())
+                && funding.len() == locked,
             "invalid compact outputs",
         )?;
         let settlements = input.list(images)?;
@@ -415,4 +416,17 @@ impl Ledger {
             .iter()
             .flat_map(|entry| entry.block.settlements())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn check_pruned_batch(block: &Block) -> Result<()> {
+    let record = Compact::project(block, block.bytes().len());
+    let restored = Compact::from_bytes(&record.bytes())?;
+    restored.check_recovered(block)?;
+    require(
+        restored.references.len() == crate::transaction::BATCH_SIZE
+            && restored.trail.len() == 1
+            && restored.trail[0].output_count() == crate::transaction::BATCH_SIZE,
+        "pruned renewal lost its group or sources",
+    )
 }

@@ -70,7 +70,14 @@ fn sample(chain: &Ledger, inputs: &[Spend], split: bool) -> Result<Sample> {
     let create = start.elapsed();
 
     let tx = finish(
-        chain, inputs, &rings, outputs, openings, nonce, fee, &mut rng,
+        chain,
+        inputs,
+        &rings,
+        outputs,
+        openings,
+        Mode::Payment(nonce),
+        fee,
+        &mut rng,
     )?;
     let bytes = tx.bytes();
     let decoded = Transaction::from_bytes(&bytes)?;

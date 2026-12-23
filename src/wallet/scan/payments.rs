@@ -2,12 +2,12 @@
 use super::{Changes, Observations, Period, ScanWarning, migration, ranked::Sources, warning};
 use crate::amount::DecimalScale;
 use crate::block::SignedMaster;
-use crate::ledger::Ledger;
+use crate::ledger::{FundingPayment, Ledger};
 use crate::protocol::{
     BOOTSTRAP_HEIGHTS, BOOTSTRAP_OUTPUTS, FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN,
     REWARD_AGE, SPEND_AGE, previous_period,
 };
-use crate::transaction::{MAX_INPUTS, Transaction};
+use crate::transaction::MAX_INPUTS;
 
 // Until the first ordinary payment can mature, every input is a bootstrap
 // reward. Even in a compact master every other transaction needs one input.
@@ -98,23 +98,20 @@ impl Observations {
             }
         }
 
-        // Full bodies give exact output groups and fees. Compact records
-        // preserve output order but lose the transaction boundaries.
-        let Some(block) = chain.block(height) else {
-            let visible = change.payment_receipts + u128::from(fees);
-            return period.reserve_unseen(height, moved.saturating_sub(visible));
+        let Some(payments) = chain.funding_payments(height) else {
+            return warning(height, "missing retained payment records");
         };
         let mut minimum = 0;
         let mut end = FIRST_PAYMENT_INDEX;
-        for tx in block.transactions() {
-            end += tx.outputs().len() as u32;
+        for tx in payments {
+            end += tx.outputs as u32;
             let mut required = u128::from(tx.fee());
             let mut opened = 0;
             while let Some((_, &amount)) = receipts.next_if(|(id, _)| id.index < end) {
                 required += u128::from(amount);
                 opened += 1;
             }
-            let complete = opened == tx.outputs().len();
+            let complete = opened == tx.outputs;
             minimum += u128::from(tx.migration()).saturating_sub(required);
             if required > 0 || complete {
                 if let Some(issue) =
@@ -131,7 +128,7 @@ impl Observations {
         &self,
         chain: &Ledger,
         height: u64,
-        tx: &Transaction,
+        tx: FundingPayment<'_>,
         period: &mut Period,
         required: u128,
         complete: bool,
@@ -150,7 +147,7 @@ impl Observations {
         };
         let ceiling = |id| self.current_ceiling(chain, id, &period.unseen, boundary, cap);
         let limits: Vec<_> = tx
-            .rings()
+            .sources()
             .map(|ring| {
                 let old = ring.partition_point(|id| id.height <= boundary);
                 let maximum = ring[old..].iter().map(|&id| ceiling(id)).max().unwrap_or(0);
@@ -173,7 +170,7 @@ impl Observations {
             return None;
         }
         let generous = moved + limits.iter().map(|&(v, _)| u128::from(v)).sum::<u128>();
-        for (ring, (maximum, _)) in tx.rings().zip(limits) {
+        for (ring, (maximum, _)) in tx.sources().zip(limits) {
             // Give every other ring its full maximum and also allow the
             // entire older subtotal. Any gap must come from this ring.
             let others = generous - u128::from(maximum);
@@ -208,14 +205,14 @@ impl Observations {
     fn cover_amounts(
         &self,
         chain: &Ledger,
-        tx: &Transaction,
+        tx: FundingPayment<'_>,
         period: &mut Period,
         cap: u64,
         current: u128,
     ) -> bool {
-        let boundary = tx.expiry_boundary();
+        let boundary = tx.boundary;
         let moved = u128::from(tx.migration());
-        let inputs = tx.rings().count();
+        let inputs = tx.sources().len();
         if current > 0 {
             let recent = Sources::current(tx, |id| {
                 self.current_ceiling(chain, id, &period.unseen, boundary, cap)
@@ -228,12 +225,11 @@ impl Observations {
             return true;
         }
         let mut older = Sources::default();
-        for (ring, action) in tx.rings().zip(tx.actions()) {
+        for ring in tx.sources() {
             older.add_ring(
                 ring.iter()
                     .copied()
                     .filter(|id| id.height <= boundary)
-                    .filter(|&id| action.lock().is_none_or(|lock| id == lock))
                     .map(|id| {
                         (
                             id,
@@ -258,14 +254,20 @@ impl Observations {
     // Older amounts are rounded per output into the spending transaction's
     // units. A hidden amount can be smaller than its ceiling. A discarded
     // history supplies no such ceiling, so grant the entire migration.
-    fn older_ceiling(&self, chain: &Ledger, tx: &Transaction, id: OutputId, unseen: &[u64]) -> u64 {
+    fn older_ceiling(
+        &self,
+        chain: &Ledger,
+        tx: FundingPayment<'_>,
+        id: OutputId,
+        unseen: &[u64],
+    ) -> u64 {
         let moved = tx.migration();
         let scale = DecimalScale::at_height(id.height);
         if let Some(amount) = self.known_amount(chain, id) {
-            let adjusted = scale.value_at(amount, tx.scale()).unwrap_or(moved);
+            let adjusted = scale.value_at(amount, tx.scale).unwrap_or(moved);
             return if adjusted <= moved { adjusted } else { 0 };
         }
-        hidden_older_ceiling(id, unseen, moved, tx.scale())
+        hidden_older_ceiling(id, unseen, moved, tx.scale)
     }
 
     // Same-period amounts are already in the units of the spending master,

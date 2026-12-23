@@ -1,10 +1,8 @@
 //! Public ceilings on quiet sales. One confirmed transaction pays one
 //! buyer, and all buyers scan each height. No wallet openings are needed.
 use super::{Observations, Period, maturity::Limits, ranked::Sources};
-use crate::block::Block;
-use crate::ledger::Ledger;
+use crate::ledger::{FundingPayment, Ledger};
 use crate::protocol::{RETAIN, SPEND_AGE, first_retained, previous_period, subsidy};
-use crate::transaction::Transaction;
 use crate::{Error, Result, require};
 
 const WINDOW: usize = SPEND_AGE as usize;
@@ -84,31 +82,40 @@ impl History {
 }
 
 impl Limits {
-    fn body_caps(&self, chain: &Ledger, block: &Block, ceilings: &[u64], minimum: u64) -> BodyCaps {
+    fn body_caps(
+        &self,
+        chain: &Ledger,
+        height: u64,
+        ceilings: &[u64],
+        minimum: u64,
+    ) -> Result<BodyCaps> {
         let mut caps = BodyCaps::default();
-        for tx in block.transactions() {
+        for tx in chain
+            .funding_payments(height)
+            .ok_or(Error("missing retained payment records"))?
+        {
             let cap = self.payment_cap(chain, tx, ceilings);
             if cap >= u128::from(minimum) {
                 caps.possible += 1;
                 caps.gross += cap;
             }
         }
-        caps
+        Ok(caps)
     }
 
     // Public ceilings dominate each buyer's private ones. Grant every
     // hidden current source its height's maximum, even if already spent.
-    fn payment_cap(&self, chain: &Ledger, tx: &Transaction, ceilings: &[u64]) -> u128 {
-        let boundary = tx.expiry_boundary();
+    fn payment_cap(&self, chain: &Ledger, tx: FundingPayment<'_>, ceilings: &[u64]) -> u128 {
+        let boundary = tx.boundary;
         let public = Observations::default();
-        let slots = tx.rings().count() - usize::from(tx.migration() > 0);
+        let slots = tx.sources().len() - usize::from(tx.migration() > 0);
         let ceiling = |id| public.current_ceiling(chain, id, ceilings, boundary, u64::MAX);
         let matched = Sources::current_maximum(tx, slots, ceiling);
         let funds = u128::from(tx.migration()) + matched.min(self.window.mature_total(slots));
         funds
             .saturating_sub(u128::from(tx.fee()))
             .min(u128::from(self.batch))
-            .min(tx.outputs().len() as u128 * u128::from(self.output))
+            .min(tx.outputs as u128 * u128::from(self.output))
     }
 
     fn possible_sales(&self, minimum: u64) -> u128 {
@@ -116,7 +123,7 @@ impl Limits {
             return 0;
         }
         // A sale may have several outputs. Every other transaction must
-        // keep at least one, even when pruning removed the boundaries.
+        // keep at least one, even when only aggregate counts are used.
         let extra = minimum.div_ceil(self.output) - 1;
         let count = self.payments as u128;
         if extra == 0 {
@@ -140,8 +147,8 @@ pub fn sale_bound(
 }
 
 impl SaleBound {
-    /// Tighten the public bound if every buyer checks at least the payment
-    /// bodies available locally. Missing bodies use the ordinary bound.
+    /// Tighten the bound using payment groups and funding rows. These facts
+    /// survive pruning even when the original signatures are unavailable.
     pub fn with_bodies(
         chain: &Ledger,
         buyers: Option<u64>,
@@ -201,9 +208,7 @@ fn compute_bound(
         }
         result.payments += limits.payments as u64;
         let caps = if use_bodies {
-            chain
-                .block(height)
-                .map(|block| limits.body_caps(chain, block, &period.unseen, minimum))
+            Some(limits.body_caps(chain, height, &period.unseen, minimum)?)
         } else {
             None
         };

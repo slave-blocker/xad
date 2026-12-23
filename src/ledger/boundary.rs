@@ -51,7 +51,7 @@ impl Boundary {
     pub fn capture(ledger: &Ledger, raw_tip: Hash) -> Self {
         let mut hashes = Vec::new();
         for (id, output) in ledger.outputs() {
-            hashes.push(member_digest(id, output.record()));
+            hashes.push(member_digest(id, ledger.ring_record(id, output)));
         }
         hashes.extend(ledger.keys.keys().map(used_digest));
         hashes.extend(ledger.images.keys().map(spend_digest));

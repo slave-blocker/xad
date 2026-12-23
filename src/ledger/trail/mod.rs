@@ -262,7 +262,58 @@ impl Trail {
     }
 }
 
+/// Public facts available both before and after pruning. The master fixes
+/// the period, and its retained coinbase records the scale at that height.
+#[derive(Clone, Copy)]
+pub(crate) struct FundingPayment<'a> {
+    payment: records::Payment<'a>,
+    pub boundary: u64,
+    pub scale: DecimalScale,
+    pub outputs: usize,
+}
+
+impl<'a> FundingPayment<'a> {
+    pub fn fee(self) -> u64 {
+        self.payment.fee()
+    }
+    pub fn migration(self) -> u64 {
+        self.payment.moved()
+    }
+
+    // Swap settlement names exactly one source. Ordinary rows keep all 16.
+    pub fn sources(self) -> impl ExactSizeIterator<Item = &'a [OutputId]> {
+        (0..self.payment.count()).map(move |i| self.payment.row(i))
+    }
+}
+
 impl Ledger {
+    pub(crate) fn funding_payments(
+        &self,
+        height: u64,
+    ) -> Option<impl Iterator<Item = FundingPayment<'_>>> {
+        let first = self.trail.frames.front()?.height;
+        let frame = self.trail.frames.get(height.checked_sub(first)? as usize)?;
+        let scale = self.output(OutputId { height, index: 0 })?.scale();
+        let boundary = previous_period(height);
+        let mut start = FIRST_PAYMENT_INDEX;
+        Some(
+            frame
+                .groups
+                .iter()
+                .enumerate()
+                .map(move |(ordinal, group)| {
+                    let outputs = (group.end - start) as usize;
+                    start = group.end;
+                    FundingPayment {
+                        payment: frame.payment(ordinal),
+                        boundary,
+                        scale,
+                        outputs,
+                    }
+                }),
+        )
+    }
+
     /// Also used before relay and before returning a completed template.
     /// All changes stay private to this check until a block is confirmed.
     pub(crate) fn check_payment_trail<'a>(
@@ -333,3 +384,44 @@ impl Ledger {
         Ok(report)
     }
 }
+
+impl Ledger {
+    // Master images and retained rows have the same canonical input order.
+    // Require a pre-existing, still retained source. A later output cannot
+    // retroactively contradict a spend, even if a key has been reused.
+    pub(crate) fn excluded_master(
+        &self,
+        source: OutputId,
+        image: crate::crypto::curve::Point,
+    ) -> Result<crate::Hash> {
+        let image = image.compress();
+        let height = self
+            .spend_height(&image)
+            .ok_or(Error("no confirmed spend"))?;
+        require(source.height < height, "source must predate spend")?;
+        let missing = Error("missing confirmed input");
+        let master = self.master(height).ok_or(missing)?;
+        let mut index = master.images().position(|v| v == image).ok_or(missing)?;
+        let first = self.trail.frames.front().ok_or(missing)?.height;
+        let frame = self
+            .trail
+            .frames
+            .get(height.checked_sub(first).ok_or(missing)? as usize)
+            .ok_or(missing)?;
+        for ordinal in 0..frame.groups.len() {
+            let tx = frame.payment(ordinal);
+            if index < tx.count() {
+                require(
+                    !tx.row(index).contains(&source),
+                    "source is a possible signer",
+                )?;
+                return Ok(master.raw_id());
+            }
+            index -= tx.count();
+        }
+        Err(missing)
+    }
+}
+
+#[cfg(test)]
+mod tests;

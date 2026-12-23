@@ -19,6 +19,8 @@ pub mod protocol;
 #[allow(unsafe_code)]
 mod randomx;
 pub mod relay;
+mod safety;
+pub use safety::SafetyProof;
 mod select;
 pub mod ticket;
 pub mod transaction;

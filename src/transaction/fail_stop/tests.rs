@@ -45,7 +45,8 @@ fn split_and_spend_an_independent_receipt() {
     assert_eq!(payment.signature.bytes().len(), 936);
     assert_eq!(payment.body.range.bytes().len(), 1041);
     assert_eq!(payment.selection.bytes().len(), 7104);
-    assert_eq!(bytes.len(), 23707);
+    // The four-place miner share reduces the exact factor degrees.
+    assert_eq!(bytes.len(), 17083);
     assert!(Transaction::from_bytes(&bytes).is_err());
     assert!(Envelope::from_bytes(&bytes[..bytes.len() - 936]).is_err());
     let public = Envelope::from_bytes(&bytes).unwrap();
@@ -207,7 +208,7 @@ fn mixed_ring_split_keeps_both_amount_proofs() {
             .iter()
             .all(|payment| matches!(payment.bound, Bound::Range(_)))
     );
-    assert_eq!(split.bytes().len(), 36483);
+    assert_eq!(split.bytes().len(), 23235);
     let public = Envelope::from_bytes(&split.bytes()).unwrap();
     let ids = book.accept(&public).unwrap();
     assert!(ids.iter().any(|&id| a.received(&book, id) == Ok(0)));

@@ -7,8 +7,12 @@ use crate::crypto::{
     curve::{G, H, Point, Scalar, challenge, commitment, random, scalar},
     hash,
 };
-use crate::protocol::{MINER_SHARE, SPEND_AGE, Strand, expiry};
-use crate::transaction::fail_stop::funding::{Binding, serial};
+use crate::protocol::{MINER_SHARE, Strand, check_swap_window};
+use crate::transaction::fail_stop::funding::{
+    Binding,
+    compact::{Bounds, Credit},
+    serial,
+};
 use crate::{Error, Hash, Result, require};
 use bls12_381::{G1Projective as G1, Scalar as Fr};
 use chacha20poly1305::{
@@ -258,6 +262,7 @@ pub struct Output {
     lock: Option<Box<(Terms, Delivery)>>,
     pub(crate) invoice: Option<Hash>,
     pub(crate) binding: Option<Box<Binding>>,
+    pub(crate) bounds: Option<Bounds>,
     pub(crate) debit: Option<Box<G1>>,
 }
 
@@ -268,6 +273,7 @@ pub(crate) struct RingRecord {
     pub value: Point,
     destination: Point,
     lock: Option<(Terms, Point)>,
+    pub(crate) credit: Option<Credit>,
 }
 
 impl RingRecord {
@@ -288,7 +294,10 @@ impl Encode for RingRecord {
     fn encode(&self, out: &mut Vec<u8>) {
         self.value.encode(out);
         self.destination.encode(out);
-        if let Some((terms, refund)) = self.lock {
+        if let Some(credit) = self.credit {
+            2u8.encode(out);
+            credit.encode(out);
+        } else if let Some((terms, refund)) = self.lock {
             1u8.encode(out);
             terms.encode(out);
             refund.encode(out);
@@ -302,8 +311,10 @@ impl Decode for RingRecord {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let value = Point::decode(input)?;
         let destination = Point::decode(input)?;
-        let lock = match u8::decode(input)? {
-            0 => None,
+        let tag = u8::decode(input)?;
+        let credit = (tag == 2).then(|| Credit::decode(input)).transpose()?;
+        let lock = match tag {
+            0 | 2 => None,
             1 => Some((Terms::decode(input)?, Point::decode(input)?)),
             _ => return Err(Error("invalid ring record")),
         };
@@ -311,6 +322,7 @@ impl Decode for RingRecord {
             value,
             destination,
             lock,
+            credit,
         })
     }
 }
@@ -363,6 +375,7 @@ impl Payment {
                 lock,
                 debit: None,
                 invoice: None,
+                bounds: None,
                 binding: Some(Box::new(Binding::opening(self.amount, mask))),
             },
             mask,
@@ -412,6 +425,7 @@ impl Payment {
                     *keys.offset,
                 ))),
                 invoice: None,
+                bounds: None,
                 binding: Some(Box::new(Binding::opening(self.amount, mask))),
             },
             mask,
@@ -460,6 +474,7 @@ impl Output {
         RingRecord {
             value: self.value,
             destination: self.recipient.key,
+            credit: Credit::from_output(self),
             lock: self.lock.as_ref().map(|lock| (lock.0, lock.1.key)),
         }
     }
@@ -488,8 +503,18 @@ impl Output {
             return None;
         }
         match &self.binding {
-            Some(binding) if **binding != Binding::opening(opening.amount, opening.mask) => {
-                return None;
+            Some(binding) => {
+                let expected = if let Some(bounds) = self.bounds {
+                    if !bounds.contains(opening.amount) {
+                        return None;
+                    }
+                    Binding::normalized(opening.amount, opening.mask)
+                } else {
+                    Binding::opening(opening.amount, opening.mask)
+                };
+                if **binding != expected {
+                    return None;
+                }
             }
             None if opening.mask != Scalar::ZERO => return None,
             _ => {}
@@ -521,6 +546,7 @@ impl Output {
             recipient,
             lock: None,
             invoice: None,
+            bounds: None,
             binding: None,
             debit: Some(Box::new(serial::destination(to.debit, offset))),
         })
@@ -546,11 +572,7 @@ impl Output {
             "invalid output debit key",
         )?;
         if let Some(lock) = &self.lock {
-            let end = expiry(at)?;
-            require(
-                lock.0.refund_at.saturating_sub(at) > SPEND_AGE && lock.0.refund_at < end,
-                "swap window unavailable",
-            )?;
+            check_swap_window(at, lock.0.refund_at)?;
             require(
                 self.recipient.key != lock.1.key,
                 "duplicate swap destination",
@@ -578,7 +600,24 @@ impl Encode for Output {
 
 impl Output {
     fn write_details(&self, out: &mut Vec<u8>) {
-        if let Some(nonce) = self.invoice {
+        if let Some(bounds) = self.bounds {
+            let tag = if self.invoice.is_some() {
+                12u8
+            } else if self.lock.is_some() {
+                13
+            } else {
+                11
+            };
+            tag.encode(out);
+            bounds.encode(out);
+            if let Some(nonce) = self.invoice {
+                nonce.encode(out);
+            }
+            if let Some(lock) = &self.lock {
+                lock.0.encode(out);
+                lock.1.encode(out);
+            }
+        } else if let Some(nonce) = self.invoice {
             10u8.encode(out);
             nonce.encode(out);
         } else if let Some(lock) = &self.lock {
@@ -631,13 +670,14 @@ impl Output {
         scale: DecimalScale,
     ) -> Result<Self> {
         let tag = u8::decode(input)?;
-        require(matches!(tag, 7..=10), "unsupported output format")?;
+        require(matches!(tag, 7..=13), "unsupported output format")?;
         require(
-            !matches!(tag, 8 | 10) || recipient.ciphertext[24..] == [0; 52],
+            !matches!(tag, 8 | 10..=12) || recipient.ciphertext[24..] == [0; 52],
             "invalid payment padding",
         )?;
-        let invoice = (tag == 10).then(|| input.array()).transpose()?;
-        let lock = if tag == 9 {
+        let bounds = (tag >= 11).then(|| Bounds::decode(input)).transpose()?;
+        let invoice = matches!(tag, 10 | 12).then(|| input.array()).transpose()?;
+        let lock = if matches!(tag, 9 | 13) {
             Some(Box::new((Terms::decode(input)?, Delivery::decode(input)?)))
         } else {
             None
@@ -645,7 +685,7 @@ impl Output {
         let binding = (tag != 7)
             .then(|| Binding::decode(input).map(Box::new))
             .transpose()?;
-        let debit = (tag != 9)
+        let debit = (!matches!(tag, 9 | 13))
             .then(|| G1::decode(input).map(Box::new))
             .transpose()?;
         Ok(Self {
@@ -656,6 +696,7 @@ impl Output {
             lock,
             invoice,
             binding,
+            bounds,
         })
     }
 }

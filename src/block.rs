@@ -14,17 +14,27 @@ use crate::pool::MasterPool;
 use crate::protocol::Strand;
 use crate::protocol::minimum_payments;
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
-use crate::transaction::{Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, Transaction, View};
+use crate::transaction::{
+    BATCH_SIZE, Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, Transaction, View,
+};
 use crate::{Error, Hash, Result, require};
 use rand_core::CryptoRngCore;
 
+// A complete group cannot be split among masters. Allow up to 32 KiB
+// per member including its share of header and coinbase overhead. A
+// single group may need two extra range proofs after a supply reduction.
+pub(crate) const BATCH_BLOCK_FLOOR: usize = BATCH_SIZE * 32 * 1024;
+const _: () = assert!(BATCH_BLOCK_FLOOR <= MAX_BLOCK_BYTES);
 const MAX_SLAVES: usize = 2048;
 const MINER_SLAVE: u16 = 1 << 15;
-const MASTER_FORMAT: u8 = 0x60;
+const MASTER_FORMAT: u8 = 0x70;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
-const MAX_SLAVE_IMAGES: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
+const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
+const MAX_SLAVE_IMAGES: usize = BATCH_SIZE;
+const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_SLAVE_PAYMENTS);
 const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_INPUTS);
+const _: () = assert!(BATCH_SIZE * MIN_SIGNED_INPUT_BYTES > SLAVE_TARGET_BYTES);
 const _: () = assert!(MAX_SLAVE_IMAGES * crate::RING_SIZE <= u16::MAX as usize);
 
 #[derive(Clone)]
@@ -94,7 +104,10 @@ impl Decode for Slave {
             });
         }
         require(count > 0, "empty slave block")?;
-        require(count <= MAX_SLAVE_IMAGES, "invalid slave transaction count")?;
+        require(
+            count <= MAX_SLAVE_PAYMENTS,
+            "invalid slave transaction count",
+        )?;
         // Stop as soon as the byte budget is exceeded, even when the
         // advertised list contains many more large transactions.
         let mut transactions = Vec::new();
@@ -115,6 +128,23 @@ struct Summary {
     hash: Hash,
     payments: u16,
     images: Vec<Compressed>,
+}
+
+impl Summary {
+    // A batch is always larger than a normal slave. The authenticated body
+    // must contain exactly one group with 64 independent authorizations.
+    fn signed_payments(&self) -> Result<usize> {
+        let groups = usize::from(self.payments);
+        if groups == 1 && self.images.len() == BATCH_SIZE {
+            return Ok(BATCH_SIZE);
+        }
+        require(
+            (1..=MAX_SLAVE_PAYMENTS).contains(&groups)
+                && (groups..=groups * MAX_INPUTS).contains(&self.images.len()),
+            "invalid slave payment count",
+        )?;
+        Ok(groups)
+    }
 }
 
 impl Encode for Summary {
@@ -157,22 +187,16 @@ impl Master {
             .split_last()
             .ok_or(Error("missing coinbase slave"))?;
         require(
-            last.images.is_empty()
-                && last.payments == 0
-                && payments.iter().all(|s| {
-                    let count = usize::from(s.payments);
-                    count > 0 && (count..=count * MAX_INPUTS).contains(&s.images.len())
-                }),
-            "wrong coinbase position or payment count",
+            last.images.is_empty() && last.payments == 0,
+            "wrong coinbase position",
         )?;
         require(self.height > 0, "unexpected genesis master")?;
         let count = payments
             .iter()
-            .map(|s| usize::from(s.payments))
-            .sum::<usize>();
+            .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
         require(
             count >= minimum_payments(self.height),
-            "too few ordinary transactions",
+            "too few signed payments",
         )?;
         let fees = self.pool.fees();
         self.pool.check_balance(self.height, fees)?;
@@ -287,6 +311,15 @@ impl SignedMaster {
     }
     pub fn slave_count(&self) -> usize {
         self.master.slaves.len()
+    }
+
+    pub(crate) fn weight_limit(&self, standard: usize) -> usize {
+        match self.master.slaves.as_slice() {
+            [group, _] if group.payments == 1 && group.images.len() == BATCH_SIZE => {
+                standard.max(BATCH_BLOCK_FLOOR)
+            }
+            _ => standard,
+        }
     }
 
     pub(crate) fn payment_count(&self) -> usize {

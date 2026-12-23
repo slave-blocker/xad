@@ -1,7 +1,7 @@
 //! Confidential payments. Verification reads the parent state without
 //! mutating it. A block can accumulate conflicts and apply all changes once.
 use crate::amount::DecimalScale;
-use crate::codec::{Decode, Encode, Reader, put_list};
+use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::{
     amounts::Conversion,
     clsag::{Member, Ring, Signature, Statement, key_image},
@@ -11,34 +11,45 @@ use crate::crypto::{
     relation::Proof,
 };
 use crate::output::{Opening, Output, Payment, RingRecord, Role};
-use crate::pool::proof::{Columns, DebitWitness};
-use crate::protocol::{OutputId, References, Strand, validate_references};
+use crate::protocol::{OutputId, References, Strand, previous_period, validate_transaction_rings};
 use crate::{Error, Hash, RING_SIZE, Result, require, select};
 use rand::seq::SliceRandom;
 use rand_core::CryptoRngCore;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-pub const MAX_INPUTS: usize = 16;
+/// Limit per payment. Every renewal member is a separate 1 → 1 payment.
+pub const PAYMENT_LIMIT: usize = 2;
+pub const MAX_INPUTS: usize = PAYMENT_LIMIT;
+const MAX_EMBEDDED_PROOF: usize = 16 * 1024;
+const _: () = assert!(PAYMENT_LIMIT <= MAX_OUTPUTS);
 // References, action tag, image, pseudo-output and the mandatory CLSAG.
 // Swap inputs carry additional bytes. Used only to bound wire list lengths.
 pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
     RING_SIZE * 2 + 1 + 2 * WIDTH + (RING_SIZE + 2) * WIDTH;
 mod expiry;
+mod renewal;
+pub(crate) use renewal::RENEWAL_FEE;
+pub use renewal::{BATCH_SIZE, RenewalBatch, RenewalSubmission};
 mod references;
+mod wire;
 use expiry::Projection;
+use fail_stop::funding::compact::{self, Credit};
 use fail_stop::funding::serial::{Possession, Serial};
 
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 
 pub(crate) trait View {
     fn strand(&self) -> Strand;
     fn next_height(&self) -> u64;
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
+    fn credit(&self, id: OutputId) -> Option<Credit> {
+        self.record(id)?.credit
+    }
     fn spent(&self, image: &Compressed) -> bool;
     fn consumed(&self, lock: OutputId) -> bool;
     fn used(&self, key: &Compressed) -> bool;
@@ -79,34 +90,6 @@ impl Action {
     }
 }
 
-impl Encode for Action {
-    fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Ordinary => 0u8.encode(out),
-            Self::Claim(id, preimage) => {
-                1u8.encode(out);
-                id.encode(out);
-                preimage.encode(out);
-            }
-            Self::Refund(id) => {
-                2u8.encode(out);
-                id.encode(out);
-            }
-        }
-    }
-}
-
-impl Decode for Action {
-    fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        match u8::decode(input)? {
-            0 => Ok(Self::Ordinary),
-            1 => Ok(Self::Claim(OutputId::decode(input)?, input.array()?)),
-            2 => Ok(Self::Refund(OutputId::decode(input)?)),
-            _ => Err(Error("invalid spend action")),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct Input {
     ids: References,
@@ -115,51 +98,10 @@ struct Input {
     image: Point,
     pseudo: Point,
     conversion: Option<Conversion>,
-    columns: Columns,
-}
-
-impl Encode for Input {
-    fn encode(&self, out: &mut Vec<u8>) {
-        references::encode(&self.ids, out);
-        self.action.encode(out);
-        if let Some(serial) = self.serial {
-            serial.encode(out);
-        }
-        self.image.encode(out);
-        self.pseudo.encode(out);
-        if let Some(conversion) = self.conversion {
-            conversion.encode(out);
-        }
-        self.columns.encode(out);
-    }
 }
 
 impl Input {
-    fn read(input: &mut Reader<'_>, scale: DecimalScale) -> Result<Self> {
-        let ids = references::decode(input)?;
-        let action = Action::decode(input)?;
-        let serial = action
-            .lock()
-            .is_none()
-            .then(|| Serial::decode(input))
-            .transpose()?;
-        Ok(Self {
-            ids,
-            action,
-            serial,
-            image: Point::decode(input)?,
-            pseudo: Point::decode(input)?,
-            conversion: if Conversion::required(ids[0], scale)? {
-                Some(Conversion::decode(input)?)
-            } else {
-                None
-            },
-            columns: Columns::decode(input)?,
-        })
-    }
-
     fn ring(&self, view: &impl View) -> Result<Ring> {
-        validate_references(&self.ids, view.next_height())?;
         let mut ring = Vec::with_capacity(RING_SIZE);
         if let Some(lock) = self.action.lock() {
             require(self.ids.contains(&lock), "swap outside ring")?;
@@ -181,16 +123,24 @@ impl Input {
         ring.try_into().map_err(|_| Error("invalid ring"))
     }
 
-    fn bind(&self, ring: &mut Ring, scale: DecimalScale, message: Hash) -> Result<Vec<Scalar>> {
+    fn bind(&self, ring: &mut Ring, scale: DecimalScale, message: Hash) -> Result<Scalar> {
         require(
             self.conversion.is_some() == Conversion::required(self.ids[0], scale)?,
             "wrong conversion proof count",
         )?;
-        let (mut weights, digest) = self.columns.bind(ring, self.pseudo, message, self.image)?;
-        if let Some(conversion) = self.conversion {
-            weights.push(conversion.bind(ring, &self.ids, scale, self.pseudo, digest));
+        let Some(conversion) = self.conversion else {
+            return Ok(Scalar::ZERO);
+        };
+        let mut records = Vec::new();
+        for row in ring.iter() {
+            row.destination.encode(&mut records);
+            row.commitment.encode(&mut records);
         }
-        Ok(weights)
+        let digest = hash(
+            b"transaction/rounding/v7",
+            &[&message, &self.image.compress(), &records],
+        );
+        Ok(conversion.bind(ring, &self.ids, scale, self.pseudo, digest))
     }
 
     fn statement<'a>(&self, ring: &'a Ring, message: Hash) -> Statement<'a> {
@@ -248,76 +198,16 @@ struct Core {
     fee: u64,
     inputs: Vec<Input>,
     outputs: Vec<Output>,
+    boundary: u64,
+    // One joint proof for a payment, independent proofs for batch members.
+    proofs: Vec<PaymentProof>,
+}
+
+#[derive(Clone)]
+struct PaymentProof {
     range: RangeProof,
-    // A detached funding proof can occupy this transcript nonce.
     nonce: Hash,
-}
-
-impl Encode for Transaction {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_statement(out);
-        for auth in &self.auth {
-            auth.clsag.encode(out);
-            if let Some(proof) = &auth.possession {
-                proof.encode(out);
-            }
-            if let Some(proof) = &auth.link {
-                proof.encode(out);
-            }
-        }
-    }
-}
-
-impl Decode for Transaction {
-    fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        let version = u8::decode(input)?;
-        require(version == VERSION, "unknown transaction version")?;
-        let strand = Strand::decode(input)?;
-        let fee = u64::decode(input)?;
-        let scale = DecimalScale::decode(input)?;
-        let count = u32::decode(input)? as usize;
-        require((1..=MAX_INPUTS).contains(&count), "invalid input count")?;
-        let inputs = (0..count)
-            .map(|_| Input::read(input, scale))
-            .collect::<Result<Vec<_>>>()?;
-        let count = usize::from(u8::decode(input)?);
-        require((1..=MAX_OUTPUTS).contains(&count), "invalid output count")?;
-        let outputs = (0..count)
-            .map(|_| Output::read_payment(input, scale))
-            .collect::<Result<_>>()?;
-        let nonce = input.array()?;
-        require(u8::decode(input)? == 0, "unsupported projection tag")?;
-        let range = RangeProof::decode(input)?;
-        let projection = Projection::decode(input)?;
-        let mut auth = Vec::with_capacity(inputs.len());
-        for item in &inputs {
-            let clsag = Signature::decode(input)?;
-            let link = item
-                .action
-                .lock()
-                .map(|_| Proof::decode(input))
-                .transpose()?;
-            let possession = item.serial.map(|_| Possession::decode(input)).transpose()?;
-            auth.push(Authorization {
-                clsag,
-                link,
-                possession,
-            });
-        }
-        Ok(Self {
-            core: Core {
-                strand,
-                scale,
-                fee,
-                inputs,
-                outputs,
-                range,
-                nonce,
-            },
-            projection,
-            auth,
-        })
-    }
+    funding: FundingProof,
 }
 
 #[derive(Default, Clone)]
@@ -355,23 +245,6 @@ impl Effects {
     }
 }
 
-impl Encode for Core {
-    fn encode(&self, out: &mut Vec<u8>) {
-        VERSION.encode(out);
-        self.strand.encode(out);
-        self.fee.encode(out);
-        self.scale.encode(out);
-        put_list(&self.inputs, out);
-        (self.outputs.len() as u8).encode(out);
-        for output in &self.outputs {
-            output.write_payment(out);
-        }
-        self.nonce.encode(out);
-        0u8.encode(out);
-        self.range.encode(out);
-    }
-}
-
 impl Transaction {
     pub fn strand(&self) -> Strand {
         self.core.strand
@@ -381,6 +254,14 @@ impl Transaction {
     }
     pub fn fee(&self) -> u64 {
         self.core.fee
+    }
+    /// Bytes of mandatory conservation evidence included in the slave body.
+    pub fn conservation_bytes(&self) -> usize {
+        self.core
+            .proofs
+            .iter()
+            .map(|p| p.funding.as_bytes().len())
+            .sum()
     }
     pub fn id(&self) -> Hash {
         hash(b"transaction", &[&self.bytes()])
@@ -438,18 +319,18 @@ impl Transaction {
             self.core.scale == view.next_scale(),
             "wrong transaction scale",
         )?;
-        require(
-            (1..=MAX_INPUTS).contains(&self.core.inputs.len()),
-            "invalid input count",
-        )?;
-        require(
-            (1..=MAX_OUTPUTS).contains(&self.core.outputs.len()),
-            "invalid output count",
-        )?;
+        self.projection
+            .check_counts(self.core.inputs.len(), self.outputs().len())?;
         require(
             self.auth.len() == self.core.inputs.len(),
             "wrong signature count",
         )?;
+        validate_transaction_rings(self.rings(), view.next_height())?;
+        require(
+            self.expiry_boundary() == previous_period(view.next_height()),
+            "stale expiry period",
+        )?;
+        self.check_period()?;
         let mut changes = Effects::default();
         for input in &self.core.inputs {
             let image = input.image.compress();
@@ -476,7 +357,10 @@ impl Transaction {
             }
         }
         for output in &self.core.outputs {
-            require(output.binding.is_some(), "missing amount binding")?;
+            require(
+                output.binding.is_some() && output.bounds.is_some(),
+                "missing checked amount binding",
+            )?;
             changes.add_output(view, output)?;
         }
         Ok(changes)
@@ -484,7 +368,21 @@ impl Transaction {
 
     pub(crate) fn verify(&self, view: &impl View) -> Result<Effects> {
         let effects = self.effects(view)?;
-        self.verify_projection(view.next_height())?;
+        if let Projection::Batch(seal) = &self.projection {
+            seal.verify(self, view)?;
+        } else {
+            require(
+                matches!(self.projection, Projection::Current),
+                "incomplete renewal",
+            )?;
+            self.verify_payment(view)?;
+        }
+        Ok(effects)
+    }
+
+    fn verify_payment(&self, view: &impl View) -> Result<()> {
+        require(self.core.proofs.len() == 1, "wrong proof count")?;
+        let proof = &self.core.proofs[0];
         let paid = self
             .core
             .inputs
@@ -502,8 +400,8 @@ impl Transaction {
                 conversion.append_ranges(self.core.scale.ratio(), &mut commitments);
             }
         }
-        self.core.range.verify(&commitments)?;
-        Ok(effects)
+        proof.range.verify(&commitments)?;
+        compact::verify(view, self, &proof.funding)
     }
 }
 
@@ -516,7 +414,7 @@ pub(crate) struct Spend {
 #[derive(zeroize::ZeroizeOnDrop)]
 struct SigningMasks {
     difference: Scalar,
-    columns: Zeroizing<Vec<Scalar>>,
+    adjustment: Scalar,
 }
 
 impl Spend {
@@ -530,7 +428,6 @@ impl Spend {
         ids: References,
         scale: DecimalScale,
         witnesses: &mut Vec<(u64, Scalar)>,
-        debits: &mut DebitWitness,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Input, SigningMasks)> {
         let units = self.units(scale)?;
@@ -546,13 +443,9 @@ impl Spend {
         } else {
             None
         };
-        let (columns, mut masks) = Columns::create(&ids, self.id, (units, mask), debits, rng)?;
-        let (conversion, original_mask) = match conversion {
-            Some((proof, original, effective)) => {
-                masks.push(effective - mask);
-                (Some(proof), original)
-            }
-            None => (None, mask),
+        let (conversion, original_mask, adjustment) = match conversion {
+            Some((proof, original, effective)) => (Some(proof), original, effective - mask),
+            None => (None, mask, Scalar::ZERO),
         };
         let input = Input {
             ids,
@@ -566,13 +459,12 @@ impl Spend {
             image: key_image(self.opening.secret),
             pseudo: commitment(units, mask),
             conversion,
-            columns,
         };
         Ok((
             input,
             SigningMasks {
                 difference: self.opening.mask - original_mask,
-                columns: masks,
+                adjustment,
             },
         ))
     }
@@ -586,11 +478,8 @@ impl Spend {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Authorization> {
         let mut ring = input.ring(view)?;
-        let weights = input.bind(&mut ring, view.next_scale(), message)?;
-        let difference = weights
-            .into_iter()
-            .zip(masks.columns.iter())
-            .fold(masks.difference, |sum, (w, m)| sum + w * *m);
+        let weight = input.bind(&mut ring, view.next_scale(), message)?;
+        let difference = masks.difference + weight * masks.adjustment;
         let i = input
             .ids
             .binary_search(&self.id)
@@ -623,16 +512,22 @@ pub(crate) fn build(
     fee: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
+    let mut nonce = [0; 32];
+    rng.fill_bytes(&mut nonce);
     require(
         (1..=MAX_INPUTS).contains(&spends.len()),
         "invalid input count",
     )?;
     require(
-        (1..=MAX_OUTPUTS).contains(&payments.len()),
+        (1..=PAYMENT_LIMIT).contains(&payments.len()),
         "invalid output count",
     )?;
     let scale = view.next_scale();
-    // Each side contains at most 16 u64 amounts plus the public fee.
+    let boundary = previous_period(view.next_height());
+    require(
+        spends.iter().all(|s| s.id.height > boundary),
+        "older inputs require a renewal batch",
+    )?;
     let mut total_in = 0u128;
     for spend in spends {
         total_in += u128::from(spend.units(scale)?);
@@ -658,9 +553,21 @@ pub(crate) fn build(
         outputs.push(output);
         openings.push((payment.amount, mask));
     }
-    let mut nonce = [0; 32];
-    rng.fill_bytes(&mut nonce);
-    finish(view, spends, &rings, outputs, openings, nonce, fee, rng)
+    finish(
+        view,
+        spends,
+        &rings,
+        outputs,
+        openings,
+        Mode::Payment(nonce),
+        fee,
+        rng,
+    )
+}
+
+enum Mode {
+    Payment(Hash),
+    Member { directory: Hash, commitment: Hash },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -668,20 +575,30 @@ fn finish(
     view: &impl View,
     spends: &[Spend],
     rings: &[References],
-    outputs: Vec<Output>,
+    mut outputs: Vec<Output>,
     mut openings: Zeroizing<Vec<(u64, Scalar)>>,
-    nonce: Hash,
+    mode: Mode,
     fee: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
+    require(spends.len() == rings.len(), "wrong ring count")?;
+    validate_transaction_rings(rings, view.next_height())?;
     let scale = view.next_scale();
+    let nonce = match mode {
+        Mode::Payment(nonce) => nonce,
+        Mode::Member { commitment, .. } => commitment,
+    };
+    let funding = if spends.iter().any(|s| s.action.lock().is_some()) {
+        require(spends.len() == 1, "single swap settlement required")?;
+        compact::settle_swap(&mut outputs, &openings, rng)?
+    } else {
+        compact::prove(view, spends, rings, &mut outputs, &openings, fee, rng)?
+    };
     let mut remaining = openings
         .iter()
         .fold(Scalar::ZERO, |sum, (_, mask)| sum + *mask);
     let mut inputs = Vec::new();
     let mut differences = Vec::with_capacity(spends.len());
-    let pseudo_masks = remaining;
-    let mut debits = DebitWitness::new(view.next_height());
     for (i, spend) in spends.iter().enumerate() {
         let mask = if i + 1 == spends.len() {
             remaining
@@ -689,11 +606,14 @@ fn finish(
             random(rng)
         };
         remaining -= mask;
-        let (input, difference) =
-            spend.prepare(mask, rings[i], scale, &mut openings, &mut debits, rng)?;
+        let (input, difference) = spend.prepare(mask, rings[i], scale, &mut openings, rng)?;
         differences.push(difference);
         inputs.push(input);
     }
+    require(
+        funding.as_bytes().len() <= MAX_EMBEDDED_PROOF,
+        "oversized embedded proof",
+    )?;
     let range = RangeProof::prove(&openings, rng)?;
     let core = Core {
         strand: view.strand(),
@@ -701,10 +621,18 @@ fn finish(
         fee,
         inputs,
         outputs,
-        range,
-        nonce,
+        boundary: previous_period(view.next_height()),
+        proofs: vec![PaymentProof {
+            range,
+            nonce,
+            funding,
+        }],
     };
-    let projection = core.prove_projection(&debits, pseudo_masks, rng);
+    let projection = if let Mode::Member { directory, .. } = mode {
+        Projection::Member(directory)
+    } else {
+        Projection::Current
+    };
     let mut tx = Transaction {
         core,
         projection,
@@ -718,3 +646,6 @@ fn finish(
     tx.effects(view)?;
     Ok(tx)
 }
+
+#[cfg(test)]
+mod tests;

@@ -122,7 +122,43 @@ impl Proof {
                 && !image.is_identity()
                 && !a.is_identity()
                 && self.c == image_challenge(message, public, image, a, b),
-            "wrong swap key image",
+            "wrong output key image",
         )
+    }
+}
+
+impl Proof {
+    // The reporter must never be able to choose the public point.
+    pub(crate) fn verify_generator(&self) -> Result<()> {
+        let message = crate::crypto::hash(b"safety/amount/v4", &[&[0]]);
+        require(
+            self.valid(b"safety/generator/v4", &message, *super::curve::H),
+            "invalid generator proof",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SafetyProof, node::Node};
+    use rand_core::OsRng;
+
+    #[test]
+    fn generator_evidence_requires_the_protocol_point() {
+        let secret = random(&mut OsRng);
+        let msg = crate::crypto::hash(b"safety/amount/v4", &[&[0]]);
+        let proof = Proof::sign(b"safety/generator/v4", &msg, secret, &mut OsRng);
+        assert!(proof.valid(b"safety/generator/v4", &msg, G * secret));
+        let mut wire = vec![0];
+        proof.encode(&mut wire);
+        let mut node = Node::new();
+        assert!(
+            node.report(SafetyProof::from_bytes(&wire).unwrap())
+                .is_err()
+        );
+        assert!(node.halt_proof().is_none());
+        wire[0] = 1;
+        assert!(SafetyProof::from_bytes(&wire).is_err());
     }
 }

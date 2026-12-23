@@ -144,6 +144,7 @@ impl Output {
             lock: None,
             invoice: Some(nonce),
             debit: Some(Box::new(serial::destination(address.debit, mask))),
+            bounds: None,
             binding: Some(Box::new(Binding::opening(amount, mask))),
         }
     }

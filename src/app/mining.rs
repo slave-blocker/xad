@@ -36,6 +36,9 @@ pub(super) fn decode(text: &str, limit: usize) -> Result<Vec<u8>> {
 impl Console {
     pub(super) fn mining(&mut self, words: &[&str]) -> Result<()> {
         let local = self.selected;
+        if self.network.node(local)?.halt_proof().is_some() {
+            return Err(Error("mining halted by verified safety proof"));
+        }
         match words {
             ["prepare", seed] => {
                 let seed = decode(seed, 32)?

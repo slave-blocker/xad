@@ -1,5 +1,11 @@
 # Optional conservation checks for individual payments
 
+> Historical version 6 notes. Version 7 embeds compact proofs, limits
+> current payments to two inputs and two outputs, and moves old balances
+> only in [complete batches](../RENEWALS.md). The optional detached check
+> is still available for current payments. Earlier wire sizes and examples
+> of mixed-period spending apply only to the experiments below.
+
 The recipient of an ordinary payment can later spend it with a proof.
 The verifier needs the current transaction and the ledger's ring outputs.
 It needs no earlier proofs. The payment's signed key images use the

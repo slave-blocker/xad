@@ -6,6 +6,7 @@ mod pools;
 mod replay;
 mod storage;
 mod trail;
+pub(crate) use trail::FundingPayment;
 pub use trail::{Spend, SpendPool, TrailReport};
 
 use crate::amount::DecimalScale;
@@ -22,6 +23,8 @@ use crate::{Error, Hash, Result, require};
 use boundary::Boundary;
 pub use compact::StorageStats;
 use compact::Stored;
+#[cfg(test)]
+pub(crate) use compact::check_pruned_batch;
 pub use pools::{PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -190,6 +193,23 @@ impl Ledger {
             .find_map(|(index, output)| (index == id.index).then_some(output))
     }
 
+    // Rewards have no wire binding. Retain the checked public credit with
+    // the ring witness so a renewal can still be replayed after truncation.
+    fn ring_record(&self, id: OutputId, output: &Output) -> RingRecord {
+        use crate::protocol::{FIRST_PAYMENT_INDEX, MINER_SHARE, coinbase_outputs};
+        use crate::transaction::fail_stop::funding::compact::Credit;
+        let mut record = output.record();
+        if id.index < FIRST_PAYMENT_INDEX {
+            let value = if coinbase_outputs(id.height) > 1 {
+                MINER_SHARE
+            } else {
+                self.master(id.height).expect("retained reward").reward()
+            };
+            record.credit = Credit::reward(output, value);
+        }
+        record
+    }
+
     pub fn outputs(&self) -> impl Iterator<Item = (OutputId, &Output)> {
         self.entries.iter().flat_map(|entry| {
             let height = entry.block.master().height();
@@ -248,7 +268,7 @@ impl Ledger {
         self.history.check_time(block.timestamp(), now)?;
         let bytes = stored.weight();
         require(
-            bytes <= self.weight_limit(),
+            bytes <= block.weight_limit(self.weight_limit()),
             "dynamic block weight exceeded",
         )?;
         let difficulty = self.difficulty()?;
@@ -320,7 +340,7 @@ impl Ledger {
             }
             let record = self
                 .output(id)
-                .map(Output::record)
+                .map(|output| self.ring_record(id, output))
                 .or_else(|| boundary.witnesses.get(&id).copied())
                 .expect("every verified input has a ring statement");
             witnesses.insert(id, record);
@@ -354,7 +374,7 @@ impl View for Ledger {
     }
     fn record(&self, id: OutputId) -> Option<RingRecord> {
         self.output(id)
-            .map(Output::record)
+            .map(|output| self.ring_record(id, output))
             .or_else(|| self.historical()?.witnesses.get(&id).copied())
     }
     fn spent(&self, image: &Compressed) -> bool {

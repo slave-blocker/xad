@@ -1,0 +1,319 @@
+use super::*;
+use crate::{
+    Hash, SafetyProof,
+    codec::{Decode, Encode},
+    network::Network,
+    node::Node,
+    protocol::Strand,
+    ticket::{VerifyWork, test_solution},
+    wallet::{SaleBound, Wallet},
+};
+
+struct Work;
+impl VerifyWork for Work {
+    fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
+        [0; 32]
+    }
+}
+
+#[test]
+fn only_a_contradictory_history_accepts_the_wallet_report() {
+    let mut node = Node::new();
+    let wallet = Wallet::new();
+    let strand = Strand::new(0).unwrap();
+    let source = OutputId {
+        height: 1,
+        index: 0,
+    };
+    let mut marker = None;
+    for n in 1..=61 {
+        let block = node
+            .assemble(test_solution(node.tips()), n * 120, &wallet)
+            .unwrap();
+        if n == 61 {
+            assert_eq!(block.transactions().count(), 16);
+            marker = block
+                .transactions()
+                .next()
+                .unwrap()
+                .serials()
+                .next()
+                .map(|s| s.marker());
+            assert!(block.transactions().all(|tx| tx.conservation_bytes() > 0));
+        }
+        node.accept_with(block, &mut Work, n * 120).unwrap();
+    }
+    assert!(wallet.prove_exclusion(node.ledger(strand), source).is_err());
+    let bound = |chain: &Ledger| SaleBound::with_bodies(chain, Some(2), 1, None).unwrap();
+    let before = bound(node.ledger(strand));
+    let full = wallet.scan_report(node.ledger(strand)).unwrap();
+    assert_eq!(full.warning, None);
+    assert_eq!(full.ordinary_spends[&61], 16);
+    node.set_slave_window(strand, 0).unwrap();
+    let compact = wallet.scan_report(node.ledger(strand)).unwrap();
+    assert_eq!(compact.pruned_masters, 1);
+    assert_eq!(compact.ordinary_spends, full.ordinary_spends);
+    assert_eq!(compact.warning, full.warning);
+    assert_eq!(bound(node.ledger(strand)), before);
+    assert!(wallet.prove_exclusion(node.ledger(strand), source).is_err());
+    let mut bytes = vec![];
+    let pins = node.snapshot(&mut bytes).unwrap();
+    let clean = Node::restore_with(&mut bytes.as_slice(), &pins, &mut Work, 8000).unwrap();
+    assert!(
+        wallet
+            .prove_exclusion(clean.ledger(strand), source)
+            .is_err()
+    );
+
+    assert_eq!(
+        clean.ledger(strand).spend_height(&marker.unwrap()),
+        Some(61)
+    );
+    assert_eq!(bound(clean.ledger(strand)), before);
+    assert_eq!(
+        clean.ledger(strand).funding_payments(61).unwrap().count(),
+        16
+    );
+
+    // Simulate an inconsistent accepted input in the test's private copy
+    // of the retained facts. No consensus validation rule is bypassed.
+    let chain = node.history.ledger_mut(strand);
+    let frame = Arc::make_mut(chain.trail.frames.back_mut().unwrap());
+    let Bodies::Local(records) = &frame.bodies else {
+        panic!("expected pruned body")
+    };
+    let mut changed: Vec<_> = records
+        .iter()
+        .map(|r| Transfer::from_bytes(&r.bytes()).unwrap())
+        .collect();
+    changed[0].rows[0].retain(|&id| id != source);
+    frame.bodies = Bodies::Local(changed.into());
+    let proof = wallet.prove_exclusion(chain, source).unwrap();
+    let wire = proof.bytes();
+    assert_eq!(wire.len(), 202);
+    let proof = SafetyProof::from_bytes(&wire).unwrap();
+    assert!(proof.verify(&clean).is_err());
+    let other = Node::with_history(node.history.clone());
+    let mut network = Network::default();
+    for (peer, n) in [node, other, clean].into_iter().enumerate() {
+        network.add(peer as _, n).unwrap();
+    }
+    network.connect(0, 1).unwrap();
+    network.connect(1, 2).unwrap();
+    let mut invalid = wire.clone();
+    invalid[14] ^= 1;
+    assert!(
+        network
+            .report(0, SafetyProof::from_bytes(&invalid).unwrap())
+            .is_err()
+    );
+    assert!(network.node(0).unwrap().halt_proof().is_none());
+    assert_eq!(network.report(0, proof).unwrap(), 2);
+    assert_eq!(network.report(0, proof).unwrap(), 0);
+    for peer in [0, 1] {
+        let stopped = network.node(peer).unwrap();
+        assert!(stopped.difficulties().is_err());
+        assert!(
+            stopped
+                .assemble(test_solution(stopped.tips()), 8000, &wallet)
+                .is_err()
+        );
+        assert_eq!(stopped.halt_proof().unwrap().bytes(), wire);
+    }
+    assert!(network.node(2).unwrap().halt_proof().is_none());
+    network.tick(5000).unwrap();
+    // The injected inconsistency is only in the cached frame. The actual
+    // snapshot still holds the original, clean row. Never restore a halt
+    // without revalidating its evidence against the reconstructed facts.
+    let mut snapshot = vec![];
+    let pins = network.node(0).unwrap().snapshot(&mut snapshot).unwrap();
+    assert_eq!(
+        Node::restore_with(&mut snapshot.as_slice(), &pins, &mut Work, 8000).err(),
+        Some(Error("source is a possible signer"))
+    );
+}
+
+// Exercise only the integer verifier. Use small synthetic rewards so that
+// the aggregate budget and the set of feasible assignments differ.
+fn reward(height: u64, amount: u64) -> Frame {
+    Frame {
+        height,
+        reward: amount,
+        bodies: Bodies::Local(Arc::new([])),
+        groups: vec![],
+        debit: Spend::default(),
+    }
+}
+
+fn payment_frame(height: u64, payments: Vec<Transfer>) -> Frame {
+    let groups = (1..=payments.len())
+        .map(|n| records::Group {
+            end: FIRST_PAYMENT_INDEX + n as u32,
+            ..Default::default()
+        })
+        .collect();
+    Frame {
+        groups,
+        bodies: Bodies::Local(payments.into()),
+        ..reward(height, 0)
+    }
+}
+
+#[test]
+fn fees_need_distinct_sources_that_can_actually_pay_them() {
+    let mut trail = Trail::default();
+    for (height, amount) in [(61, 12), (62, 9)] {
+        trail.frames.push_back(Arc::new(reward(height, amount)));
+    }
+    let ring = vec![
+        OutputId {
+            height: 61,
+            index: 0,
+        },
+        OutputId {
+            height: 62,
+            index: 0,
+        },
+    ];
+    let transfer = |fee| Transfer {
+        fee,
+        moved: 0,
+        outputs: 1,
+        rows: vec![ring.clone()],
+    };
+    let check = |second| {
+        trail.stage(
+            payment_frame(122, vec![transfer(10), transfer(second)]),
+            DecimalScale::default(),
+            &BTreeMap::new(),
+        )
+    };
+    assert!(check(9).is_ok());
+    // 21 atoms in total, but only one output can pay a fee of 10.
+    assert_eq!(
+        check(10).err(),
+        Some(Error("more inputs than distinct possible sources"))
+    );
+}
+
+#[test]
+fn separate_receipts_can_exceed_backing_without_a_public_contradiction() {
+    // All 16 alternatives have exactly 100 atoms. Compare the same public
+    // payment with no receipts, either receipt alone, and both together.
+    let mut trail = Trail::default();
+    let mut ring = Vec::new();
+    for height in 61..=76 {
+        trail.frames.push_back(Arc::new(reward(height, 100)));
+        ring.push(OutputId { height, index: 0 });
+    }
+    let check = |claims: &[(u32, u64)]| {
+        let receipts: BTreeMap<_, _> = claims
+            .iter()
+            .map(|&(slot, amount)| {
+                (
+                    OutputId {
+                        height: 136,
+                        index: FIRST_PAYMENT_INDEX + slot,
+                    },
+                    amount,
+                )
+            })
+            .collect();
+        let payment = Transfer {
+            fee: 0,
+            moved: 0,
+            outputs: 2,
+            rows: vec![ring.clone()],
+        };
+        let mut frame = payment_frame(136, vec![payment]);
+        frame.groups[0].end += 1;
+        trail.stage_observed(frame, DecimalScale::default(), &receipts, &receipts)
+    };
+    assert!(check(&[]).is_ok());
+    assert!(check(&[(0, 100)]).is_ok());
+    assert!(check(&[(1, 100)]).is_ok());
+    assert!(check(&[(0, 101)]).is_err());
+    assert!(check(&[(0, 100), (1, 0)]).is_ok());
+    assert!(check(&[(0, 100), (1, 100)]).is_err());
+}
+
+#[test]
+fn a_migration_can_require_more_than_one_old_source() {
+    let boundary = crate::protocol::RETAIN;
+    let height = boundary + 90;
+    let id = |height| OutputId { height, index: 0 };
+    let previous = [10, 20, 2, 3, 90]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| Arc::new(reward(boundary - 3 + i as u64, v)))
+        .collect();
+    let candidate = payment_frame(
+        height,
+        vec![Transfer {
+            fee: 0,
+            moved: 23,
+            outputs: 1,
+            rows: vec![
+                vec![id(boundary - 3), id(boundary - 2), id(boundary + 1)],
+                vec![id(boundary - 1), id(boundary), id(boundary + 1)],
+            ],
+        }],
+    );
+    let graph = Graph {
+        previous: &previous,
+        candidate: &candidate,
+        scale: DecimalScale::at_height(height),
+        held: &BTreeMap::new(),
+        receipts: &BTreeMap::new(),
+    };
+    let choices = |index| {
+        graph
+            .funding_choices(Input {
+                payment: Origin::payment(height, 0),
+                index,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(choices(0), [id(boundary - 2)]);
+    assert_eq!(choices(1), [id(boundary)]);
+}
+
+#[test]
+fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
+    use crate::{RING_SIZE, protocol::RETAIN, transaction::BATCH_SIZE};
+    let mut trail = Trail::default();
+    let mut rows = Vec::new();
+    for lane in 0..BATCH_SIZE / RING_SIZE {
+        let mut ring = Vec::new();
+        for j in 0..RING_SIZE {
+            let height = RETAIN + 1 - BATCH_SIZE as u64 + (lane * RING_SIZE + j) as u64;
+            trail.frames.push_back(Arc::new(reward(height, 100)));
+            ring.push(OutputId { height, index: 0 });
+        }
+        rows.extend(std::iter::repeat_n(ring, RING_SIZE));
+    }
+    let transfer = Transfer {
+        fee: BATCH_SIZE as u64,
+        moved: 100 * BATCH_SIZE as u64,
+        outputs: BATCH_SIZE as u8,
+        rows,
+    };
+    let check = |tx: &Transfer| -> Result<()> {
+        let tx = Transfer::from_bytes(&tx.bytes())?;
+        let mut frame = payment_frame(RETAIN + 61, vec![tx]);
+        frame.groups[0].end = FIRST_PAYMENT_INDEX + BATCH_SIZE as u32;
+        trail.stage(frame, DecimalScale::default(), &BTreeMap::new())?;
+        Ok(())
+    };
+    check(&transfer)?;
+    let mut invalid = Transfer::from_bytes(&transfer.bytes())?;
+    invalid.moved += 1;
+    assert!(check(&invalid).is_err());
+    invalid.moved -= 1;
+    invalid.rows[0] = invalid.rows[BATCH_SIZE - 1].clone();
+    assert!(check(&invalid).is_err());
+    invalid.rows.truncate(1);
+    invalid.outputs = 1;
+    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
+    Ok(())
+}

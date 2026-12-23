@@ -9,9 +9,10 @@ mod vault;
 use crate::crypto::{clsag::key_image, curve::Compressed};
 use crate::ledger::Ledger;
 use crate::output::{Account, Address, Opening, Payment, Role};
-use crate::protocol::{OutputId, expiry};
+use crate::protocol::{OutputId, RETAIN, expiry, previous_period};
+use crate::select::has_ring;
 use crate::transaction::fail_stop::funding::serial::Serial;
-use crate::transaction::{self, Action, MAX_INPUTS, Spend, Transaction, View};
+use crate::transaction::{self, Action, Spend, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use rand_core::{CryptoRngCore, OsRng};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +40,10 @@ pub struct Coin {
     pub id: OutputId,
     pub amount: u64,
     pub last_spend_height: u64,
+    /// Available for an ordinary payment in the current period.
     pub spendable: bool,
+    /// Old balance large enough for a batch submission. Completion depends on the rest of the group.
+    pub renewable: bool,
 }
 
 /// Totals in the same next-master units as individual coins.
@@ -47,15 +51,54 @@ pub struct Coin {
 pub struct Balance {
     pub total: u128,
     pub spendable: u128,
-    /// Face value of the largest mature set that fits one transaction,
+    pub renewable: u128,
+    /// Face value of the largest current set that fits one transaction,
     /// before subtracting its fee or considering pending transactions.
     pub one_payment: u128,
+}
+
+// Only retain a period's starting boundary when its own ordinary outputs
+// suffice for a legal ring. Prior outputs never fill a new period's ring.
+struct AvailableRings {
+    at: u64,
+    current: Option<u64>,
+    previous: Option<u64>,
+}
+
+impl AvailableRings {
+    fn new(chain: &Ledger) -> Self {
+        Self::from_index(chain.next_height(), || chain.ordinary_outputs())
+    }
+
+    fn from_index<I: Iterator<Item = OutputId>>(at: u64, index: impl Fn() -> I) -> Self {
+        let boundary = previous_period(at);
+        let available = |start| has_ring(index(), start, at);
+        Self {
+            at,
+            current: available(boundary).then_some(boundary),
+            previous: boundary
+                .checked_sub(RETAIN)
+                .filter(|&start| available(start)),
+        }
+    }
+
+    fn coin(&self, id: OutputId, amount: u64) -> Result<Coin> {
+        let mature = amount > 0 && id.eligible(self.at);
+        let period = Some(previous_period(id.height));
+        Ok(Coin {
+            id,
+            amount,
+            last_spend_height: expiry(id.height)?,
+            spendable: mature && period == self.current,
+            renewable: mature && amount > transaction::RENEWAL_FEE && period == self.previous,
+        })
+    }
 }
 
 // Keep the wallet's usual order until the input limit is reached.
 // A later, larger coin can then replace the smallest selected coin.
 fn include_coin<T>(selected: &mut Vec<(T, u64)>, coin: T, amount: u64) -> u64 {
-    if selected.len() < MAX_INPUTS {
+    if selected.len() < transaction::PAYMENT_LIMIT {
         selected.push((coin, amount));
         return amount;
     }
@@ -86,18 +129,14 @@ impl Wallet {
         self.account.address()
     }
 
-    fn unspent<'a>(&'a self, chain: &'a Ledger) -> impl Iterator<Item = Spend> + 'a {
-        self.unspent_after(chain, 0)
-    }
-
-    fn unspent_after<'a>(
+    fn unspent<'a>(
         &'a self,
         chain: &'a Ledger,
-        after: u64,
+        period: Option<u64>,
     ) -> impl Iterator<Item = Spend> + 'a {
         chain
             .outputs()
-            .filter(move |(id, _)| id.height > after)
+            .filter(move |(id, _)| period.is_none_or(|start| previous_period(id.height) == start))
             .filter_map(|(id, output)| {
                 let opening = output.open(&self.account, chain.strand(), Role::Ordinary)?;
                 spent_at(chain, &opening).is_none().then_some(Spend {
@@ -110,16 +149,11 @@ impl Wallet {
 
     /// Locked swap funds are reported separately by the swap session.
     pub fn coins(&self, chain: &Ledger) -> Result<Vec<Coin>> {
-        let enough = crate::select::has_ring(chain.ordinary_outputs(), chain.next_height());
-        self.unspent(chain)
+        let available = AvailableRings::new(chain);
+        self.unspent(chain, None)
             .map(|coin| {
                 let amount = coin.units(chain.next_scale())?;
-                Ok(Coin {
-                    id: coin.id,
-                    amount,
-                    spendable: amount != 0 && enough && coin.id.eligible(chain.next_height()),
-                    last_spend_height: expiry(coin.id.height)?,
-                })
+                available.coin(coin.id, amount)
             })
             .collect()
     }
@@ -132,6 +166,8 @@ impl Wallet {
             if coin.spendable {
                 balance.spendable += u128::from(coin.amount);
                 balance.one_payment += u128::from(include_coin(&mut largest, (), coin.amount));
+            } else if coin.renewable {
+                balance.renewable += u128::from(coin.amount);
             }
         }
         Ok(balance)
@@ -153,7 +189,13 @@ impl Wallet {
             reserved.extend(session.funding_images(chain.strand()));
         }
         let mut coins = Vec::with_capacity(count);
-        for coin in self.unspent(chain) {
+        let index = chain.decoys();
+        let current = previous_period(chain.next_height());
+        require(
+            has_ring(index.iter().copied(), current, chain.next_height()),
+            "a complete renewal batch is needed until current outputs mature",
+        )?;
+        for coin in self.unspent(chain, Some(current)) {
             if !coin.id.eligible(chain.next_height()) {
                 continue;
             }
@@ -172,7 +214,6 @@ impl Wallet {
             coins.len() == count,
             "insufficient mature miner inputs for required payments",
         )?;
-        let index = chain.decoys();
         let to = self.address();
         coins
             .into_iter()
@@ -189,7 +230,7 @@ impl Wallet {
             .collect()
     }
 
-    /// New payments and fees always use 12 decimal places.
+    /// New payments and fees always use four decimal places.
     pub fn send_atoms(
         &self,
         chain: &Ledger,
@@ -217,15 +258,11 @@ impl Wallet {
         self.pay(chain, Payment::ordinary(recipient, amount), fee)
     }
 
-    fn select_payment(
-        &self,
-        chain: &Ledger,
-        after: u64,
-        needed: u128,
-    ) -> Result<(Vec<Spend>, u128)> {
+    fn select_payment(&self, chain: &Ledger, needed: u128) -> Result<(Vec<Spend>, u128)> {
         let mut total = 0u128;
         let mut inputs = Vec::new();
-        for coin in self.unspent_after(chain, after) {
+        let current = previous_period(chain.next_height());
+        for coin in self.unspent(chain, Some(current)) {
             let amount = coin.units(chain.next_scale())?;
             if !coin.id.eligible(chain.next_height()) || amount == 0 {
                 continue;
@@ -241,16 +278,10 @@ impl Wallet {
     fn payment_inputs(&self, chain: &Ledger, amount: u64, fee: u64) -> Result<(Vec<Spend>, u64)> {
         require(amount != 0, "zero payment")?;
         let needed = u128::from(amount) + u128::from(fee);
-        // Try current funds first so paying need not publish an older input
-        // subtotal. Fall back to the ordinary oldest-first selection.
-        let boundary = crate::protocol::previous_period(chain.next_height());
-        let (mut inputs, mut total) = self.select_payment(chain, boundary, needed)?;
-        if boundary != 0 && total < needed {
-            (inputs, total) = self.select_payment(chain, 0, needed)?;
-        }
+        let (inputs, total) = self.select_payment(chain, needed)?;
         require(
             total >= needed,
-            "insufficient mature funds in one transaction",
+            "insufficient mature current-period funds in one transaction",
         )?;
         let change = u64::try_from(total - needed).map_err(|_| Error("change overflow"))?;
         Ok((inputs, change))
@@ -271,48 +302,61 @@ impl Wallet {
             &mut OsRng,
         )
     }
-
-    /// Renew only when paying back to this wallet moves the expiry forward.
-    /// The caller can repeat after confirmation for more than MAX_INPUTS.
-    pub fn renew(&self, chain: &Ledger, fee: u64) -> Result<Transaction> {
-        let at = chain.next_height();
-        let new_expiry = expiry(at)?;
-        let mut inputs = Vec::new();
-        let mut total = 0u64;
-        for coin in self.unspent(chain) {
-            if coin.id.eligible(at) && expiry(coin.id.height)? < new_expiry {
-                let amount = coin.units(chain.next_scale())?;
-                if amount == 0 {
-                    continue;
-                }
-                let Some(sum) = total.checked_add(amount) else {
-                    break;
-                };
-                total = sum;
-                inputs.push(coin);
-                if inputs.len() == MAX_INPUTS {
-                    break;
-                }
-            }
-        }
-        require(
-            !inputs.is_empty() && total > fee,
-            "no renewable balance above fee",
-        )?;
-        let mut payments = [Payment::ordinary(self.address(), total - fee)];
-        transaction::build(
-            chain,
-            &chain.decoys(),
-            &inputs,
-            &mut payments,
-            fee,
-            &mut OsRng,
-        )
-    }
 }
 
 impl Default for Wallet {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Wallet {
+    /// Explicit disclosure only. Reveals the output linked to a confirmed
+    /// key image. Fails if this output could have authorized the input.
+    pub fn prove_exclusion(&self, chain: &Ledger, id: OutputId) -> Result<crate::SafetyProof> {
+        let opening = chain
+            .output(id)
+            .and_then(|o| o.open(&self.account, chain.strand(), Role::Ordinary))
+            .ok_or(Error("no ordinary wallet output at that position"))?;
+        crate::SafetyProof::excluded(chain, id, opening.secret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RING_SIZE;
+    use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, SPEND_AGE};
+
+    #[test]
+    fn old_balances_are_batch_only_during_rollover() {
+        let prior = (0..RING_SIZE).map(|month| OutputId {
+            height: 1 + month as u64 * BLOCKS_PER_MONTH,
+            index: 0,
+        });
+        let new = (0..RING_SIZE).map(|i| OutputId {
+            height: RETAIN + 1,
+            index: FIRST_PAYMENT_INDEX + i as u32,
+        });
+        let old_coin = prior.clone().next().unwrap();
+        let new_coin = new.clone().next().unwrap();
+        let index = || prior.clone().chain(new.clone());
+        let initial = AvailableRings::from_index(RETAIN + 1, || prior.clone());
+        let old = initial.coin(old_coin, 10).unwrap();
+        assert!(old.renewable && !old.spendable);
+        assert!(initial.current.is_none());
+
+        let waiting = AvailableRings::from_index(RETAIN + SPEND_AGE, index);
+        let immature = waiting.coin(new_coin, 10).unwrap();
+        assert!(!immature.spendable && !immature.renewable);
+        assert!(waiting.current.is_none());
+
+        let ready = AvailableRings::from_index(RETAIN + SPEND_AGE + 1, index);
+        let mature = ready.coin(new_coin, 10).unwrap();
+        assert!(mature.spendable && !mature.renewable);
+        assert!(ready.coin(old_coin, 10).unwrap().renewable);
+        assert!(!ready.coin(old_coin, 0).unwrap().renewable);
+        assert_eq!(ready.current, Some(RETAIN));
+        assert!(!ready.coin(old_coin, 1).unwrap().renewable);
     }
 }

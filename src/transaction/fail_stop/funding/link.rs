@@ -3,6 +3,9 @@
 //! chooses every row, including both constraints on the same scalar a.
 use super::*;
 
+pub(super) mod compact;
+use super::compact as compact_credit;
+
 static BASES: LazyLock<Bases<G2>> = LazyLock::new(Bases::protocol);
 
 struct Equations<const R: usize, const C: usize> {
@@ -31,6 +34,7 @@ struct Candidate {
     key: G1,
     amount: Binding,
     old: bool,
+    normalized: bool,
 }
 
 pub(super) struct RingLink<'a> {
@@ -40,6 +44,26 @@ pub(super) struct RingLink<'a> {
 }
 
 impl<'a> RingLink<'a> {
+    pub(super) fn normalized(
+        sources: &[compact_credit::Credit],
+        serial: Serial,
+        debit: &'a Debit,
+    ) -> Self {
+        Self {
+            sources: sources
+                .iter()
+                .map(|c| Candidate {
+                    key: c.key,
+                    amount: c.amount,
+                    old: false,
+                    normalized: true,
+                })
+                .collect(),
+            serial,
+            debit,
+        }
+    }
+
     pub(super) fn new(
         chain: &Ledger,
         context: &Context,
@@ -58,6 +82,7 @@ impl<'a> RingLink<'a> {
                 key,
                 amount: Binding::source(chain, id)?,
                 old: id.height <= context.boundary,
+                normalized: chain.output(id).is_some_and(|o| o.bounds.is_some()),
             });
         }
         Ok(Self {
@@ -122,7 +147,10 @@ impl<'a> RingLink<'a> {
         out: &mut Vec<u8>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<()> {
-        let source = Zeroizing::new(mask_of(opening.mask));
+        let mut source = Zeroizing::new(mask_of(opening.mask));
+        if self.sources[slot].normalized {
+            source[0] = source[1];
+        }
         let delta: Zeroizing<Mask> =
             Zeroizing::new(std::array::from_fn(|i| masks.original[i] - source[i]));
         match self.debit.prior {
@@ -179,12 +207,14 @@ mod tests {
                 key: G1::generator() * nonzero(&mut OsRng),
                 amount: Binding::public(i as u64),
                 old: false,
+                normalized: true,
             })
             .collect::<Vec<_>>();
         sources[slot] = Candidate {
             key: G1::generator() * opening.debit,
             amount: Binding::opening(opening.amount, opening.mask),
             old: true,
+            normalized: false,
         };
         let serial = Serial::new(opening.debit).unwrap();
         let mut ring = RingLink {

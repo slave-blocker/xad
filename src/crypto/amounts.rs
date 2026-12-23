@@ -1,5 +1,5 @@
 //! Bind the original and rounded amounts to one hidden CLSAG member.
-//! A current output keeps its full value even when the ring has old decoys.
+//! Only a renewal member may convert a source from the older period.
 use super::clsag::Ring;
 use super::curve::{H, Point, Scalar, challenge, commitment, random, scalar};
 use crate::amount::{DecimalScale, Ratio};

@@ -22,6 +22,10 @@ pub struct Supply {
 impl Supply {
     fn check(&self) -> Result<()> {
         require(
+            self.remaining <= crate::amount::CAPACITY,
+            "supply exceeds strand capacity",
+        )?;
+        require(
             self.expired
                 .checked_add(self.reduced)
                 .and_then(|n| n.checked_add(u128::from(self.remaining)))
