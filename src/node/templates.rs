@@ -57,7 +57,8 @@ impl Ballot {
         let mut first = Vec::with_capacity(inventory.ids().len());
         for _ in inventory.ids() {
             let seen = u64::decode(&mut input)?;
-            require((1..=round).contains(&seen), "invalid template age")?;
+            // On rollover a fresh signing key authenticates round zero.
+            require(seen <= round, "invalid template age")?;
             first.push(seen);
         }
         let message = hash(
@@ -215,7 +216,7 @@ impl Node {
         let pool = &self.pools[strand.index()];
         if pool.agreement.ordered.is_empty()
             || block.master().parent() != chain.tip()
-            || block.height() != chain.height() + 1
+            || block.height() != chain.next_height()
         {
             return None;
         }

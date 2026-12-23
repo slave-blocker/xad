@@ -51,16 +51,22 @@ const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 impl FundingCache {
     fn retain_history(&mut self, height: u64, ancestor: u64, replaced: bool) {
-        let first = crate::protocol::first_retained(height);
-        if !replaced && first == crate::protocol::first_retained(ancestor) {
+        use crate::protocol::{distance, first_retained};
+        let first = first_retained(height);
+        if !replaced && first == first_retained(ancestor) {
             return;
         }
-        // An extension may already have confirmed a payment at the cut.
-        let last = if replaced { ancestor } else { height };
-        self.records
-            .retain(|id| (first..=last).contains(&id.height));
-        self.confirmed
-            .retain(|_, (h, _)| (first..=last).contains(h));
+        // Compare ages from the new tip. An extension may already have
+        // confirmed a payment at the cut. A reorg invalidates the suffix.
+        let oldest = height.saturating_sub(first);
+        let newest = if replaced {
+            distance(ancestor, height).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let retained = |h| distance(h, height).is_some_and(|age| (newest..=oldest).contains(&age));
+        self.records.retain(|id| retained(id.height));
+        self.confirmed.retain(|_, (h, _)| retained(*h));
     }
 
     fn confirm(&mut self, height: u64, first: u32, id: Hash, checked: Checked) {

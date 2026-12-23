@@ -2,14 +2,16 @@ use super::*;
 use crate::block::{Block, Packing};
 use crate::output::Account;
 use crate::pool::MasterPool;
-use crate::protocol::{FIRST_PAYMENT_INDEX, subsidy};
+use crate::protocol::{
+    FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, next_height, previous_period, subsidy,
+};
 use crate::ticket::{VerifyWork, test_solution};
 use crate::transaction::tests::Chain;
 use rand::seq::SliceRandom;
 
 // A sparse parent view with independent receipts, not an assertion that
 // all intervening masters or the historical issuance were replayed.
-fn parents(reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, Address)>)> {
+fn parents(start: u64, reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, Address)>)> {
     let owner = Account::generate(&mut OsRng);
     let mut chain = Chain::new(61, 0, &owner);
     let id = *chain.outputs.keys().next().unwrap();
@@ -23,8 +25,7 @@ fn parents(reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, Address)>)> {
     );
     let bounds = split.outputs()[0].bounds;
     chain.outputs.clear();
-    let start = if reduced { RETAIN } else { 0 };
-    chain.height = start + RETAIN + 1;
+    chain.height = next_height(start + RETAIN);
     chain.scale =
         DecimalScale::at_height(chain.height).with_shortfall(if reduced { 100 } else { 0 });
     let mut rings = vec![];
@@ -67,7 +68,35 @@ fn parents(reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, Address)>)> {
 #[test]
 #[ignore = "full 64-wallet signed renewal with a sparse parent view"]
 fn signed_renewal_batch() -> Result<()> {
-    let (mut chain, dir, mut people) = parents(false)?;
+    check_signed_batch(0)
+}
+
+#[test]
+#[ignore = "full 64-wallet signed renewal at the rotating height boundary"]
+fn signed_renewal_batch_after_wrap() -> Result<()> {
+    check_signed_batch(MAX_HEIGHT - RETAIN)
+}
+
+fn check_signed_batch(start: u64) -> Result<()> {
+    let (mut chain, mut dir, mut people) = parents(start, false)?;
+    let replay = if start != 0 {
+        assert_eq!(chain.height, LOOP_START + 1);
+        let parent = Ledger::wrapped_test_parent(
+            chain.strand(),
+            chain
+                .outputs
+                .iter()
+                .map(|(&id, out)| (id, out.record()))
+                .collect(),
+        )?;
+        chain.anchor = parent.tip();
+        let anchored = Directory::checked(&chain, dir.rings)?;
+        assert_ne!(anchored.id, dir.id);
+        dir = anchored;
+        Some(parent)
+    } else {
+        None
+    };
     let expected = people.iter().map(|(s, _)| s.opening.amount).sum::<u64>();
     let mut batch = RenewalBatch::new(dir.id);
     people.shuffle(&mut OsRng);
@@ -101,7 +130,13 @@ fn signed_renewal_batch() -> Result<()> {
     assert_eq!(tx.fee(), BATCH_SIZE as u64);
     assert_eq!(tx.outputs().len(), BATCH_SIZE);
     assert_eq!(tx.rings().count(), BATCH_SIZE);
-    assert!(tx.references().all(|id| id.height <= RETAIN));
+    assert!(
+        tx.references()
+            .all(|id| previous_period(id.height) == start)
+    );
+    chain.anchor[0] ^= 1;
+    assert!(tx.verify(&chain).is_err());
+    chain.anchor[0] ^= 1;
     let height = chain.next_height();
     let mut packing = Packing::at_rollover(height, chain.next_scale());
     assert_eq!(packing.missing_payments(), 16);
@@ -114,7 +149,9 @@ fn signed_renewal_batch() -> Result<()> {
     assert!(extended.push_public(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, bytes.len()));
     let miner = Account::generate(&mut OsRng);
-    let solution = test_solution([[0; 32]; crate::protocol::STRANDS]);
+    let mut tips = [[0; 32]; crate::protocol::STRANDS];
+    tips[chain.strand().index()] = chain.anchor;
+    let solution = test_solution(tips);
     let block = Block::assemble(solution, height * 120, miner.address(), packing, &mut OsRng)?;
     let block = Block::from_bytes(&block.bytes())?;
     struct Work;
@@ -123,7 +160,7 @@ fn signed_renewal_batch() -> Result<()> {
             [0; 32]
         }
     }
-    block.master().verify([0; 32], 1, &mut Work)?;
+    block.master().verify(chain.anchor, 1, &mut Work)?;
     block.verify_payments(&chain)?;
     assert_eq!(block.slave_count(), 2);
     assert_eq!(
@@ -132,13 +169,14 @@ fn signed_renewal_batch() -> Result<()> {
     );
     crate::ledger::check_pruned_batch(&block)?;
     assert_eq!(block.master().images().count(), BATCH_SIZE);
+    assert_eq!(block.master().renewal_batches(), 1);
     assert_eq!(block.slave(0).unwrap().transactions()[0].id(), tx.id());
     let pool = block.master().pool();
     let pool = MasterPool::from_bytes(&pool.bytes())?;
     pool.check_migrations(height, std::iter::once(&tx))?;
     assert_eq!(
         pool.deductions().collect::<Vec<_>>(),
-        vec![(RETAIN, expected)]
+        vec![(previous_period(height), expected)]
     );
     assert_eq!(pool.created(), expected + subsidy(height));
     assert_eq!(pool.fees(), BATCH_SIZE as u64);
@@ -166,6 +204,23 @@ fn signed_renewal_batch() -> Result<()> {
     }
     assert!(forged.verify(&chain).is_err());
     assert!(Transaction::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    if let Some(mut replay) = replay {
+        let before = replay.supply().remaining;
+        replay.append(block, &mut Work, height * 120)?;
+        assert_eq!(replay.period_anchor(), chain.anchor);
+        assert_eq!(replay.rank(MAX_HEIGHT), Some(0));
+        assert_eq!(replay.rank(height), Some(1));
+        assert_eq!(replay.resolve_number(RETAIN + 1), Some(height));
+        assert_eq!(replay.supply().remaining, before + subsidy(height));
+        assert_eq!(replay.pool_balance(MAX_HEIGHT), Some(before - expected));
+        assert_eq!(
+            replay.pool_balance(height),
+            Some(expected + subsidy(height))
+        );
+        assert_eq!(replay.work(), 1);
+        // The sparse fixture deliberately supplies only the first master.
+        assert!(replay.finish_branch(height).is_err());
+    }
     chain.height = 2 * RETAIN + 1;
     assert!(tx.verify(&chain).is_err());
     Ok(())
@@ -173,7 +228,7 @@ fn signed_renewal_batch() -> Result<()> {
 
 #[test]
 fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result<()> {
-    let (chain, dir, mut people) = parents(true)?;
+    let (chain, dir, mut people) = parents(RETAIN, true)?;
     let (spend, to) = people.pop().unwrap();
     let amount = spend.units(chain.next_scale())?;
     assert_eq!(amount + 1, spend.opening.amount);

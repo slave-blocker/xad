@@ -1,36 +1,84 @@
 //! Per-strand accounting. Validate the entire change before mutating a
 //! pool. Only history cuts visit unaffected balances.
-use super::{Ledger, Stored};
-use crate::amount::{DecimalScale, RETAINED_LIMIT};
+use super::live::{locked_subsidies, maximum_reduction, opening_floor};
+use super::{Ledger, LiveSupply, Stored};
+use crate::amount::{CAPACITY, DecimalScale, RETAINED_LIMIT};
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{
-    HISTORY_LIMIT, INITIAL_SUBSIDY, RETAIN, REWARD_AGE, SPEND_AGE, TAIL_SUBSIDY, first_retained,
-    issued_at, last_cutoff, subsidy,
+    INITIAL_SUBSIDY, LOOP_START, MAX_HEIGHT, RETAIN, REWARD_AGE, SPEND_AGE, TAIL_SUBSIDY,
+    first_retained, last_cutoff, linear_height, next_height, previous_period, subsidy,
 };
 use crate::{Error, Result, require};
 use std::collections::VecDeque;
 
-/// All four amounts count atoms. Lifetime figures can exceed u64.
+/// All four amounts count atoms. Issuance covers the retained masters.
+/// Losses cover only the most recent cut and are zero before the first cut.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Supply {
-    pub issued: u128,
+    pub issued: u64,
     pub remaining: u64,
-    pub expired: u128,
-    pub reduced: u128,
+    pub expired: u64,
+    pub reduced: u64,
+}
+
+fn retained_issuance(height: u64) -> u64 {
+    let cut = last_cutoff(height);
+    if cut == 0 {
+        height * INITIAL_SUBSIDY
+    } else {
+        RETAIN * subsidy(cut) + (height - cut) * TAIL_SUBSIDY
+    }
 }
 
 impl Supply {
-    fn check(&self) -> Result<()> {
+    fn check(&self, height: u64, wrapped: bool) -> Result<()> {
+        require(self.remaining <= CAPACITY, "supply exceeds strand capacity")?;
         require(
-            self.remaining <= crate::amount::CAPACITY,
-            "supply exceeds strand capacity",
+            self.issued == retained_issuance(height),
+            "incorrect issuance",
+        )?;
+        let cut = last_cutoff(height);
+        if cut == 0 {
+            return require(
+                self.remaining == self.issued && self.expired == 0 && self.reduced == 0,
+                "premature losses",
+            );
+        }
+
+        let kept = self
+            .remaining
+            .checked_sub((height - cut) * TAIL_SUBSIDY)
+            .ok_or(Error("missing tail rewards"))?;
+        require(
+            kept >= opening_floor(cut),
+            "boundary omits mandatory renewals",
         )?;
         require(
-            self.expired
-                .checked_add(self.reduced)
-                .and_then(|n| n.checked_add(u128::from(self.remaining)))
-                == Some(self.issued),
-            "pool supply mismatch",
+            kept <= RETAINED_LIMIT
+                && (self.reduced == 0 || kept == RETAINED_LIMIT)
+                && self.reduced <= maximum_reduction(cut),
+            "invalid boundary reduction",
+        )?;
+
+        // The last opening funded exactly the renewed and expired amounts.
+        // Only the first opening is fixed by issuance alone.
+        let prior = if wrapped {
+            MAX_HEIGHT - RETAIN
+        } else {
+            cut - RETAIN
+        };
+        let maximum = if prior == RETAIN {
+            RETAIN * INITIAL_SUBSIDY
+        } else {
+            RETAINED_LIMIT
+        };
+        let imported = kept + self.reduced - RETAIN * subsidy(cut);
+        let opening = imported
+            .checked_add(self.expired)
+            .ok_or(Error("opening balance overflow"))?;
+        require(
+            (opening_floor(prior)..=maximum).contains(&opening),
+            "invalid prior opening",
         )
     }
 }
@@ -41,11 +89,12 @@ impl Supply {
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct PoolLedger {
     tip: u64,
+    // True only while one retained period precedes the label rollover.
+    // Sealed boundaries always contain a single contiguous period.
+    wrapped: bool,
     balances: VecDeque<u64>,
     supply: Supply,
     immature: Immature,
-    // Fixed parameter of the current cut, never a second supply counter.
-    last_shortfall: u64,
 }
 
 // One slot per possible maturity height. The total is a lower bound on
@@ -54,7 +103,7 @@ const SLOTS: usize = REWARD_AGE as usize;
 const _: () = assert!(SPEND_AGE > 0 && SPEND_AGE < REWARD_AGE);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Immature {
+pub(super) struct Immature {
     release: [u64; SLOTS],
     total: u64,
 }
@@ -69,7 +118,13 @@ impl Default for Immature {
 }
 
 impl Immature {
-    fn advance(mut self, height: u64, credit: u64, moved: u64, fees: u64) -> Result<Self> {
+    pub(super) fn advance(
+        mut self,
+        height: u64,
+        credit: u64,
+        moved: u64,
+        fees: u64,
+    ) -> Result<Self> {
         let now = (height % REWARD_AGE) as usize;
         self.total -= self.release[now];
         // Even if all fees came from migration, at least this much
@@ -101,6 +156,7 @@ impl Ledger {
 
     pub fn check_supply(&self) -> Result<Supply> {
         self.pools.check_at(self.height)?;
+        self.audit_live_supply()?;
         Ok(self.supply())
     }
 
@@ -137,17 +193,50 @@ impl Ledger {
 }
 
 impl PoolLedger {
+    pub(super) fn check_live(&self, height: u64, live: LiveSupply) -> Result<()> {
+        let first = first_retained(height);
+        let previous = previous_period(height + 1);
+        require(
+            self.tip == height
+                && self.balances.len() as u64 == height + 1 - first
+                && self.supply.reduced == live.reduction
+                && self.supply.issued == live.subsidies
+                && self.supply.remaining == live.remaining(),
+            "retained supply mismatch",
+        )?;
+        for (h, &amount) in (first..=height).zip(&self.balances) {
+            let expected = if h == previous {
+                live.previous
+            } else if h == height {
+                live.current
+            } else {
+                0
+            };
+            require(amount == expected, "retained pool mismatch")?;
+        }
+        Ok(())
+    }
+
     pub fn supply(&self) -> Supply {
         self.supply
     }
 
     pub fn pool_balance(&self, height: u64) -> Option<u64> {
+        // Deductions address the old pool by the nominal previous period.
+        // An external query may also use its original master label.
+        let height = if self.tip == MAX_HEIGHT && height == LOOP_START {
+            MAX_HEIGHT
+        } else if self.wrapped {
+            linear_height(height, self.tip)
+        } else {
+            height
+        };
         let index = height.checked_sub(first_retained(self.tip))? as usize;
         self.balances.get(index).copied()
     }
 
     pub(super) fn scale(&self, height: u64) -> DecimalScale {
-        DecimalScale::at_height(height).with_shortfall(self.last_shortfall)
+        DecimalScale::at_height(height).with_shortfall(self.supply.reduced)
     }
 
     fn sum(&self) -> Result<u64> {
@@ -158,33 +247,16 @@ impl PoolLedger {
 
     fn check_at(&self, height: u64) -> Result<()> {
         require(
-            self.tip == height && self.supply.issued == issued_at(height),
-            "incorrect issuance",
+            self.tip == height && height <= MAX_HEIGHT,
+            "incorrect pool height",
         )?;
         let retained = height + 1 - first_retained(height);
         require(
             self.balances.len() as u64 == retained,
             "incorrect pool count",
         )?;
-        if height < HISTORY_LIMIT {
-            require(
-                self.supply.expired == 0 && self.supply.reduced == 0,
-                "premature losses",
-            )?;
-        } else {
-            // Only tail rewards have been issued since the most recent cut.
-            let cut = last_cutoff(height);
-            let added = (height - cut) * TAIL_SUBSIDY;
-            let minimum = RETAIN * subsidy(cut) + added;
-            let maximum = RETAINED_LIMIT + added;
-            require(
-                (minimum..=maximum).contains(&self.supply.remaining)
-                    && (self.last_shortfall == 0 || self.supply.remaining == maximum),
-                "incorrect live supply",
-            )?;
-        }
         require(self.sum()? == self.supply.remaining, "pool total mismatch")?;
-        self.supply.check()
+        self.supply.check(height, self.wrapped)
     }
 
     pub(super) fn apply(&mut self, stored: &Stored) -> Result<()> {
@@ -208,11 +280,11 @@ impl PoolLedger {
         fees: u64,
         deductions: impl IntoIterator<Item = (u64, u64)>,
     ) -> Result<()> {
-        require((1..u64::MAX).contains(&height), "invalid pool height")?;
+        require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
         let first = first_retained(height - 1);
         require(
-            self.tip == height - 1
-                && self.supply.issued == issued_at(height - 1)
+            next_height(self.tip) == height
+                && self.supply.issued == retained_issuance(self.tip)
                 && self.balances.len() as u64 == height - first,
             "nonconsecutive pool height",
         )?;
@@ -221,7 +293,7 @@ impl PoolLedger {
         let mut changes = Vec::new();
         let mut previous = 0;
         let mut moved = 0;
-        let boundary = crate::protocol::previous_period(height);
+        let boundary = previous_period(height);
         for (source, amount) in deductions {
             require((first..height).contains(&source), "unknown source pool")?;
             require(source > previous && amount > 0, "invalid pool deduction")?;
@@ -231,6 +303,12 @@ impl PoolLedger {
                 .checked_sub(amount)
                 .ok_or(Error("overdrawn source pool"))?;
             if source == boundary {
+                // Replay may no longer have the old payment frames. Even
+                // then the old pool must still cover its locked subsidies.
+                require(
+                    next >= locked_subsidies(boundary, height, self.supply.reduced),
+                    "renewal consumes immature rewards",
+                )?;
                 moved = amount;
             } else {
                 require(source == height - 1, "wrong expiry source")?;
@@ -258,14 +336,16 @@ impl PoolLedger {
             .remaining
             .checked_add(credit)
             .ok_or(Error("supply overflow"))?;
-        supply.issued = issued_at(height);
+        supply.issued = retained_issuance(height);
         if discard == 0 {
-            supply.check()?;
+            let wrapped = self.wrapped || self.tip == MAX_HEIGHT;
+            supply.check(height, wrapped)?;
             for (index, balance) in changes {
                 self.balances[index] = balance;
             }
             self.balances.push_back(credit);
             self.tip = height;
+            self.wrapped = wrapped;
             self.supply = supply;
             self.immature = immature;
             return Ok(());
@@ -288,21 +368,23 @@ impl PoolLedger {
 
     fn cut(&mut self, height: u64, discard: usize) -> Result<()> {
         require(discard <= self.balances.len(), "missing expiring pools")?;
+        self.wrapped = false;
+        let before_expiry = self.supply.remaining;
         for amount in self.balances.drain(..discard) {
             self.supply.remaining = self
                 .supply
                 .remaining
                 .checked_sub(amount)
                 .ok_or(Error("excess expiry"))?;
-            self.supply.expired += u128::from(amount);
         }
         let before = self.supply.remaining;
-        self.last_shortfall = before.saturating_sub(RETAINED_LIMIT);
-        if self.last_shortfall != 0 {
+        self.supply.expired = before_expiry - before;
+        self.supply.reduced = before.saturating_sub(RETAINED_LIMIT);
+        if self.supply.reduced != 0 {
             // Difference successive rounded prefix totals in height order.
             // Their sum is exactly the target. Each pool still covers the
             // sum of its individually rounded confidential outputs.
-            let ratio = self.scale(height + 1).ratio();
+            let ratio = self.scale(next_height(height)).ratio();
             let mut prefix = 0u64;
             let mut kept = 0;
             for balance in &mut self.balances {
@@ -318,7 +400,6 @@ impl PoolLedger {
                 "incorrect cutoff total",
             )?;
             self.supply.remaining = kept;
-            self.supply.reduced += u128::from(self.last_shortfall);
         }
         self.check_at(height)
     }
@@ -327,22 +408,25 @@ impl PoolLedger {
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         self.supply.expired.encode(out);
         self.supply.reduced.encode(out);
-        self.last_shortfall.encode(out);
         for balance in &self.balances {
             balance.encode(out);
         }
     }
 
     pub(super) fn read(height: u64, input: &mut Reader<'_>) -> Result<Self> {
+        require(
+            (RETAIN..=MAX_HEIGHT).contains(&height) && height.is_multiple_of(RETAIN),
+            "invalid pool boundary",
+        )?;
         let mut result = Self {
             tip: height,
+            wrapped: false,
             supply: Supply {
-                issued: issued_at(height),
-                expired: u128::decode(input)?,
-                reduced: u128::decode(input)?,
+                issued: retained_issuance(height),
+                expired: u64::decode(input)?,
+                reduced: u64::decode(input)?,
                 remaining: 0,
             },
-            last_shortfall: u64::decode(input)?,
             balances: VecDeque::new(),
             immature: Immature::default(),
         };
@@ -355,30 +439,6 @@ impl PoolLedger {
             result.balances.back() == Some(&result.supply.remaining),
             "incorrect boundary carry",
         )?;
-        result.check_boundary_reduction(height)?;
         Ok(result)
-    }
-
-    fn check_boundary_reduction(&self, height: u64) -> Result<()> {
-        // The first cut can only remove the excess over the retained limit.
-        // Subsequent cuts can remove at most one period of tail issuance.
-        let earlier_cuts = (height / RETAIN).saturating_sub(2);
-        let first_max = (HISTORY_LIMIT * INITIAL_SUBSIDY).saturating_sub(RETAINED_LIMIT);
-        let earlier_max = if earlier_cuts == 0 {
-            0
-        } else {
-            u128::from(first_max) + u128::from(earlier_cuts - 1) * u128::from(RETAIN * TAIL_SUBSIDY)
-        };
-        let last_max = match height {
-            RETAIN => 0,
-            HISTORY_LIMIT => first_max,
-            _ => RETAIN * TAIL_SUBSIDY,
-        };
-        let last = u128::from(self.last_shortfall);
-        require(
-            self.last_shortfall <= last_max
-                && (last..=last + earlier_max).contains(&self.supply.reduced),
-            "invalid boundary reduction",
-        )
     }
 }

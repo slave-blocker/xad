@@ -81,7 +81,7 @@ impl<'a> RingLink<'a> {
             sources.push(Candidate {
                 key,
                 amount: Binding::source(chain, id)?,
-                old: id.height <= context.boundary,
+                old: previous_period(id.height) != context.boundary,
                 normalized: chain.output(id).is_some_and(|o| o.bounds.is_some()),
             });
         }

@@ -39,9 +39,10 @@ no network sockets.
 - 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
 
 > **Development use only.** The protocol and wallet are experimental and
-> unaudited. Use disposable data. Version 7 changes the genesis IDs, amounts,
-> transaction encoding, snapshots and swap offers. Start a fresh local chain.
-> Earlier balances are not converted. Only complete batches can cross the
+> unaudited. Use disposable data. Version 8 changes the genesis IDs, block
+> and transaction encoding, snapshots, swap offers and saved swap sessions.
+> Start a fresh local chain. Earlier balances are not converted.
+> Only complete batches can cross the
 > horizon. They reveal the total and the set of old outputs spent.
 
 ## Build and run
@@ -101,14 +102,17 @@ Next, compare the reward on strand 2 before and after the first history cut.
 You can inspect the schedule without mining 691,200 blocks.
 
 ```text
-scale 2
-scale 2 691201
+scale 2 691200
+scale 2 after-cut
 supply 2
 storage 2
 quit
 ```
 
-The first two commands show subsidies of **26.4 XAD** and **0.6 XAD**.
+The first two commands show block 691,200 paying **26.4000 XAD** and
+block 1 paying **0.6000 XAD** immediately after the first cut.
+`scale` previews a retained number or its next occurrence.
+`after-cut` previews the first master after the next scheduled cut.
 The last two reports describe the actual, still empty strand. Run
 `./target/release/xad help` for the full command list.
 
@@ -118,8 +122,10 @@ The last two reports describe the actual, still empty strand. Run
 
 Suppose block B83 references A100, and C95 then references B83. A history
 that replaces A100 must also replace B83, C95 and their descendants.
-The node compares compatible histories by cumulative work, counting each
-master once. Equal work leaves the current tips in place.
+The node compares the work on the competing branches after their common
+parents. It counts each master once, including additions that trigger a
+cut, and keeps the current tips on a tie. The work shown by `status` covers
+retained masters and can decrease when older history expires.
 
 See [mining tickets](src/ticket.rs), [fork choice](src/node/choice.rs)
 and [Monero merge mining](src/ticket/monero.rs).
@@ -133,11 +139,16 @@ fees and rewards all use four decimal places. The console reads bare integers
 as atoms. For example, `5` and `0.0005XAD` are equivalent. A fifth decimal
 place is rejected, even when it is zero.
 
-| Master height on a strand | Subsidy | Coinbase outputs | Minimum payments |
+| Block numbers on one strand | Subsidy | Coinbase outputs | Minimum payments |
 | --- | ---: | ---: | ---: |
-| 1–60 | 26.4 XAD | 16 × 1.65 XAD | 0 |
-| 61–691,200 | 26.4 XAD | 1 | 16 |
-| 691,201 onward | 0.6 XAD | 1 | 16 |
+| First pass, 1–60 | 26.4 XAD | 16 × 1.65 XAD | 0 |
+| First pass, 61–691,200 | 26.4 XAD | 1 | 16 |
+| Every later pass, 1–691,200 | 0.6 XAD | 1 | 16 |
+
+**691,200 is followed by 1.** Only genesis has number 0. The first
+691,200 masters finish the initial subsidy schedule permanently. Each
+strand advances independently. In the console a number refers to the
+matching retained block. The number alone cannot identify an archived block.
 
 Rewards mature after 60 blocks. At height 61, the 16 outputs from height 1
 are the only mature rewards. They must fund 16 separate payments. If the
@@ -184,16 +195,43 @@ Each strand counts a month as 21,600 master blocks. At the first cut it
 drops the oldest 345,600 heights. Each later cut removes another 345,600.
 After the cut, unspent outputs from the discarded history are gone.
 
-| Month | Cutoff height | First surviving height |
+| Elapsed months from launch | Cut block number | First surviving number |
 | ---: | ---: | ---: |
 | 32 | 691,200 | 345,601 |
-| 48 | 1,036,800 | 691,201 |
-| 64 | 1,382,400 | 1,036,801 |
+| 48 | 345,600 | 1 |
+| 64 | 691,200 | 345,601 |
+
+The last two rows alternate indefinitely. The protocol stores no count
+of elapsed months or cuts. See [bounded positions and accounting](src/ledger/LIVE_SUPPLY.md)
+for the phase encoding, period identities and rollover tests.
 
 The [public pools](src/ledger/pools.rs) reserve room for the next period's
 subsidies. If too little value expires at a cutoff, all surviving outputs
 share a proportional reduction, including renewed outputs. The strand ceiling
 is 184,467,440,737 atoms, rounded down from the earlier XAD limit.
+
+### Checking live supply after a cut
+
+Run `supply 2 live` to reconstruct the backing on strand 2 from the retained
+masters. The calculation works after local slave pruning. It adds the
+subsidies in that window and gross renewals from discarded history, then
+subtracts the reduction at the cut. A renewal between two retained periods
+only moves backing from one pool to the other. The command checks both
+pools and reports the minimum prior backing required by the imports.
+
+At each cut the node checks both periods before discarding the older one.
+The [accounting proof and tests](src/ledger/LIVE_SUPPLY.md) explain why the
+calculation needs no lifetime totals. A new node still needs an independently
+validated parent to authenticate the origin of imported funds. Use
+`supply 2` for retained subsidies, live balances and losses at the latest
+cut. Use `audit 2` to recheck retained transaction proofs.
+
+At the first cut the oldest surviving master is 345,601. Its parent
+is the sealed ID of master 345,600. A node that validated that seal can
+compare it with the ID shown by `audit 2` or `supply 2 live`. A fresh
+node that receives the ID and the retained history from the same peer
+can check their consistency. It cannot independently verify the old
+opening balance from that evidence alone.
 
 ### Renewing a balance
 
@@ -229,8 +267,17 @@ ticket remains independent. See the [implementation and test notes](src/transact
 
 The console reads `XAD_WALLET_PASSWORD` from its process environment.
 Use a disposable password for local experiments. Keep it out of shell
-history and source files. Wallet revisions and snapshots live under
+history and source files. Wallet files and snapshots live under
 `.xad-expiry/` in the build checkout. Keep that directory private.
+
+The wallet saves encrypted data to an exclusive `.pending` file before
+replacing `.current`, with one `.previous` backup. An interrupted update
+can leave a staging file that blocks another save. Preserve these files
+for recovery. An older wallet can lack recent swap state. Legacy numbered
+files are left in place. A key-only vault can still be opened, but v7 swap
+sessions are incompatible. A vault holds up to 4,096 swap sessions subject
+to its 16 MiB size limit. Reaching the session limit blocks new offers
+and acceptances. The wallet keeps existing sessions for recovery.
 
 Two funded wallets can use `offer`, `accept`, `fund` and `claim` to exchange
 funds across strands. Each leg has its own refund height. Claims and refunds
@@ -269,7 +316,7 @@ all but one amount reveals the last one by subtraction.
 
 ### Payment proofs
 
-Version 7 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
+Version 8 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
 including change. A completed batch occupies a single group in the block
 and contains 64 independently verified 1 → 1 renewals.
 
@@ -310,7 +357,7 @@ receipts whose extra proof was checked locally.
 ### Optional proof benchmarks
 
 **Historical version 6 results.** The following numbers predate four-place
-amounts and mandatory embedded proofs. They do not describe version 7.
+amounts and mandatory embedded proofs. They do not describe version 8.
 
 The creator’s machine runs an **Intel Xeon E3-1270 v3 @ 3.50 GHz**
 (4 cores, 8 hardware threads). The [benchmark](src/transaction/fail_stop/funding/benchmark.rs)

@@ -75,7 +75,10 @@ impl Compact {
                 outputs.push(output.clone());
             }
             settlements.extend(tx.actions().filter(|a| a.lock().is_some()));
-            references.extend(tx.references().filter(|id| id.height <= boundary));
+            references.extend(
+                tx.references()
+                    .filter(|id| crate::protocol::previous_period(id.height) != boundary),
+            );
         }
         Self {
             master: block.master().clone(),
@@ -319,7 +322,7 @@ impl Ledger {
     pub(crate) fn refill(&mut self, block: Block) -> Result<()> {
         let height = block.height();
         require(
-            height > self.height.saturating_sub(self.window),
+            crate::protocol::distance(height, self.height).is_some_and(|age| age < self.window),
             "outside slave window",
         )?;
         let entry = self.entry(height).ok_or(Error("unknown master"))?;
@@ -328,7 +331,8 @@ impl Ledger {
             .compact()
             .ok_or(Error("slaves already present"))?;
         record.check_recovered(&block)?;
-        let position = self.entries.len() - 1 - (self.height - height) as usize;
+        let position = crate::protocol::distance(self.first_height(), height)
+            .ok_or(Error("unknown height"))? as usize;
         self.entries[position].block = Stored::Full(Arc::new(block));
         Ok(())
     }

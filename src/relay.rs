@@ -1,5 +1,5 @@
-//! Dandelion++ routing and peer observations. Time is monotonic milliseconds
-//! supplied by the local event loop. No route, timer or score enters a block.
+//! Dandelion++ routing and peer observations. Time is in milliseconds.
+//! The local event loop rebases pending deadlines on clock rollover. No route, timer or score enters a block.
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{STRANDS, Strand};
 use crate::transaction::Transaction;
@@ -111,7 +111,7 @@ impl Decode for Inventory {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reputation {
-    pub observations: u64,
+    pub observations: u16,
     pub basis_points: u16,
 }
 
@@ -161,6 +161,15 @@ fn after(now: u64, mean: f64, rng: &mut impl CryptoRngCore) -> u64 {
 }
 
 impl Router {
+    pub(crate) fn rebase_clock(&mut self, elapsed: u64) {
+        self.until = self.until.saturating_sub(elapsed);
+        for link in self.links.values_mut() {
+            if let Some(deadline) = link.flush_at.as_mut() {
+                *deadline = deadline.saturating_sub(elapsed);
+            }
+        }
+    }
+
     pub fn connect(&mut self, peer: Peer, direction: Direction) -> Result<()> {
         require(
             self.links.len() < MAX_PEERS && !self.links.contains_key(&peer),

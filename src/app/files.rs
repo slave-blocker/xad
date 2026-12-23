@@ -113,12 +113,12 @@ fn password() -> Result<Zeroizing<String>> {
 pub struct Unlocked {
     pub wallet: Wallet,
     location: PathBuf,
-    revision: u64,
+    expected: Option<xad::Hash>,
 }
 
 // A gap can hide later swap state. Refuse to silently resume an older
 // revision or create an unrelated wallet under an existing name.
-fn latest_revision(location: &Path) -> Result<u64> {
+fn legacy_revision(location: &Path) -> Result<u64> {
     let error = Error("cannot inspect wallet revisions");
     let entries = fs::read_dir(location.parent().ok_or(error)?).map_err(|_| error)?;
     let mut latest = 0u64;
@@ -146,16 +146,44 @@ fn latest_revision(location: &Path) -> Result<u64> {
     Ok(latest)
 }
 
+fn wallet_bytes(location: &Path) -> Result<Option<Vec<u8>>> {
+    let head = location.with_extension("current");
+    let limit = 16 * 1024 * 1024;
+    if head
+        .try_exists()
+        .map_err(|_| Error("cannot check wallet"))?
+    {
+        return read(&head, limit).map(Some);
+    }
+    if location
+        .with_extension("previous")
+        .try_exists()
+        .map_err(|_| Error("cannot check backup"))?
+    {
+        return Err(Error("missing current wallet, preserve the backup"));
+    }
+    let old = legacy_revision(location)?;
+    if old == 0 {
+        return Ok(None);
+    }
+    read(&location.with_extension(old.to_string()), limit).map(Some)
+}
+
+fn fingerprint(bytes: &[u8]) -> xad::Hash {
+    use sha3::{Digest, Sha3_256};
+    Sha3_256::digest(bytes).into()
+}
+
 impl Unlocked {
     pub fn new(name: &str) -> Result<Self> {
         let location = path("wallets", name)?;
-        if latest_revision(&location)? != 0 {
+        if wallet_bytes(&location)?.is_some() {
             return Err(Error("cannot create wallet, use a fresh name"));
         }
         let mut item = Self {
             wallet: Wallet::new(),
             location,
-            revision: 0,
+            expected: None,
         };
         item.save()?;
         Ok(item)
@@ -163,32 +191,86 @@ impl Unlocked {
 
     pub fn unlock(name: &str) -> Result<Self> {
         let location = path("wallets", name)?;
-        let revision = latest_revision(&location)?;
-        if revision == 0 {
-            return Err(Error("unknown wallet"));
-        }
-        let bytes = read(
-            &location.with_extension(revision.to_string()),
-            16 * 1024 * 1024,
-        )?;
+        let bytes = wallet_bytes(&location)?.ok_or(Error("unknown wallet"))?;
         let wallet = Wallet::decrypt(&bytes, password()?.as_bytes())?;
         Ok(Self {
             wallet,
             location,
-            revision,
+            expected: Some(fingerprint(&bytes)),
         })
     }
 
     pub fn save(&mut self) -> Result<()> {
-        if latest_revision(&self.location)? != self.revision {
+        let bytes = self.wallet.encrypt(password()?.as_bytes())?;
+        self.publish(&bytes)
+    }
+
+    fn publish(&mut self, bytes: &[u8]) -> Result<()> {
+        // Exclusive staging serializes writers. The old encrypted wallet
+        // remains readable until a complete replacement is durable.
+        let staged = self.location.with_extension("pending");
+        let mut file = create(&staged)?;
+        if let Err(error) = self.replace(&mut file, &staged, bytes) {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        // After rename another writer can own .pending. Never remove it here.
+        self.expected = Some(fingerprint(bytes));
+        File::open(
+            self.location
+                .parent()
+                .ok_or(Error("missing wallet directory"))?,
+        )
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Error("wallet update failed"))
+    }
+
+    fn replace(&self, file: &mut File, staged: &Path, bytes: &[u8]) -> Result<()> {
+        let old = wallet_bytes(&self.location)?;
+        if old.as_deref().map(fingerprint) != self.expected {
             return Err(Error("wallet changed on disk"));
         }
-        let next = self.revision + 1;
-        self.wallet.save_new(
-            &self.location.with_extension(next.to_string()),
-            password()?.as_bytes(),
-        )?;
-        self.revision = next;
-        Ok(())
+        let io = |_| Error("wallet update failed");
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(io)?;
+        let head = self.location.with_extension("current");
+        if head.try_exists().map_err(io)? {
+            let backup = self.location.with_extension("backup");
+            fs::hard_link(&head, &backup).map_err(io)?;
+            fs::rename(&backup, self.location.with_extension("previous")).map_err(io)?;
+        }
+        fs::rename(staged, &head).map_err(io)
     }
+}
+
+#[test]
+fn wallet_replacement_keeps_one_backup_and_checks_the_writer() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("wallet-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let location = dir.join("sample");
+    let mut active = Unlocked {
+        wallet: Wallet::new(),
+        location: location.clone(),
+        expected: None,
+    };
+    active.publish(b"first").unwrap();
+    let mut stale = Unlocked {
+        wallet: Wallet::new(),
+        location: location.clone(),
+        expected: active.expected,
+    };
+    active.publish(b"second").unwrap();
+    assert!(stale.publish(b"first").is_err());
+    active.publish(b"third").unwrap();
+    assert_eq!(wallet_bytes(&location).unwrap().unwrap(), b"third");
+    let backup = location.with_extension("previous");
+    assert_eq!(fs::read(&backup).unwrap(), b"second");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_file(location.with_extension("current")).unwrap();
+    assert!(wallet_bytes(&location).is_err());
+    fs::remove_file(backup).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

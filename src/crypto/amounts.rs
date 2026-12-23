@@ -36,10 +36,10 @@ impl Conversion {
     pub fn required(oldest: OutputId, active: DecimalScale) -> Result<bool> {
         let base = DecimalScale::at_height(oldest.height);
         require(
-            base.epoch() <= active.epoch() && active.epoch() - base.epoch() <= 1,
+            base.epoch() == active.epoch() || base.precedes(active),
             "ring outside cutoff window",
         )?;
-        Ok(active.shortfall() != 0 && base.epoch() < active.epoch())
+        Ok(active.shortfall() != 0 && base.precedes(active))
     }
 
     pub fn prepare(
@@ -92,7 +92,7 @@ impl Conversion {
         let old = (self.rounded - pseudo) * weight;
         let current = (self.original - pseudo) * weight;
         for (member, id) in ring.iter_mut().zip(ids) {
-            member.commitment += if DecimalScale::at_height(id.height).epoch() < active.epoch() {
+            member.commitment += if DecimalScale::at_height(id.height).precedes(active) {
                 old
             } else {
                 current

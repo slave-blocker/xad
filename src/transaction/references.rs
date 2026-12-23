@@ -43,7 +43,10 @@ pub(super) fn decode(input: &mut Reader<'_>) -> Result<References> {
         last = last
             .checked_add(read(input)?)
             .ok_or(Error("ring height overflow"))?;
-        require(last != 0, "invalid ring height")?;
+        require(
+            (1..=crate::protocol::MAX_HEIGHT).contains(&last),
+            "invalid ring height",
+        )?;
         *id = OutputId {
             height: last,
             index: u32::try_from(read(input)?).map_err(|_| Error("ring index overflow"))?,

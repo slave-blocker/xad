@@ -9,10 +9,10 @@ mod vault;
 use crate::crypto::{clsag::key_image, curve::Compressed};
 use crate::ledger::Ledger;
 use crate::output::{Account, Address, Opening, Payment, Role};
-use crate::protocol::{OutputId, RETAIN, expiry, previous_period};
+use crate::protocol::{OutputId, RETAIN, expiry, linear_height, previous_period};
 use crate::select::has_ring;
 use crate::transaction::fail_stop::funding::serial::Serial;
-use crate::transaction::{self, Action, Spend, Transaction, View};
+use crate::transaction::{self, Action, Spend, Transaction};
 use crate::{Error, Hash, Result, require};
 use rand_core::{CryptoRngCore, OsRng};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +27,7 @@ fn spent_at(chain: &Ledger, opening: &Opening) -> Option<u64> {
         .spend_height(&image)
         .into_iter()
         .chain(chain.spend_height(&serial.marker()))
-        .min()
+        .min_by_key(|&height| linear_height(height, chain.height()))
 }
 
 pub struct Wallet {
@@ -65,20 +65,31 @@ struct AvailableRings {
     previous: Option<u64>,
 }
 
+// A wrapped predecessor has a different physical label than the first
+// pass through this period. Only the ledger can identify which is live.
+fn older_period(first: u64, at: u64) -> Option<u64> {
+    let start = previous_period(first);
+    (linear_height(start + 1, at) + RETAIN - 1 == previous_period(at)).then_some(start)
+}
+
 impl AvailableRings {
     fn new(chain: &Ledger) -> Self {
-        Self::from_index(chain.next_height(), || chain.ordinary_outputs())
+        Self::from_index(chain.first_height(), chain.next_height(), || {
+            chain.ordinary_outputs()
+        })
     }
 
-    fn from_index<I: Iterator<Item = OutputId>>(at: u64, index: impl Fn() -> I) -> Self {
+    fn from_index<I: Iterator<Item = OutputId>>(
+        first: u64,
+        at: u64,
+        index: impl Fn() -> I,
+    ) -> Self {
         let boundary = previous_period(at);
         let available = |start| has_ring(index(), start, at);
         Self {
             at,
             current: available(boundary).then_some(boundary),
-            previous: boundary
-                .checked_sub(RETAIN)
-                .filter(|&start| available(start)),
+            previous: older_period(first, at).filter(|&start| available(start)),
         }
     }
 
@@ -186,7 +197,7 @@ impl Wallet {
         }
         let mut reserved = pending.clone();
         for session in self.sessions.values() {
-            reserved.extend(session.funding_images(chain.strand()));
+            reserved.extend(session.funding_images(chain));
         }
         let mut coins = Vec::with_capacity(count);
         let index = chain.decoys();
@@ -326,7 +337,9 @@ impl Wallet {
 mod tests {
     use super::*;
     use crate::RING_SIZE;
-    use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, SPEND_AGE};
+    use crate::protocol::{
+        BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, SPEND_AGE,
+    };
 
     #[test]
     fn old_balances_are_batch_only_during_rollover() {
@@ -341,22 +354,46 @@ mod tests {
         let old_coin = prior.clone().next().unwrap();
         let new_coin = new.clone().next().unwrap();
         let index = || prior.clone().chain(new.clone());
-        let initial = AvailableRings::from_index(RETAIN + 1, || prior.clone());
+        let initial = AvailableRings::from_index(1, RETAIN + 1, || prior.clone());
         let old = initial.coin(old_coin, 10).unwrap();
         assert!(old.renewable && !old.spendable);
         assert!(initial.current.is_none());
 
-        let waiting = AvailableRings::from_index(RETAIN + SPEND_AGE, index);
+        let waiting = AvailableRings::from_index(1, RETAIN + SPEND_AGE, index);
         let immature = waiting.coin(new_coin, 10).unwrap();
         assert!(!immature.spendable && !immature.renewable);
         assert!(waiting.current.is_none());
 
-        let ready = AvailableRings::from_index(RETAIN + SPEND_AGE + 1, index);
+        let ready = AvailableRings::from_index(1, RETAIN + SPEND_AGE + 1, index);
         let mature = ready.coin(new_coin, 10).unwrap();
         assert!(mature.spendable && !mature.renewable);
         assert!(ready.coin(old_coin, 10).unwrap().renewable);
         assert!(!ready.coin(old_coin, 0).unwrap().renewable);
         assert_eq!(ready.current, Some(RETAIN));
         assert!(!ready.coin(old_coin, 1).unwrap().renewable);
+    }
+
+    #[test]
+    fn previous_batch_period_uses_retained_labels_on_each_pass() {
+        let at = LOOP_START + 1;
+        for (end, other) in [(LOOP_START, MAX_HEIGHT), (MAX_HEIGHT, LOOP_START)] {
+            let first = end - RETAIN + 1;
+            let index = || {
+                (0..RING_SIZE).map(|month| OutputId {
+                    height: first + month as u64 * BLOCKS_PER_MONTH,
+                    index: 0,
+                })
+            };
+            let available = AvailableRings::from_index(first, at, index);
+            let real = index().next().unwrap();
+            let alias = OutputId {
+                height: other - RETAIN + 1,
+                ..real
+            };
+            let coin = available.coin(real, 10).unwrap();
+            assert!(coin.renewable && !coin.spendable);
+            assert_eq!(coin.last_spend_height, LOOP_START + RETAIN);
+            assert!(!available.coin(alias, 10).unwrap().renewable);
+        }
     }
 }

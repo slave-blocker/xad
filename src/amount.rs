@@ -31,8 +31,8 @@ impl Ratio {
     }
 }
 
-/// The epoch counts completed cuts. Only the most recent cut can affect
-/// a live output because older outputs have expired.
+/// Finite scale slots. The tail rotates through slots 2..=5 after slot 1.
+/// Actual period identity is committed by the sealed parent.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct DecimalScale {
     epoch: u64,
@@ -57,7 +57,7 @@ impl Decode for DecimalScale {
         let tag = u64::decode(input)?;
         let epoch = tag & !HAS_REDUCTION;
         require(
-            epoch <= Self::at_height(u64::MAX).epoch,
+            epoch <= Self::at_height(crate::protocol::MAX_HEIGHT).epoch,
             "invalid cutoff epoch",
         )?;
         let shortfall = if tag & HAS_REDUCTION != 0 {
@@ -86,7 +86,7 @@ impl DecimalScale {
     /// Height determines the calendar only. Use Ledger::next_scale for
     /// the actual strand-specific reduction committed at the last cut.
     pub fn at_height(height: u64) -> Self {
-        let cutoff = last_cutoff(height.saturating_sub(1));
+        let cutoff = last_cutoff(height.min(crate::protocol::MAX_HEIGHT).saturating_sub(1));
         Self {
             epoch: (cutoff / RETAIN).saturating_sub(1),
             shortfall: 0,
@@ -131,10 +131,13 @@ impl DecimalScale {
         })
     }
 
+    pub(crate) fn precedes(self, target: Self) -> bool {
+        self.epoch + 1 == target.epoch || (self.epoch == 5 && target.epoch == 2)
+    }
+
     pub fn value_at(self, units: u64, target: Self) -> Result<u64> {
-        require(self.epoch <= target.epoch, "amount from a later cutoff")?;
         require(
-            target.epoch - self.epoch <= 1,
+            self.epoch == target.epoch || self.precedes(target),
             "amount predates retained history",
         )?;
         if self.epoch == target.epoch || target.shortfall == 0 {

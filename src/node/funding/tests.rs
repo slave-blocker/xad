@@ -95,6 +95,14 @@ fn full_history_optional_attachment_and_respend() {
     );
     network.submit_funded(0, tx.clone(), proof.clone()).unwrap();
     network.tick(600_000).unwrap();
+    // Public inventory survives rollover and is advertised in round zero
+    // under a fresh signing key. An older ballot cannot be reused.
+    let key = network.node(0).unwrap().template_key();
+    network.tick(crate::network::CYCLE_MS - 600_000).unwrap();
+    assert!(network.node(0).unwrap().template_key() != key);
+    assert_eq!(network.node(0).unwrap().template_status(s).0, 0);
+    network.tick(5_000).unwrap();
+    assert_eq!(network.node(0).unwrap().template_status(s).0, 1);
     let miner = network.node(1).unwrap();
     assert!(miner.attachment(s, &id).is_some());
     assert!(network.node(2).unwrap().attachment(s, &id).is_none());
@@ -265,4 +273,25 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         u128::from(MINER_SHARE / 2)
     );
     Ok(())
+}
+
+#[test]
+fn funding_cache_retains_only_the_common_prefix_at_wrap() {
+    use crate::protocol::{LOOP_START, MAX_HEIGHT, RETAIN};
+    let mut cache = FundingCache::default();
+    let proof = FundingProof::from_bytes(&[1]).unwrap();
+    for (i, h) in [
+        MAX_HEIGHT - RETAIN,
+        MAX_HEIGHT - 1,
+        MAX_HEIGHT,
+        LOOP_START + 1,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cache.confirmed.insert([i as u8; 32], (h, proof.clone()));
+    }
+    cache.retain_history(LOOP_START + 2, MAX_HEIGHT - 1, true);
+    assert_eq!(cache.confirmed.len(), 1);
+    assert!(cache.confirmed.contains_key(&[1; 32]));
 }

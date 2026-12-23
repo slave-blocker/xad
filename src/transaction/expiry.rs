@@ -50,7 +50,7 @@ impl Decode for Projection {
 
 impl Core {
     pub(super) fn old(&self) -> bool {
-        self.inputs[0].ids[0].height <= self.boundary
+        previous_period(self.inputs[0].ids[0].height) != self.boundary
     }
 
     pub(super) fn projection_message(&self, moved: u64) -> Hash {
@@ -75,6 +75,10 @@ impl Transaction {
             Projection::Current | Projection::Member(_) => 0,
             Projection::Batch(ref seal) => seal.moved,
         }
+    }
+
+    pub(crate) fn period_anchor(&self) -> Hash {
+        self.core.anchor
     }
 
     pub(crate) fn expiry_boundary(&self) -> u64 {

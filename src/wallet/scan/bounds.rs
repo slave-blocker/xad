@@ -2,7 +2,7 @@
 //! buyer, and all buyers scan each height. No wallet openings are needed.
 use super::{Observations, Period, maturity::Limits, ranked::Sources};
 use crate::ledger::{FundingPayment, Ledger};
-use crate::protocol::{RETAIN, SPEND_AGE, first_retained, previous_period, subsidy};
+use crate::protocol::{RETAIN, SPEND_AGE, distance, previous_period, subsidy};
 use crate::{Error, Result, require};
 
 const WINDOW: usize = SPEND_AGE as usize;
@@ -135,7 +135,7 @@ impl Limits {
 }
 
 /// Bound gross receipts and count separately for an inclusive retained
-/// range. None selects all buyers or the complete retained history.
+/// range of physical labels. None selects all buyers or the complete retained history.
 /// The minimum is the gross amount per sale, in atoms at confirmation.
 pub fn sale_bound(
     chain: &Ledger,
@@ -173,10 +173,13 @@ fn compute_bound(
     if chain.height() == 0 && range.is_none() {
         return Ok(SaleBound::default());
     }
-    let retained = first_retained(chain.height());
-    let (first, last) = range.unwrap_or((retained, chain.height()));
+    let (first, last) = range.unwrap_or((chain.first_height(), chain.height()));
+    // Both endpoints must exist under their exact physical labels. A
+    // numerically smaller last label is valid across the rotation.
     require(
-        first >= retained && first <= last && last <= chain.height(),
+        chain.master(first).is_some()
+            && chain.master(last).is_some()
+            && distance(first, last).is_some(),
         "sale range outside retained history",
     )?;
     let mut result = SaleBound {
@@ -186,7 +189,8 @@ fn compute_bound(
     };
     let mut period = Period::default();
     let mut history = History::default();
-    for master in chain.masters().take_while(|m| m.height() <= last) {
+    let mut started = false;
+    for master in chain.masters() {
         let height = master.height();
         if height == previous_period(height) + 1 {
             period = Period::default();
@@ -203,7 +207,8 @@ fn compute_bound(
             // Keep the correct index even for pruned and pre-query heights.
             period.unseen.push(limits.output);
         }
-        if height < first {
+        started |= height == first;
+        if !started {
             continue;
         }
         result.payments += limits.payments as u64;
@@ -217,6 +222,9 @@ fn compute_bound(
             result.gross_atoms += history.gross.total();
             result.sales +=
                 u64::try_from(history.sales.total()).map_err(|_| Error("sale count overflow"))?;
+        }
+        if height == last {
+            break;
         }
     }
     Ok(result)

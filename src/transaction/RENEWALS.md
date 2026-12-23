@@ -1,4 +1,4 @@
-# Version 7 renewal batches
+# Version 8 renewal batches
 
 A wallet spends current funds with one or two inputs and one or two
 outputs. **Only a complete renewal batch may move value from the older
@@ -23,7 +23,9 @@ wallets could compute different groups using private spend information.
 
 The verifier checks four ordered rings of 16 distinct destinations from one
 category, with one member per old month in each ring. It recomputes the
-directory from the strand, scale, boundary and ordered source records.
+directory from the strand, scale, boundary, sealed parent and ordered
+source records. The 32-byte parent in the signed transaction identifies
+the current period even when its block numbers repeat.
 The particular rank grouping is wallet policy. A verifier cannot assume
 every participant followed that policy. A signature binds one submission
 to its chosen directory.
@@ -80,11 +82,16 @@ their funding period.
 
 ## Local verification
 
-Use the local toolchain and dependency cache. The full signed test runs
-with a sparse parent view and a simulated ticket digest. It signs and
-checks a real batch and master, including the slave body, fees, debit,
-pruned record and malformed submissions. It does not replay 16 months of
-masters. Other tests cover the integer trail and reduced individual credits.
+Use the local toolchain and dependency cache. The signed tests cover the
+first renewal period and the [phase wrap](../ledger/LIVE_SUPPLY.md)
+with a sparse parent view and a simulated ticket digest. They sign and
+check real batches and masters, including the slave body, fees, debit,
+pruned record and malformed submissions. The wrap test serializes and
+reloads a synthetic boundary with the 64 old records, then submits the
+first master to the normal replay path. It checks the resulting balances
+and requires the partial segment to remain ineligible for adoption. It
+does not replay 16 months of signed masters. Other tests cover the integer
+trail and reduced individual credits.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_NET_OFFLINE=true

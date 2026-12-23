@@ -1,10 +1,10 @@
 //! Retained-history revalidation and transactional branch replacement.
-use super::{Boundary, Ledger, Stored};
+use super::{Boundary, Ledger, LiveSupply, Stored};
 use crate::block::{Block, SignedMaster};
 use crate::codec::{Decode, Encode, Reader};
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::RingRecord;
-use crate::protocol::{HISTORY_LIMIT, RETAIN, Strand, last_cutoff};
+use crate::protocol::{HISTORY_LIMIT, RETAIN, Strand};
 use crate::ticket::{RandomX, VerifyWork};
 use crate::{Error, Hash, Result, require};
 use std::sync::Arc;
@@ -73,6 +73,13 @@ impl Decode for Replay {
 }
 
 impl Replay {
+    /// Inspect public backing before installing any state. Use the expected
+    /// tip height to detect missing masters. This ignores the sender's
+    /// boundary entirely and cannot authenticate the chain or its imports.
+    pub fn audit_live_supply(&self, tip: u64) -> Result<LiveSupply> {
+        LiveSupply::from_masters(self.strand, tip, self.blocks.iter().map(|b| b.master()))
+    }
+
     pub fn audit(&self, now: u64, engine: &mut RandomX) -> Result<SegmentReport> {
         self.audit_with(now, engine)
     }
@@ -82,9 +89,9 @@ impl Replay {
         now: u64,
         engine: &mut impl VerifyWork,
     ) -> Result<SegmentReport> {
-        let (parent, parent_height, prior_work) = match &self.boundary {
-            Some(b) => (b.seal(), b.height, b.work),
-            None => (Ledger::genesis(self.strand), 0, 0),
+        let (parent, parent_height) = match &self.boundary {
+            Some(b) => (b.seal(), b.height),
+            None => (Ledger::genesis(self.strand), 0),
         };
         let ledger = self.verify_with(parent, now, engine)?;
         Ok(SegmentReport {
@@ -94,7 +101,7 @@ impl Replay {
             tip: ledger.tip(),
             verified_blocks: self.blocks.len(),
             verified_transactions: self.blocks.iter().map(|b| b.transaction_count()).sum(),
-            verified_work: ledger.work() - prior_work,
+            verified_work: ledger.work(),
         })
     }
 
@@ -137,7 +144,6 @@ impl Ledger {
             require(count >= RETAIN as usize, "invalid retained segment")?;
             ledger.tip = boundary.seal();
             ledger.height = boundary.height;
-            ledger.work = boundary.work;
             ledger.history = boundary.history.clone();
             ledger.pools = boundary.pools.clone();
             ledger.pending = Some(boundary);
@@ -186,7 +192,6 @@ impl Ledger {
         )?;
         check.window = 0;
         let parent_height = check.height;
-        let prior_work = check.work;
         let mut verified_transactions = 0;
         for entry in &self.entries {
             let block = match &entry.block {
@@ -216,7 +221,7 @@ impl Ledger {
             tip: check.tip,
             verified_blocks: check.entries.len(),
             verified_transactions,
-            verified_work: check.work - prior_work,
+            verified_work: check.work,
         })
     }
 
@@ -238,7 +243,9 @@ impl Ledger {
             .as_mut()
             .ok_or(Error("missing fork boundary"))?;
         for id in block.transactions().flat_map(|tx| tx.references()) {
-            if id.height > local.height || local.witnesses.contains_key(&id) {
+            if crate::protocol::previous_period(id.height) != local.height - RETAIN
+                || local.witnesses.contains_key(&id)
+            {
                 continue;
             }
             let record = peer
@@ -255,14 +262,10 @@ impl Ledger {
 
     pub(crate) fn begin_branch(&mut self, ancestor: u64, new_tip: u64) -> Result<()> {
         require(
-            ancestor <= self.height && ancestor <= new_tip,
-            "invalid branch length",
+            self.can_finish(ancestor, new_tip),
+            "invalid or expired branch",
         )?;
-        require(
-            new_tip >= last_cutoff(self.height),
-            "cannot restore expired outputs",
-        )?;
-        if ancestor < self.height {
+        if ancestor != self.height {
             self.rewind(ancestor)?;
         }
         Ok(())
@@ -278,17 +281,19 @@ impl Ledger {
     // Only the private candidate is rewound. No caller can spend from it
     // until the replacement reaches at least the last completed cutoff.
     fn rewind(&mut self, height: u64) -> Result<()> {
-        let floor = self.retained.as_ref().map_or(0, |p| p.height);
-        require(height >= floor, "fork predates retained boundary")?;
-        while self.height > height {
+        let floor = self.floor();
+        let kept = self
+            .rank(height)
+            .ok_or(Error("fork predates retained boundary"))?;
+        while self.entries.len() > kept as usize {
             let removed = self
                 .entries
                 .pop_back()
                 .ok_or(Error("missing branch history"))?;
             self.positions.remove(&removed.id);
             self.work -= u128::from(removed.sample.difficulty);
-            self.height -= 1;
         }
+        self.height = height;
         self.tip = self
             .entries
             .back()
@@ -308,13 +313,14 @@ impl Ledger {
             self.pools.apply(&entry.block)?;
             self.trail.commit(trail);
         }
-        self.keys.retain(|_, h| *h <= height);
-        self.images.retain(|_, h| *h <= height);
-        self.locks.retain(|_, h| *h <= height);
-        if self.pending.as_ref().is_some_and(|p| p.height > height) {
+        let retained = |h| crate::protocol::distance(floor, h).is_some_and(|d| d <= kept);
+        self.keys.retain(|_, h| retained(*h));
+        self.images.retain(|_, h| retained(*h));
+        self.locks.retain(|_, h| retained(*h));
+        if self.pending.as_ref().is_some_and(|p| !retained(p.height)) {
             self.pending = None;
         }
-        if self.retained.is_some() && height < floor + RETAIN {
+        if self.retained.is_some() && kept < RETAIN {
             self.pending = self.retained.take();
             self.replaying = true;
             // Locks created before the boundary may have been settled in

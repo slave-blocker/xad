@@ -224,7 +224,7 @@ impl Node {
         self.history.tips()
     }
 
-    pub fn cumulative_work(&self) -> Result<u128> {
+    pub fn retained_work(&self) -> Result<u128> {
         self.history.work()
     }
 
@@ -325,6 +325,23 @@ impl Node {
         }
     }
 
+    pub(crate) fn rebase_clock(&mut self, elapsed: u64) {
+        self.router.rebase_clock(elapsed);
+        // Renew the local signing key before reusing round numbers.
+        self.signer = templates::Signer::new();
+        for pool in &mut self.pools {
+            pool.agreement = templates::Agreement::default();
+            for entry in pool.entries.values_mut() {
+                if let Some(deadline) = entry.embargo.as_mut() {
+                    *deadline = deadline.saturating_sub(elapsed);
+                }
+                if entry.advertised.is_some() {
+                    entry.advertised = Some(0);
+                }
+            }
+        }
+    }
+
     /// Drive fail-safe embargoes and randomized per-link diffusion batches.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Dispatch> {
         if self.halt.is_some() {
@@ -377,7 +394,6 @@ impl Node {
                 .all(|s| self.history.knows(s, &solution.ticket().parent(s))),
             "unknown ticket side reference",
         )?;
-        require(chain.height() < u64::MAX - 1, "height overflow")?;
         let mut packing = self.pools[strand.index()].select(chain, solution.extra_bytes());
         let missing = packing.missing_payments();
         if missing > 0 {
@@ -419,9 +435,10 @@ impl Node {
             return self.review(vec![omission]);
         }
         let positions = self.pending_positions(&block);
+        let ancestor = self.ledger(strand).height();
         self.history.append(block, engine, now)?;
         self.confirm_positions(strand, positions);
-        self.recheck(strand, self.ledger(strand).height() - 1, false);
+        self.recheck(strand, ancestor, false);
         Ok(())
     }
 
@@ -487,10 +504,8 @@ impl Node {
             let i = branch.strand.index();
             require(pending[i].is_none(), "duplicate branch strand")?;
             ancestors[i] = branch.ancestor;
-            heights[i] = branch
-                .ancestor
-                .checked_add(branch.blocks.len() as u64)
-                .ok_or(Error("height overflow"))?;
+            heights[i] = crate::protocol::advance(branch.ancestor, branch.blocks.len() as u64)
+                .ok_or(Error("branch beyond retained history"))?;
             pending[i] = Some(branch.blocks.into_iter());
         }
         let fork = Fork { ancestors, heights };
@@ -530,14 +545,14 @@ impl Node {
                 continue;
             }
             let ancestor = fork.ancestors[strand.index()];
-            self.recheck(strand, ancestor, ancestor < old.height());
+            self.recheck(strand, ancestor, ancestor != old.height());
             if ancestor == old.height() {
                 continue;
             }
             // Only transactions still locally available can be requeued.
             for tx in old
                 .blocks()
-                .filter(|b| b.height() > ancestor)
+                .filter(|b| old.rank(b.height()) > old.rank(ancestor))
                 .flat_map(Block::transactions)
             {
                 let _ = self.pools[strand.index()].insert(

@@ -39,6 +39,13 @@ pub(super) struct Trail {
     funding: Flow<Vertex>,
 }
 
+// Every retained frame keeps its physical position across a wrap.
+fn frame_at(frames: &VecDeque<Arc<Frame>>, height: u64) -> Option<&Frame> {
+    let offset = crate::protocol::distance(frames.front()?.height, height)?;
+    let frame = frames.get(offset as usize)?;
+    (frame.height == height).then_some(frame)
+}
+
 /// Failed blocks leave both graphs unchanged. Only changes to the
 /// candidate's alternating paths need to be held separately.
 pub(super) struct Changes {
@@ -244,19 +251,22 @@ impl Trail {
         while self
             .frames
             .front()
-            .is_some_and(|frame| frame.height <= through)
+            .is_some_and(|frame| previous_period(frame.height) != through)
         {
             self.frames.pop_front();
         }
         // Keep every constraint made by a retained payment, including its
         // old alternatives. An assignment of a subset is still feasible.
-        self.assigned.retain(|_, row| row.payment.height > through);
-        self.funding.retain(|v| v.period_end_or_later() > through);
+        self.assigned
+            .retain(|_, row| previous_period(row.payment.height) == through);
+        self.funding
+            .retain(|v| previous_period(v.period_end_or_later()) == through);
     }
 
     pub fn release_body(&mut self, stored: &Stored) {
         if let (Some(first), Some(record)) = (self.frames.front(), stored.compact()) {
-            let index = (stored.master().height() - first.height) as usize;
+            let index = crate::protocol::distance(first.height, stored.master().height())
+                .expect("retained frame") as usize;
             Arc::make_mut(&mut self.frames[index]).bodies = Bodies::Local(record.trail.clone());
         }
     }
@@ -291,8 +301,7 @@ impl Ledger {
         &self,
         height: u64,
     ) -> Option<impl Iterator<Item = FundingPayment<'_>>> {
-        let first = self.trail.frames.front()?.height;
-        let frame = self.trail.frames.get(height.checked_sub(first)? as usize)?;
+        let frame = frame_at(&self.trail.frames, height)?;
         let scale = self.output(OutputId { height, index: 0 })?.scale();
         let boundary = previous_period(height);
         let mut start = FIRST_PAYMENT_INDEX;
@@ -320,7 +329,7 @@ impl Ledger {
         &self,
         txs: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
     ) -> Result<()> {
-        let frame = Frame::pending(self.height() + 1, txs)?;
+        let frame = Frame::pending(self.next_height(), txs)?;
         self.trail.check_frame(frame, &self.pools).map(|_| ())
     }
 
@@ -398,16 +407,15 @@ impl Ledger {
         let height = self
             .spend_height(&image)
             .ok_or(Error("no confirmed spend"))?;
-        require(source.height < height, "source must predate spend")?;
+        require(
+            self.rank(source.height)
+                .is_some_and(|rank| Some(rank) < self.rank(height)),
+            "source must predate spend",
+        )?;
         let missing = Error("missing confirmed input");
         let master = self.master(height).ok_or(missing)?;
         let mut index = master.images().position(|v| v == image).ok_or(missing)?;
-        let first = self.trail.frames.front().ok_or(missing)?.height;
-        let frame = self
-            .trail
-            .frames
-            .get(height.checked_sub(first).ok_or(missing)? as usize)
-            .ok_or(missing)?;
+        let frame = frame_at(&self.trail.frames, height).ok_or(missing)?;
         for ordinal in 0..frame.groups.len() {
             let tx = frame.payment(ordinal);
             if index < tx.count() {

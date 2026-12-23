@@ -197,7 +197,7 @@ impl Debit {
         } else {
             read_range(input, u64::MAX)?
         };
-        if ids[0].height > context.boundary {
+        if previous_period(ids[0].height) == context.boundary {
             return Ok(Self {
                 original,
                 prior: None,
@@ -262,7 +262,7 @@ impl Context {
         } else {
             prove_range(value, u64::MAX, masks.original, out, rng)?
         };
-        if ids[0].height > self.boundary {
+        if previous_period(ids[0].height) == self.boundary {
             return Ok((
                 Debit {
                     original,
@@ -272,7 +272,7 @@ impl Context {
                 masks,
             ));
         }
-        let previous = if source.id.height <= self.boundary {
+        let previous = if previous_period(source.id.height) != self.boundary {
             value
         } else {
             0

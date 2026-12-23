@@ -20,6 +20,84 @@ pub const BLOCKS_PER_MONTH: u64 = STANDARD_MONTH;
 pub const RETAIN: u64 = 16 * BLOCKS_PER_MONTH;
 /// A full history has two halves. Only the newer half survives each cut.
 pub const HISTORY_LIMIT: u64 = 2 * RETAIN;
+/// After three periods the entire next window pays the tail subsidy.
+/// Four rotating periods keep both live halves and their predecessor
+/// distinct. The sealed parent, never a lap number, identifies a period.
+pub const LOOP_START: u64 = 3 * RETAIN;
+pub const MAX_HEIGHT: u64 = 7 * RETAIN;
+const CYCLE: u64 = MAX_HEIGHT - LOOP_START;
+
+/// A block number is unique within the retained history. Its number
+/// and finite phase together form a bounded internal coordinate.
+pub const fn block_number(height: u64) -> u64 {
+    if height == 0 {
+        0
+    } else {
+        (height - 1) % HISTORY_LIMIT + 1
+    }
+}
+
+pub(crate) fn write_position(height: u64, out: &mut Vec<u8>) {
+    let phase = height.saturating_sub(1) / HISTORY_LIMIT;
+    ((phase << 32) | block_number(height)).encode(out);
+}
+
+pub(crate) fn read_position(input: &mut Reader<'_>) -> Result<u64> {
+    let wire = u64::decode(input)?;
+    let number = wire & u64::from(u32::MAX);
+    let phase = wire >> 32;
+    require(
+        (1..=HISTORY_LIMIT).contains(&number) && phase <= 3,
+        "invalid block number",
+    )?;
+    let height = phase * HISTORY_LIMIT + number;
+    require(height <= MAX_HEIGHT, "invalid block phase")?;
+    Ok(height)
+}
+
+pub fn next_height(tip: u64) -> u64 {
+    if tip == MAX_HEIGHT {
+        LOOP_START + 1
+    } else {
+        tip + 1
+    }
+}
+
+/// Compare old labels on the same axis as a master in the first
+/// period after wrap. Only for arithmetic, never for looking up an ID.
+pub fn linear_height(height: u64, tip: u64) -> u64 {
+    if tip > LOOP_START
+        && tip <= LOOP_START + RETAIN
+        && height > MAX_HEIGHT - RETAIN
+        && height <= MAX_HEIGHT
+    {
+        height - CYCLE
+    } else {
+        height
+    }
+}
+
+/// Distance along a retained branch. Callers must also check the exact
+/// master ID or label at the resulting position.
+pub(crate) fn distance(from: u64, to: u64) -> Option<u64> {
+    if from > MAX_HEIGHT || to > MAX_HEIGHT {
+        return None;
+    }
+    let n = if to < from && to > LOOP_START {
+        (to + CYCLE).checked_sub(from)?
+    } else {
+        to.checked_sub(from)?
+    };
+    (n <= HISTORY_LIMIT).then_some(n)
+}
+
+pub(crate) fn advance(from: u64, count: u64) -> Option<u64> {
+    if from > MAX_HEIGHT || count > HISTORY_LIMIT {
+        return None;
+    }
+    let end = from + count;
+    Some(if end > MAX_HEIGHT { end - CYCLE } else { end })
+}
 pub const SPEND_AGE: u64 = 10;
 /// Blocks reserved for each of the claim and refund windows on a strand.
 pub(crate) const SWAP_MARGIN: u64 = 2 * SPEND_AGE;
@@ -33,20 +111,13 @@ pub const FIRST_PAYMENT_INDEX: u32 = 256;
 pub const MINER_SHARE: u64 = INITIAL_SUBSIDY / BOOTSTRAP_OUTPUTS as u64;
 const _: () = assert!(INITIAL_SUBSIDY == MINER_SHARE * BOOTSTRAP_OUTPUTS as u64);
 
-/// Absolute height on this strand. The first cut pays the last initial reward.
+/// Only the two nonrepeating initial periods pay the high subsidy.
 pub const fn subsidy(height: u64) -> u64 {
     match height {
         0 => 0,
         1..=HISTORY_LIMIT => INITIAL_SUBSIDY,
         _ => TAIL_SUBSIDY,
     }
-}
-
-/// Lifetime issuance in atoms, including the subsidy at this height.
-pub fn issued_at(height: u64) -> u128 {
-    let initial = height.min(HISTORY_LIMIT);
-    u128::from(initial) * u128::from(INITIAL_SUBSIDY)
-        + u128::from(height - initial) * u128::from(TAIL_SUBSIDY)
 }
 
 pub const fn coinbase_outputs(height: u64) -> usize {
@@ -117,7 +188,7 @@ impl GenesisBlock {
     }
 
     pub fn id(&self) -> crate::Hash {
-        crate::crypto::hash(b"genesis/expiry-pools/4dp/v7", &[&self.bytes()])
+        crate::crypto::hash(b"genesis/expiry-pools/4dp/v8", &[&self.bytes()])
     }
 }
 
@@ -166,7 +237,8 @@ pub(crate) fn last_cutoff(tip: u64) -> u64 {
     tip - tip % RETAIN
 }
 
-/// Cut after validating the master at the cutoff height.
+/// First position in the linear accounting window. For physical block
+/// labels across the wrap use Ledger::first_height().
 pub fn first_retained(tip: u64) -> u64 {
     last_cutoff(tip).saturating_sub(RETAIN) + 1
 }
@@ -174,18 +246,17 @@ pub fn first_retained(tip: u64) -> u64 {
 /// The output survives the end of its own 16-month half and expires at
 /// the end of the next one. That last master may still include its spend.
 pub fn expiry(height: u64) -> Result<u64> {
-    require(height != 0, "no genesis outputs")?;
-    height
-        .checked_next_multiple_of(RETAIN)
-        .and_then(|end| end.checked_add(RETAIN))
-        .ok_or(Error("expiry overflow"))
+    require((1..=MAX_HEIGHT).contains(&height), "invalid output height")?;
+    advance(height.next_multiple_of(RETAIN), RETAIN).ok_or(Error("invalid expiry"))
 }
 
 /// A conditional output must settle in its funding period. It cannot
 /// enter a renewal batch, even though its record survives the rollover.
 pub(crate) fn check_swap_window(funded_at: u64, refund_at: u64) -> Result<()> {
     require(
-        funded_at > 0 && refund_at.saturating_sub(funded_at) >= SPEND_AGE + SWAP_MARGIN,
+        funded_at > 0
+            && refund_at <= MAX_HEIGHT
+            && refund_at.saturating_sub(funded_at) >= SPEND_AGE + SWAP_MARGIN,
         "insufficient time to claim after maturity",
     )?;
     let last = funded_at
@@ -214,7 +285,8 @@ impl OutputId {
         } else {
             SPEND_AGE
         };
-        self.height >= first_retained(at.saturating_sub(1)) && at.saturating_sub(self.height) >= age
+        let h = linear_height(self.height, at);
+        at <= MAX_HEIGHT && h >= first_retained(at.saturating_sub(1)) && at.saturating_sub(h) >= age
     }
 }
 
@@ -228,7 +300,7 @@ impl Encode for OutputId {
 impl Decode for OutputId {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let height = u64::decode(input)?;
-        require(height > 0, "invalid output height")?;
+        require((1..=MAX_HEIGHT).contains(&height), "invalid output height")?;
         Ok(Self {
             height,
             index: u32::decode(input)?,
@@ -241,7 +313,8 @@ pub type References = [OutputId; RING_SIZE];
 /// The first reward of month 16 is an ordinary decoy even if every
 /// earlier payment in that month created only conditional swap outputs.
 pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
-    at.saturating_sub(start) > RETAIN - BLOCKS_PER_MONTH + REWARD_AGE
+    at.saturating_sub(linear_height(start.saturating_add(1), at).saturating_sub(1))
+        > RETAIN - BLOCKS_PER_MONTH + REWARD_AGE
 }
 
 /// A ring belongs to its source period. At rollover old rings keep their
@@ -287,4 +360,77 @@ pub(crate) fn validate_transaction_rings<'a>(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_one_repeats_without_genesis_or_bootstrap() {
+        assert_eq!(block_number(0), 0);
+        assert_eq!(block_number(HISTORY_LIMIT), 691_200);
+        assert_eq!(subsidy(HISTORY_LIMIT), INITIAL_SUBSIDY);
+        for last in [HISTORY_LIMIT, 2 * HISTORY_LIMIT, 3 * HISTORY_LIMIT] {
+            let first = next_height(last);
+            assert_eq!(block_number(first), 1);
+            assert_eq!(subsidy(first), TAIL_SUBSIDY);
+            assert_eq!(coinbase_outputs(first), 1);
+            assert_eq!(minimum_payments(first), MIN_PAYMENTS);
+        }
+        let mut h = 0;
+        for _ in 0..MAX_HEIGHT + CYCLE {
+            let next = next_height(h);
+            assert_eq!(block_number(next), block_number(h) % HISTORY_LIMIT + 1);
+            assert!((1..=MAX_HEIGHT).contains(&next));
+            h = next;
+        }
+        assert_eq!(h, MAX_HEIGHT);
+    }
+
+    #[test]
+    fn phase_and_number_are_canonical() {
+        for h in [
+            1,
+            HISTORY_LIMIT,
+            HISTORY_LIMIT + 1,
+            LOOP_START + 1,
+            MAX_HEIGHT,
+        ] {
+            let mut wire = vec![];
+            write_position(h, &mut wire);
+            assert_eq!(wire[..4], (block_number(h) as u32).to_le_bytes());
+            assert_eq!(read_position(&mut Reader::new(&wire)), Ok(h));
+        }
+        for wire in [
+            0u64,
+            1 << 32,
+            HISTORY_LIMIT + 1,
+            (3 << 32) + RETAIN + 1,
+            u64::MAX,
+        ] {
+            assert!(read_position(&mut Reader::new(&wire.to_le_bytes())).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_age_and_expiry_cross_the_phase_wrap() -> Result<()> {
+        let id = OutputId {
+            height: MAX_HEIGHT,
+            index: FIRST_PAYMENT_INDEX,
+        };
+        let end = expiry(id.height)?;
+        assert_eq!(end, LOOP_START + RETAIN);
+        assert!(!id.eligible(LOOP_START + SPEND_AGE - 1));
+        assert!(id.eligible(LOOP_START + SPEND_AGE));
+        assert!(id.eligible(end));
+        assert!(!id.eligible(end + 1));
+        for n in [0, 1, RETAIN - 1, RETAIN, HISTORY_LIMIT] {
+            let from = MAX_HEIGHT - 2;
+            assert_eq!(distance(from, advance(from, n).unwrap()), Some(n));
+        }
+        assert_eq!(distance(MAX_HEIGHT, LOOP_START), None);
+        assert_eq!(advance(MAX_HEIGHT, HISTORY_LIMIT + 1), None);
+        Ok(())
+    }
 }

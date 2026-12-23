@@ -46,8 +46,8 @@ pub(crate) struct Packing {
 
 impl Packing {
     pub(crate) fn for_chain(chain: &crate::ledger::Ledger, limit: usize) -> Self {
-        let height = chain.height() + 1;
-        let carry = if chain.height() == crate::protocol::previous_period(height) {
+        let height = crate::protocol::next_height(chain.height());
+        let carry = if height - 1 == crate::protocol::previous_period(height) {
             0
         } else {
             chain.pool_balance(chain.height()).expect("retained tip")

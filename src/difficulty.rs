@@ -11,6 +11,13 @@ const WEIGHT_WINDOW: usize = 100;
 const MEDIAN_FLOOR: usize = 300_000;
 pub const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_FUTURE: u64 = 2 * 60 * 60;
+// Signed time is cyclic. Relative to a common origin, all timestamps
+// in a valid difficulty window must fit in less than half the cycle.
+pub(crate) const CLOCK: u64 = 1 << 48;
+
+fn relative(time: u64, origin: u64) -> u64 {
+    (time % CLOCK + CLOCK + CLOCK / 2 - origin % CLOCK) % CLOCK
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sample {
@@ -43,7 +50,7 @@ impl Decode for History {
             let difficulty = u64::decode(input)?;
             let bytes = u32::decode(input)? as usize;
             require(
-                difficulty > 0 && (1..=MAX_BLOCK_BYTES).contains(&bytes),
+                timestamp < CLOCK && difficulty > 0 && (1..=MAX_BLOCK_BYTES).contains(&bytes),
                 "invalid difficulty sample",
             )?;
             history.record(Sample {
@@ -82,8 +89,18 @@ impl History {
         let count = n.min(WINDOW - 2 * CUT);
         let begin = (n - count).div_ceil(2);
         let end = begin + count;
-        let mut times: Vec<_> = self.0.iter().take(n).map(|s| s.timestamp).collect();
+        let origin = self.0[0].timestamp;
+        let mut times: Vec<_> = self
+            .0
+            .iter()
+            .take(n)
+            .map(|s| relative(s.timestamp, origin))
+            .collect();
         times.sort_unstable();
+        require(
+            times[n - 1] - times[0] < CLOCK / 2,
+            "ambiguous difficulty clock",
+        )?;
         let elapsed = (times[end - 1] - times[begin]).max(1);
         // Keep work in chain order even when timestamps are out of order.
         let work: u128 = self
@@ -114,13 +131,54 @@ impl History {
 
     pub fn check_time(&self, timestamp: u64, now: u64) -> Result<()> {
         require(
-            timestamp <= now.saturating_add(MAX_FUTURE),
+            timestamp < CLOCK && (1..=CLOCK / 2 + MAX_FUTURE).contains(&relative(timestamp, now)),
             "block too far in future",
         )?;
-        let mut recent: Vec<_> = self.0.iter().rev().take(60).map(|s| s.timestamp).collect();
-        if recent.len() == 60 {
-            require(timestamp >= median(&mut recent), "block predates median")?;
+        let origin = self.0.back().map_or(timestamp, |s| s.timestamp);
+        let time = relative(timestamp, origin);
+        let mut low = time;
+        let mut high = time;
+        let mut recent = Vec::with_capacity(60);
+        for sample in self.0.iter().rev() {
+            let t = relative(sample.timestamp, origin);
+            low = low.min(t);
+            high = high.max(t);
+            if recent.len() < 60 {
+                recent.push(t);
+            }
         }
+        require(high - low < CLOCK / 2, "ambiguous timestamp window")?;
+        if recent.len() == 60 {
+            require(time >= median(&mut recent), "block predates median")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_wrap_preserves_median_and_difficulty() -> Result<()> {
+        let mut history = History::default();
+        for i in 0..(WINDOW + LAG) as u64 {
+            let timestamp = (CLOCK - 360 * TARGET_SECONDS + i * TARGET_SECONDS) % CLOCK;
+            history.check_time(timestamp, timestamp)?;
+            history.record(Sample {
+                timestamp,
+                difficulty: 700,
+                bytes: 42,
+            });
+        }
+        assert_eq!(history.difficulty()?, 700);
+        let now = history.0.back().unwrap().timestamp;
+        assert!(history.check_time(CLOCK - 1, now).is_err());
+        assert!(history.check_time(CLOCK, now).is_err());
+        assert!(history.check_time(now + CLOCK / 2, now).is_err());
+        let empty = History::default();
+        empty.check_time(MAX_FUTURE - 1, CLOCK - 1)?;
+        assert!(empty.check_time(MAX_FUTURE, CLOCK - 1).is_err());
         Ok(())
     }
 }

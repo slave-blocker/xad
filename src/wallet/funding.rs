@@ -82,6 +82,11 @@ impl Wallet {
         chain: &Ledger,
         id: OutputId,
     ) -> Result<transaction::RenewalSubmission> {
+        require(
+            older_period(chain.first_height(), chain.next_height())
+                == Some(previous_period(id.height)),
+            "renewal requires an output from the previous retained period",
+        )?;
         let output = chain.output(id).ok_or(Error("missing renewal output"))?;
         let opening = output
             .open(&self.account, chain.strand(), Role::Ordinary)

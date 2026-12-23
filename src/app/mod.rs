@@ -10,7 +10,7 @@ use xad::ledger::Ledger;
 use xad::network::Network;
 use xad::node::{FundingMode, Node};
 use xad::protocol::{
-    ATOMS_PER_XAD, BLOCKS_PER_MONTH, DECIMAL_PLACES, HISTORY_LIMIT, RETAIN, Strand, first_retained,
+    ATOMS_PER_XAD, BLOCKS_PER_MONTH, DECIMAL_PLACES, HISTORY_LIMIT, RETAIN, Strand, block_number,
 };
 use xad::relay::Peer;
 use xad::ticket::RandomX;
@@ -24,23 +24,42 @@ use xad::{Error, Result, SafetyProof};
 pub const PRIVACY_WARNING: &str =
     "Renewals require a full batch. All 64 submissions together reveal the total before mining.";
 
+fn retained(chain: &Ledger, label: &str) -> Result<u64> {
+    chain
+        .resolve_number(amount(label)?)
+        .ok_or(Error("block number outside retained history"))
+}
+
+fn schedule(chain: &Ledger, label: Option<&str>) -> Result<u64> {
+    match label {
+        None => Ok(chain.next_height()),
+        Some("after-cut") => chain
+            .next_scale()
+            .next_cut_height()
+            .map(xad::protocol::next_height)
+            .ok_or(Error("missing scheduled cut")),
+        Some(number) => chain
+            .scheduled_height(amount(number)?)
+            .ok_or(Error("use a block number from 0 to 691200 or after-cut")),
+    }
+}
+
 fn scan_wallet(wallet: &Wallet, chain: &Ledger, automatic_after: Option<u64>) -> Result<()> {
     let strand = chain.strand().index();
-    let tip = chain.height();
+    let tip = chain.number();
     let report = wallet.scan_report(chain)?;
-    let first = first_retained(tip);
-    if first > first_retained(automatic_after.unwrap_or(0)) {
+    let first = block_number(chain.first_height());
+    if chain.first_height() != 1 && automatic_after.is_none_or(|h| chain.master(h).is_none()) {
         eprintln!(
             "Strand {strand} retains outputs from height {first}. Spends of older outputs can be missing from this review."
         );
     }
     if let Some(after) = automatic_after {
-        if report
-            .ordinary_spends
-            .keys()
-            .next_back()
-            .is_some_and(|&h| h > after)
-        {
+        if report.ordinary_spends.keys().any(|&h| {
+            chain.master(after).is_none()
+                || xad::protocol::linear_height(h, chain.height())
+                    > xad::protocol::linear_height(after, chain.height())
+        }) {
             eprintln!(
                 "Wallet spending on strand {strand}. Review with scan-for-scammers NAME {strand}, including expected self-transfers."
             );
@@ -50,14 +69,17 @@ fn scan_wallet(wallet: &Wallet, chain: &Ledger, automatic_after: Option<u64>) ->
             "Strand {strand}   {} pruned masters with retained payment records",
             report.pruned_masters
         );
-        for (height, count) in &report.ordinary_spends {
-            println!("Height {height}   payment inputs spent {count}");
+        for master in chain.masters() {
+            if let Some(count) = report.ordinary_spends.get(&master.height()) {
+                println!("Block {}   payment inputs spent {count}", master.number());
+            }
         }
     }
     match report.warning {
         Some(warning) => eprintln!(
             "Wallet warning on strand {strand} at height {} (tip {tip}) — {}. Review locally. This does not identify a thief.",
-            warning.height, warning.reason
+            block_number(warning.height),
+            warning.reason
         ),
         None if automatic_after.is_none() => println!(
             "Strand {strand} at height {tip}   No discrepancy detected. Hidden inflation can still go undetected."
@@ -69,8 +91,9 @@ fn scan_wallet(wallet: &Wallet, chain: &Ledger, automatic_after: Option<u64>) ->
 
 pub const HELP: &str = "XAD isolated development console
   status                             Show all eight strands
-  scale STRAND [HEIGHT]              Show cutoff epoch, next cut and issuance reserve
+  scale STRAND [NUMBER|after-cut]    Preview subsidy, scale slot and next cut
   supply STRAND                      Replay public pools and show issuance, remaining and losses
+  supply STRAND live                 Rebuild live backing from retained masters alone
   trail STRAND                       Check distinct sources and shared funding on retained payments
   spend-pool STRAND                  Show spend ceilings and minimum timed holds
   pool STRAND HEIGHT                 Show a pool and its source deductions
@@ -116,7 +139,7 @@ pub const HELP: &str = "XAD isolated development console
   help | quit
 
 Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts and fees.
-Deadlines are absolute strand heights.
+Block numbers run from 1 through 691200 and repeat. Swap deadlines stay in the current period.
 Slave indices start at zero. Shortening a window discards older local bodies.
 Use XAD_WALLET_PASSWORD through the process environment. No mining starts.";
 
@@ -231,8 +254,8 @@ impl Console {
             self.selected, peers
         );
         println!(
-            "Cumulative work across all strands   {}",
-            node.cumulative_work()?
+            "Retained work across all strands   {}",
+            node.retained_work()?
         );
         println!("strand   height   retained   difficulty   public pool");
         for s in Strand::all() {
@@ -240,7 +263,7 @@ impl Console {
             println!(
                 "{:>6} {:>8} {:>10} {:>12} {:>13}",
                 s.index(),
-                chain.height(),
+                chain.number(),
                 chain.masters().len(),
                 chain.difficulty()?,
                 node.inventory(s).ids().len()
@@ -284,24 +307,21 @@ impl Console {
                     self.selected,
                     amount(peer)?,
                     strand(s)?,
-                    amount(h)?,
+                    retained(self.network.node(self.selected)?.ledger(strand(s)?), h)?,
                     id,
                 )?;
                 println!("Funding proof verified");
             }
             ["scale", s] | ["scale", s, _] => {
                 let chain = self.network.node(self.selected)?.ledger(strand(s)?);
-                let height = words
-                    .get(2)
-                    .map(|h| amount(h))
-                    .transpose()?
-                    .unwrap_or(chain.height() + 1);
+                let height = schedule(chain, words.get(2).copied())?;
                 let scale = DecimalScale::at_height(height);
                 let next = scale
                     .next_cut_height()
-                    .map_or_else(|| "none".into(), |h| h.to_string());
+                    .map_or_else(|| "none".into(), |h| block_number(h).to_string());
                 println!(
-                    "Height {height}   epoch {}   decimal places 4   next cutoff {next}   maximum {}   reserve {}   subsidy {}",
+                    "Block {}   scale slot {}   decimal places 4   next cutoff {next}   maximum {}   reserve {}   subsidy {}",
+                    block_number(height),
                     scale.epoch(),
                     scale.format_xad(xad::amount::CAPACITY.into()),
                     scale.format_xad(xad::amount::RESERVE.into()),
@@ -313,7 +333,7 @@ impl Console {
                 let report = ledger.audit_trail()?;
                 println!(
                     "Height {}   checked {} masters   {} payments   {} inputs   {} fee atoms   {} migrated atoms",
-                    ledger.height(),
+                    ledger.number(),
                     report.masters,
                     report.payments,
                     report.inputs,
@@ -331,7 +351,7 @@ impl Console {
                 let xad = |n: u64| ledger.next_scale().format_xad(n.into());
                 println!(
                     "Before height {}   backing {}   locked rewards {}   locked payments at least {}",
-                    pool.next_height,
+                    block_number(pool.next_height),
                     xad(pool.backing),
                     xad(pool.locked_rewards),
                     xad(pool.locked_payments_minimum)
@@ -349,17 +369,48 @@ impl Console {
                     );
                 }
             }
+            ["supply", s, "live"] => {
+                let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
+                let live = ledger.audit_live_supply()?;
+                let xad = |n: u64| ledger.next_scale().format_xad(n.into());
+                println!(
+                    "Height {}   retained subsidies {}   imported renewals {}   reduction {}",
+                    ledger.number(),
+                    xad(live.subsidies),
+                    xad(live.imported),
+                    xad(live.reduction)
+                );
+                println!(
+                    "Previous pool {}   current pool {}   live backing {}",
+                    xad(live.previous),
+                    xad(live.current),
+                    xad(live.remaining())
+                );
+                if live.imported != 0 {
+                    println!(
+                        "Prior backing needed for imports and locked subsidies ≥ {}   protocol minimum {}",
+                        xad(live.required_opening),
+                        xad(live.opening_floor)
+                    );
+                    if let Some(first) = ledger.masters().next() {
+                        println!(
+                            "To verify the origin of imports, check the sealed parent of block {} against an independently validated ID. Parent {}",
+                            first.number(),
+                            mining::hex(&first.parent())
+                        );
+                    }
+                }
+            }
             ["supply", s] => {
                 let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
                 let supply = ledger.audit_supply()?;
                 println!(
-                    "Height {}   issued {}   remaining {}   expired {}   cutoff reductions {} atoms   last cut {} atoms",
-                    ledger.height(),
+                    "Height {}   retained subsidies {}   remaining {}   last expiry {}   last reduction {} atoms",
+                    ledger.number(),
                     supply.issued,
                     supply.remaining,
                     supply.expired,
-                    supply.reduced,
-                    ledger.next_scale().shortfall()
+                    supply.reduced
                 );
             }
             ["sale-bound", s, buyers, minimum, args @ ..] => {
@@ -375,7 +426,7 @@ impl Console {
                     _ => (args, false),
                 };
                 let range = match args {
-                    [first, last] => Some((amount(first)?, amount(last)?)),
+                    [first, last] => Some((retained(chain, first)?, retained(chain, last)?)),
                     [] => None,
                     _ => return Err(Error("expected [FIRST LAST] [bodies]")),
                 };
@@ -386,7 +437,9 @@ impl Console {
                 };
                 println!(
                     "Strand {s}   heights {} to {}   payments {}   buyers {buyers}   minimum (atoms) {minimum}",
-                    limit.first, limit.last, limit.payments
+                    block_number(limit.first),
+                    block_number(limit.last),
+                    limit.payments
                 );
                 println!(
                     "At most {} quiet sales and {} atoms gross ({})",
@@ -403,7 +456,7 @@ impl Console {
             }
             ["pool", s, h] => {
                 let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
-                let height = amount(h)?;
+                let height = retained(ledger, h)?;
                 let pool = ledger
                     .master(height)
                     .ok_or(Error("master outside retained history"))?
@@ -412,9 +465,9 @@ impl Console {
                     .pool_balance(height)
                     .ok_or(Error("missing pool balance"))?;
                 println!(
-                    "Master {height}   created {}   remaining {remaining} atoms at height {}",
+                    "Master {h}   created {}   remaining {remaining} atoms at height {}",
                     pool.created(),
-                    ledger.height()
+                    ledger.number()
                 );
                 let fees = ledger.master_fees(height)?;
                 let reward = xad::protocol::subsidy(height)
@@ -428,7 +481,10 @@ impl Console {
                     "Miner {reward} atoms including {fees} in fees   backing after miner allocation {payments} atoms"
                 );
                 for (source, debit) in pool.deductions() {
-                    println!("Deducted {debit} atoms from master {source}");
+                    println!(
+                        "Deducted {debit} atoms from master {}",
+                        block_number(source)
+                    );
                 }
             }
             ["node", "new", id] => self.network.add(amount(id)?, Node::new())?,
@@ -462,7 +518,7 @@ impl Console {
             }
             ["sides", s, h] => {
                 let strand = strand(s)?;
-                let height = amount(h)?;
+                let height = retained(self.network.node(self.selected)?.ledger(strand), h)?;
                 let sides = self
                     .network
                     .node(self.selected)?
@@ -557,7 +613,7 @@ impl Console {
                 let slave = self.network.fetch_slave(
                     local,
                     strand(s)?,
-                    amount(height)?,
+                    retained(self.network.node(local)?.ledger(strand(s)?), height)?,
                     amount(index)? as usize,
                 )?;
                 println!(
@@ -567,7 +623,11 @@ impl Console {
                 );
             }
             ["refill", s, height] => {
-                self.network.refill(local, strand(s)?, amount(height)?)?;
+                self.network.refill(
+                    local,
+                    strand(s)?,
+                    retained(self.network.node(local)?.ledger(strand(s)?), height)?,
+                )?;
                 println!("Restored slaves at height {height}");
             }
             ["audit", s] => {
@@ -576,8 +636,11 @@ impl Console {
                         .audit(local, strand(s)?, engine(&mut self.engine)?, now()?)?;
                 println!(
                     "Verified {} masters and {} transactions after height {}",
-                    report.verified_blocks, report.verified_transactions, report.parent_height
+                    report.verified_blocks,
+                    report.verified_transactions,
+                    block_number(report.parent_height)
                 );
+                println!("Parent ID {}", mining::hex(&report.parent));
             }
             _ => return Err(Error("invalid storage command")),
         }
@@ -612,7 +675,7 @@ impl Console {
                 let scale = chain.next_scale();
                 println!(
                     "For height {}   {} atoms available ({}), {} total excluding swaps ({})",
-                    chain.height() + 1,
+                    block_number(chain.next_height()),
                     value.spendable * scale.atoms_per_unit() as u128,
                     scale.format_xad(value.spendable),
                     value.total * scale.atoms_per_unit() as u128,
@@ -627,11 +690,11 @@ impl Console {
             ["coins", name, s] => {
                 let chain = node.ledger(strand(s)?);
                 let coins = self.wallet(name)?.coins(chain)?;
-                println!("Amounts at height {}", chain.height() + 1);
+                println!("Amounts at height {}", block_number(chain.next_height()));
                 for coin in coins {
                     println!(
                         "height {} index {}   {} atoms ({})   {}   last spend height {}",
-                        coin.id.height,
+                        block_number(coin.id.height),
                         coin.id.index,
                         chain.next_scale().atoms(coin.amount),
                         chain.next_scale().format_xad(coin.amount.into()),
@@ -644,7 +707,7 @@ impl Console {
                         } else {
                             "waiting for maturity or decoys"
                         },
-                        coin.last_spend_height
+                        block_number(coin.last_spend_height)
                     );
                 }
             }
@@ -668,12 +731,12 @@ impl Console {
                 for coin in coins {
                     println!(
                         "height {} index {}   {} atoms with payment proof   spendable {}   batch candidate {}   last spend height {}",
-                        coin.id.height,
+                        block_number(coin.id.height),
                         coin.id.index,
                         coin.amount,
                         coin.spendable,
                         coin.renewable,
-                        coin.last_spend_height
+                        block_number(coin.last_spend_height)
                     );
                 }
             }
@@ -709,7 +772,7 @@ impl Console {
             ["renew-share", name, s, height, index] => {
                 let chain = node.ledger(strand(s)?);
                 let id = xad::protocol::OutputId {
-                    height: amount(height)?,
+                    height: retained(chain, height)?,
                     index: amount(index)?
                         .try_into()
                         .map_err(|_| Error("invalid output index"))?,
@@ -773,7 +836,7 @@ impl Console {
                         strand,
                         scale,
                         amount: scale.exact_units(money(value)?)?,
-                        refund_at: amount(end)?,
+                        refund_at: Leg::refund_height(node.ledger(strand), amount(end)?)?,
                     })
                 };
                 let first = leg(x, v, m)?;
@@ -810,19 +873,19 @@ impl Console {
                 for offer in self.wallet(name)?.offers() {
                     let a = offer.first;
                     let b = offer.second;
-                    let first = node.ledger(a.strand).next_scale();
-                    let second = node.ledger(b.strand).next_scale();
+                    let first = a.scale;
+                    let second = b.scale;
                     println!(
                         "{}   strand {} {} atoms ({}) by {}   strand {} {} atoms ({}) by {}",
                         label(offer),
                         a.strand.index(),
                         first.atoms(a.units(first)?),
                         first.format_xad(a.units(first)?.into()),
-                        a.refund_at,
+                        block_number(a.refund_at),
                         b.strand.index(),
                         second.atoms(b.units(second)?),
                         second.format_xad(b.units(second)?.into()),
-                        b.refund_at
+                        block_number(b.refund_at)
                     );
                 }
             }
@@ -856,9 +919,9 @@ impl Console {
                         _ => item.wallet.refund_swap(id, a, b, fee)?,
                     };
                     item.save()?;
-                    let total = tx.scale().format_xad(tx.migration().into());
+                    let strand = tx.strand().index();
                     self.network.submit(self.selected, tx)?;
-                    println!("Batch total {total} across {BATCH_SIZE} renewals.");
+                    println!("Submitted swap {} on strand {strand}.", words[0]);
                 }
             }
             _ => return Err(Error("invalid swap command")),
@@ -916,7 +979,8 @@ impl Console {
                     if let Ok(proof) = wallet.prove_exclusion(chain, id) {
                         println!(
                             "Sharing this proof publicly links output {}:{} to its key image.",
-                            id.height, id.index
+                            block_number(id.height),
+                            id.index
                         );
                         println!("{}", mining::hex(&proof.bytes()));
                         return Ok(());
@@ -952,6 +1016,21 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schedule_previews_the_first_reset_without_mining() {
+        let ledger = Ledger::new(Strand::new(0).unwrap());
+        let last = schedule(&ledger, Some("691200")).unwrap();
+        let first = schedule(&ledger, Some("after-cut")).unwrap();
+        assert_eq!(last, HISTORY_LIMIT);
+        assert_eq!(first, xad::protocol::next_height(last));
+        assert_eq!(block_number(first), 1);
+        assert_eq!(xad::protocol::subsidy(first), xad::protocol::TAIL_SUBSIDY);
+        assert!(schedule(&ledger, Some("691201")).is_err());
+        assert_eq!(schedule(&ledger, Some("0")), Ok(0));
+        assert_eq!(ledger.number(), 0);
+        assert_eq!(ledger.resolve_number(1), None);
+    }
+
     #[test]
     fn amounts_are_exact_to_four_places() {
         assert_eq!(money("0.0001XAD"), Ok(1));

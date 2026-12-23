@@ -57,9 +57,9 @@ impl History {
                 "incorrect side confirmation pins",
             )?;
             require(
-                Strand::all()
-                    .into_iter()
-                    .all(|s| floors[s.index()] <= history.ledger(s).height()),
+                Strand::all().into_iter().all(|s| {
+                    floors[s.index()] == 0 || history.ledger(s).master(floors[s.index()]).is_some()
+                }),
                 "side confirmation above tip",
             )?;
         } else {
@@ -86,7 +86,9 @@ impl History {
     }
 
     pub fn locked_above(&self, strand: Strand, height: u64) -> bool {
-        self.floors[strand.index()] > height
+        let floor = self.floors[strand.index()];
+        let chain = self.ledger(strand);
+        floor != 0 && chain.rank(floor) > chain.rank(height)
     }
 
     pub fn tips(&self) -> Tips {
@@ -153,7 +155,10 @@ impl History {
         for master in self.ledger(source).masters().take(RETAIN as usize) {
             for (s, id) in master.side_links() {
                 if let Some(height) = self.ledger(s).position(&id) {
-                    floors[s.index()] = floors[s.index()].max(height);
+                    let chain = self.ledger(s);
+                    if chain.rank(height) > chain.rank(floors[s.index()]) {
+                        floors[s.index()] = height;
+                    }
                 }
             }
         }
@@ -178,6 +183,13 @@ impl History {
         self.ledger_mut(strand).append(block, engine, now)?;
         if let Some(floors) = floors {
             self.floors = floors;
+            if self
+                .ledger(strand)
+                .master(self.floors[strand.index()])
+                .is_none()
+            {
+                self.floors[strand.index()] = 0;
+            }
             self.refresh_older();
         }
         Ok(())
@@ -189,7 +201,7 @@ impl History {
     fn check_unlock(&self, ancestors: Heights) -> Result<()> {
         for target in Strand::all() {
             let i = target.index();
-            if ancestors[i] >= self.ledger(target).height() {
+            if ancestors[i] == self.ledger(target).height() {
                 continue;
             }
             require(
@@ -197,17 +209,15 @@ impl History {
                 "locked by discarded ticket",
             )?;
             for source in Strand::all().into_iter().filter(|s| *s != target) {
-                let kept = self
-                    .ledger(source)
-                    .masters()
-                    .take_while(|m| m.height() <= ancestors[source.index()]);
+                let kept = self.ledger(source).masters().take_while(|m| {
+                    self.ledger(source).rank(m.height())
+                        <= self.ledger(source).rank(ancestors[source.index()])
+                });
                 for master in kept {
                     let link = master.ticket_tip(target);
-                    if self
-                        .ledger(target)
-                        .position(&link)
-                        .is_some_and(|h| h > ancestors[i])
-                    {
+                    if self.ledger(target).position(&link).is_some_and(|h| {
+                        self.ledger(target).rank(h) > self.ledger(target).rank(ancestors[i])
+                    }) {
                         return Err(Error("master locked by side confirmation"));
                     }
                 }
@@ -235,6 +245,13 @@ impl History {
             }
         }
 
+        // Shared prefixes cancel. Count validated additions separately so
+        // a cut cannot erase work midway through comparing the suffixes.
+        let removed = self
+            .work()?
+            .checked_sub(next.work()?)
+            .ok_or(Error("invalid branch work"))?;
+        let mut added = 0u128;
         // Hold at most one waiting block per strand. Dependencies determine
         // the processing order, never strand number or wall clock time.
         let mut waiting: [Option<Block>; STRANDS] = Default::default();
@@ -248,10 +265,10 @@ impl History {
                 }
                 let block = match waiting[i].take() {
                     Some(block) => block,
-                    None => fetch(s, height + 1)?,
+                    None => fetch(s, crate::protocol::next_height(height))?,
                 };
                 require(
-                    block.strand() == s && block.height() == height + 1,
+                    block.strand() == s && block.height() == crate::protocol::next_height(height),
                     "wrong branch block",
                 )?;
                 if !next.ready(block.master()) {
@@ -262,18 +279,27 @@ impl History {
                     next.ledger_mut(s)
                         .recover_witnesses(peer.ledger(s), &block)?;
                 }
+                let work = next.ledger(s).difficulty()?;
                 next.append(block, engine, now)?;
+                added = added
+                    .checked_add(u128::from(work))
+                    .ok_or(Error("branch work overflow"))?;
                 advanced = true;
             }
             require(advanced, "unresolved ticket side references")?;
         }
         for s in Strand::all() {
-            next.ledger(s).finish_branch(fork.heights[s.index()])?;
+            let i = s.index();
+            next.ledger(s).finish_branch(fork.heights[i])?;
+            // Recheck a replaced history before adoption. Simple extensions
+            // already check each new master and every period seal.
+            if fork.ancestors[i] != self.ledger(s).height()
+                || (fork.ancestors[i] == 0 && fork.heights[i] != 0)
+            {
+                next.ledger(s).audit_live_supply()?;
+            }
         }
-        require(
-            next.work()? > self.work()?,
-            "insufficient cumulative multichain work",
-        )?;
+        require(added > removed, "insufficient branch work")?;
         if next.older.iter().any(|ids| !ids.is_empty()) {
             next.refresh_older();
         }

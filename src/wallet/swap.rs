@@ -7,7 +7,10 @@ use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::hash;
 use crate::ledger::Ledger;
 use crate::output::{Address, Payment, Role, Terms};
-use crate::protocol::{OutputId, SWAP_MARGIN, Strand, check_swap_window, previous_period};
+use crate::protocol::{
+    HISTORY_LIMIT, OutputId, SWAP_MARGIN, Strand, check_swap_window, previous_period,
+    read_position, write_position,
+};
 use crate::transaction::{self, Action, Spend, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use rand_core::{OsRng, RngCore};
@@ -22,6 +25,22 @@ pub struct Leg {
 }
 
 impl Leg {
+    /// Resolve a future display number within the funding period.
+    /// The ledger's retained lookup would refer to an earlier block.
+    pub fn refund_height(chain: &Ledger, number: u64) -> Result<u64> {
+        Self::deadline(chain.next_height(), number)
+    }
+
+    fn deadline(at: u64, number: u64) -> Result<u64> {
+        require(
+            (1..=HISTORY_LIMIT).contains(&number),
+            "invalid refund number",
+        )?;
+        let height = (at - 1) / HISTORY_LIMIT * HISTORY_LIMIT + number;
+        check_swap_window(at, height)?;
+        Ok(height)
+    }
+
     pub fn units(self, scale: DecimalScale) -> Result<u64> {
         self.scale.value_at(self.amount, scale)
     }
@@ -36,24 +55,23 @@ impl Leg {
 
 impl Encode for Leg {
     fn encode(&self, out: &mut Vec<u8>) {
-        // A legacy leg starts with a strand number (0..7). Never
-        // reinterpret one of its amounts at the four-place scale.
-        out.push(0x74);
+        // Four-place amounts with bounded positions and an anchored offer.
+        out.push(0x84);
         self.strand.encode(out);
         self.scale.encode(out);
         self.amount.encode(out);
-        self.refund_at.encode(out);
+        write_position(self.refund_at, out);
     }
 }
 
 impl Decode for Leg {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        require(u8::decode(input)? == 0x74, "unsupported swap denomination")?;
+        require(u8::decode(input)? == 0x84, "unsupported swap format")?;
         Ok(Self {
             strand: Strand::decode(input)?,
             scale: DecimalScale::decode(input)?,
             amount: u64::decode(input)?,
-            refund_at: u64::decode(input)?,
+            refund_at: read_position(input)?,
         })
     }
 }
@@ -66,6 +84,7 @@ pub struct Offer {
     counterparty: Address,
     pub first: Leg,
     pub second: Leg,
+    anchors: [Hash; 2],
     condition: Hash,
 }
 
@@ -75,6 +94,8 @@ impl Encode for Offer {
         self.counterparty.encode(out);
         self.first.encode(out);
         self.second.encode(out);
+        self.anchors[0].encode(out);
+        self.anchors[1].encode(out);
         self.condition.encode(out);
     }
 }
@@ -86,6 +107,7 @@ impl Decode for Offer {
             counterparty: Address::decode(input)?,
             first: Leg::decode(input)?,
             second: Leg::decode(input)?,
+            anchors: [input.array()?, input.array()?],
             condition: input.array()?,
         };
         offer.check()?;
@@ -99,7 +121,7 @@ impl Offer {
     }
 
     pub fn id(&self) -> Hash {
-        hash(b"swap/offer", &[&self.bytes()])
+        hash(b"swap/offer/v8", &[&self.bytes()])
     }
 
     fn check(&self) -> Result<()> {
@@ -139,11 +161,19 @@ impl Offer {
 
     fn funding_windows(&self, first: &Ledger, second: &Ledger) -> Result<()> {
         self.pair(first, second)?;
+        require(
+            self.anchors == [first.period_anchor(), second.period_anchor()],
+            "swap funding period changed",
+        )?;
         self.funding_deadlines(first.next_height(), second.next_height())?;
         for (leg, chain) in [(self.first, first), (self.second, second)] {
-            require(leg.units(chain.next_scale())? > 0, "swap rounded to zero")?;
+            require(leg.scale == chain.next_scale(), "wrong swap funding scale")?;
         }
         Ok(())
+    }
+
+    fn anchor(&self, strand: Strand) -> Hash {
+        self.anchors[usize::from(strand == self.second.strand)]
     }
 }
 
@@ -194,19 +224,27 @@ pub(super) struct Session {
     offer: Offer,
     initiator: bool,
     secret: Option<Zeroizing<Hash>>,
-    // Keep at most one signed funding per epoch. A reorg can confirm an
-    // older version after a newer version has already been prepared.
-    funding: Vec<Transaction>,
+    // Both periods are pinned. A retry can only reuse the original spend.
+    funding: Option<Transaction>,
 }
 
 impl Session {
     pub(super) fn funding_images(
         &self,
-        strand: Strand,
+        chain: &Ledger,
     ) -> impl Iterator<Item = crate::crypto::curve::Compressed> + '_ {
+        let strand = chain.strand();
+        let leg = if self.initiator {
+            self.offer.first
+        } else {
+            self.offer.second
+        };
+        let active = leg.strand == strand
+            && self.offer.anchor(strand) == chain.period_anchor()
+            && check_swap_window(chain.next_height(), leg.refund_at).is_ok();
         self.funding
             .iter()
-            .filter(move |tx| tx.strand() == strand)
+            .filter(move |tx| active && tx.strand() == strand)
             .flat_map(Transaction::images)
     }
 
@@ -215,11 +253,7 @@ impl Session {
     }
 
     pub fn storage_bound(&self) -> usize {
-        1024 + self
-            .funding
-            .iter()
-            .map(|tx| tx.bytes().len() * 3)
-            .sum::<usize>()
+        1024 + self.funding.as_ref().map_or(0, |tx| tx.bytes().len() * 3)
     }
 
     pub fn save(&self, out: &mut Vec<u8>) {
@@ -230,36 +264,10 @@ impl Session {
         } else {
             0u8.encode(out);
         }
-        // Keep the existing wire format for saved funding variants.
-        (self.funding.len() as u8).encode(out);
-        for funding in &self.funding {
+        u8::from(self.funding.is_some()).encode(out);
+        if let Some(funding) = &self.funding {
             funding.encode(out);
         }
-    }
-
-    fn same_fee(saved: &Transaction, scale: DecimalScale, fee: u64) -> Result<bool> {
-        let coarser = saved.scale().max(scale);
-        Ok(saved.scale().value_at(saved.fee(), coarser)? == scale.value_at(fee, coarser)?)
-    }
-
-    fn remember(&mut self, tx: Transaction) -> Result<()> {
-        require(
-            self.funding.iter().all(|saved| {
-                saved.expiry_boundary() != tx.expiry_boundary() || saved.scale() != tx.scale()
-            }),
-            "duplicate swap funding period and scale",
-        )?;
-        if let Some(saved) = self.funding.first() {
-            require(
-                Self::same_fee(saved, tx.scale(), tx.fee())? && saved.images().eq(tx.images()),
-                "prepared swap fee or inputs changed",
-            )?;
-        }
-        // A period boundary changes the proof even if the scale stays fixed.
-        // Keep both versions recognizable after a restart or reorg.
-        require(self.funding.len() < 2, "too many prepared funding variants")?;
-        self.funding.push(tx);
-        Ok(())
     }
 
     pub fn load(input: &mut Reader<'_>, address: Address) -> Result<Self> {
@@ -281,18 +289,33 @@ impl Session {
             }
             _ => return Err(Error("invalid wallet swap state")),
         };
-        let count = u8::decode(input)?;
-        require(count <= 2, "invalid funding state")?;
-        let mut session = Self {
+        let funding = match u8::decode(input)? {
+            0 => None,
+            1 => {
+                let tx = Transaction::decode(input)?;
+                let leg = if initiator { offer.first } else { offer.second };
+                let terms = leg.terms(offer.condition);
+                require(
+                    tx.strand() == leg.strand
+                        && tx.scale() == leg.scale
+                        && tx.period_anchor() == offer.anchor(leg.strand)
+                        && tx.expiry_boundary() == previous_period(leg.refund_at)
+                        && tx
+                            .outputs()
+                            .iter()
+                            .any(|output| output.terms() == Some(terms)),
+                    "wrong saved swap funding",
+                )?;
+                Some(tx)
+            }
+            _ => return Err(Error("invalid funding state")),
+        };
+        Ok(Self {
             offer,
             initiator,
             secret,
-            funding: Vec::new(),
-        };
-        for _ in 0..count {
-            session.remember(Transaction::decode(input)?)?;
-        }
-        Ok(session)
+            funding,
+        })
     }
 
     /// Rescan both strands. A reorganization can remove a transaction but it
@@ -300,14 +323,16 @@ impl Session {
     fn observe(&self, wallet: &Wallet, chain: &Ledger, leg: Leg, own: bool) -> Result<Observed> {
         let role = if own { Role::Refund } else { Role::Claim };
         let terms = leg.terms(self.offer.condition);
-        let funding_ids: Vec<_> = self.funding.iter().map(Transaction::id).collect();
+        let anchor = self.offer.anchor(leg.strand);
+        let funding_id = self.funding.as_ref().map(Transaction::id);
         let mut found = None;
         for (id, output) in chain.outputs() {
             if output.terms() != Some(terms)
+                || chain.anchor_at(id.height) != Some(anchor)
                 || (own
                     && chain
                         .swap_funding(id)
-                        .is_none_or(|tx| !funding_ids.contains(&tx)))
+                        .is_none_or(|tx| Some(tx) != funding_id))
             {
                 continue;
             }
@@ -322,9 +347,11 @@ impl Session {
             }
         }
         let Some(id) = found else {
-            let state = if check_swap_window(chain.next_height(), leg.refund_at).is_err() {
+            let state = if chain.period_anchor() != anchor
+                || check_swap_window(chain.next_height(), leg.refund_at).is_err()
+            {
                 State::Expired
-            } else if own && !self.funding.is_empty() {
+            } else if own && self.funding.is_some() {
                 State::Pending
             } else {
                 State::Missing
@@ -387,6 +414,7 @@ impl Wallet {
             counterparty,
             first: give,
             second: receive,
+            anchors: [first.period_anchor(), second.period_anchor()],
             condition: condition(&secret),
         };
         offer.check()?;
@@ -395,7 +423,7 @@ impl Wallet {
             offer,
             initiator: true,
             secret: Some(secret),
-            funding: Vec::new(),
+            funding: None,
         })?;
         Ok(offer)
     }
@@ -411,11 +439,15 @@ impl Wallet {
             offer,
             initiator: false,
             secret: None,
-            funding: Vec::new(),
+            funding: None,
         })
     }
 
     fn register(&mut self, session: Session) -> Result<()> {
+        require(
+            self.sessions.len() < super::vault::MAX_SESSIONS,
+            "too many saved swaps",
+        )?;
         require(
             !self
                 .sessions
@@ -469,17 +501,10 @@ impl Wallet {
         };
         // A restart or a dropped broadcast must never fund the same swap
         // twice. While still valid, return the exact signed transaction.
-        for saved in &session.funding {
-            require(
-                Session::same_fee(saved, chain.next_scale(), fee)?,
-                "different fee on a prepared swap",
-            )?;
-            if saved.scale() == chain.next_scale()
-                && saved.expiry_boundary() == previous_period(chain.next_height())
-            {
-                chain.validate_transaction(saved)?;
-                return Ok(saved.clone());
-            }
+        if let Some(saved) = &session.funding {
+            require(saved.fee() == fee, "different fee on a prepared swap")?;
+            chain.validate_transaction(saved)?;
+            return Ok(saved.clone());
         }
         let payment = Payment {
             recipient,
@@ -490,7 +515,7 @@ impl Wallet {
         self.sessions
             .get_mut(&id)
             .ok_or(Error("unknown swap"))?
-            .remember(tx.clone())?;
+            .funding = Some(tx.clone());
         Ok(tx)
     }
 
@@ -587,7 +612,94 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{FIRST_PAYMENT_INDEX, HISTORY_LIMIT, RETAIN, SPEND_AGE, expiry};
+    use crate::protocol::{FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, RETAIN, SPEND_AGE, expiry};
+
+    #[test]
+    fn repeated_display_deadline_resolves_in_the_funding_period() -> Result<()> {
+        let number = RETAIN + 100;
+        assert_eq!(Leg::deadline(RETAIN + 1, number)?, RETAIN + 100);
+        assert_eq!(Leg::deadline(LOOP_START + 1, number)?, LOOP_START + 100);
+        assert_eq!(
+            Leg::deadline(MAX_HEIGHT - RETAIN + 1, 100)?,
+            MAX_HEIGHT - RETAIN + 100
+        );
+        for invalid in [0, 100, RETAIN + 1, HISTORY_LIMIT, HISTORY_LIMIT + 1] {
+            assert!(Leg::deadline(LOOP_START + 1, invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offer_and_saved_session_require_both_original_anchors() -> Result<()> {
+        let a = Ledger::new(Strand::new(0)?);
+        let b = Ledger::new(Strand::new(1)?);
+        let mut alice = Wallet::new();
+        let mut bob = Wallet::new();
+        let give = Leg {
+            strand: a.strand(),
+            scale: a.next_scale(),
+            amount: 10,
+            refund_at: Leg::refund_height(&a, 100)?,
+        };
+        let receive = Leg {
+            strand: b.strand(),
+            refund_at: Leg::refund_height(&b, 60)?,
+            ..give
+        };
+        let offer = alice.offer_swap(bob.address(), give, receive, &a, &b)?;
+        let wire = offer.bytes();
+        let decoded = Offer::from_bytes(&wire)?;
+        assert_eq!(decoded.id(), offer.id());
+        for index in 0..2 {
+            let mut stale = decoded;
+            stale.anchors[index][0] ^= 1;
+            assert_ne!(stale.id(), offer.id());
+            assert!(bob.accept_swap(stale, &a, &b).is_err());
+            let mut saved = Vec::new();
+            let session = Session {
+                offer: stale,
+                initiator: false,
+                secret: None,
+                funding: None,
+            };
+            session.save(&mut saved);
+            let loaded = Session::load(&mut Reader::new(&saved), bob.address())?;
+            assert_eq!(loaded.id(), stale.id());
+            assert!(loaded.offer.funding_windows(&a, &b).is_err());
+            let (chain, leg) = if index == 0 {
+                (&a, give)
+            } else {
+                (&b, receive)
+            };
+            assert_eq!(
+                loaded.observe(&bob, chain, leg, index == 1)?.state,
+                State::Expired
+            );
+        }
+        bob.accept_swap(decoded, &a, &b)?;
+        // A full vault must reject the next offer before mutating memory.
+        let limit = crate::wallet::vault::MAX_SESSIONS;
+        for i in 1..limit {
+            let mut placeholder = decoded;
+            for (byte, mask) in placeholder.condition.iter_mut().zip(i.to_le_bytes()) {
+                *byte ^= mask;
+            }
+            let session = Session {
+                offer: placeholder,
+                initiator: false,
+                secret: None,
+                funding: None,
+            };
+            bob.sessions.insert(session.id(), session);
+        }
+        let next = alice.offer_swap(bob.address(), give, receive, &a, &b)?;
+        assert_eq!(
+            bob.accept_swap(next, &a, &b),
+            Err(Error("too many saved swaps"))
+        );
+        assert_eq!(bob.sessions.len(), limit);
+        Ok(())
+    }
 
     #[test]
     fn both_strands_need_time_to_refund_before_their_own_rollover() -> Result<()> {
@@ -607,6 +719,7 @@ mod tests {
             counterparty: Wallet::new().address(),
             first,
             second,
+            anchors: [[2; 32], [3; 32]],
             condition: [1; 32],
         };
         let short = SPEND_AGE + SWAP_MARGIN;
@@ -663,6 +776,9 @@ mod tests {
             "0.0001 XAD"
         );
         assert!(Leg::from_bytes(&wire[1..]).is_err());
+        let mut unanchored = wire;
+        unanchored[0] = 0x74;
+        assert!(Leg::from_bytes(&unanchored).is_err());
         Ok(())
     }
 }

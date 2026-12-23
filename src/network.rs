@@ -1,6 +1,6 @@
 //! An isolated development network. Peers have separate state and exchange
 //! canonical wire bytes. There are no public network endpoints or background
-//! workers. The caller drives the monotonic relay clock and synchronization.
+//! workers. The caller drives the cyclic relay clock and synchronization.
 mod templates;
 use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode};
@@ -13,6 +13,8 @@ use crate::ticket::{RandomX, Solution, VerifyWork};
 use crate::transaction::{FundingProof, Transaction};
 use crate::{Error, Result, require};
 use std::collections::{BTreeMap, VecDeque};
+
+pub(crate) const CYCLE_MS: u64 = INTERVAL_MS * (1 << 24);
 
 #[derive(Default)]
 pub struct Network {
@@ -190,10 +192,17 @@ impl Network {
     }
 
     pub fn tick(&mut self, elapsed_ms: u64) -> Result<()> {
-        let target = self
-            .clock
-            .checked_add(elapsed_ms)
-            .ok_or(Error("relay clock overflow"))?;
+        // Round numbers and all local deadlines share this bounded clock.
+        let total = u128::from(self.clock) + u128::from(elapsed_ms);
+        let target = (total % u128::from(CYCLE_MS)) as u64;
+        if total >= u128::from(CYCLE_MS) {
+            let passed = (total - u128::from(target)).min(u128::from(u64::MAX)) as u64;
+            for node in self.nodes.values_mut() {
+                node.rebase_clock(passed);
+            }
+            self.advance_relay(0);
+            self.exchange_templates(0)?;
+        }
         // Drive ordinary time advances at each window boundary. Bound the
         // work of a single huge clock jump instead of replaying idle years.
         let end = target / INTERVAL_MS;
@@ -317,7 +326,8 @@ impl Network {
     pub fn refill(&mut self, local: Peer, strand: Strand, height: u64) -> Result<()> {
         let chain = self.node(local)?.ledger(strand);
         require(
-            height > chain.height().saturating_sub(chain.slave_window()),
+            crate::protocol::distance(height, chain.height())
+                .is_some_and(|age| age < chain.slave_window()),
             "outside slave window",
         )?;
         let master = chain
@@ -403,7 +413,7 @@ impl Network {
         )?;
         for strand in Strand::all() {
             let i = strand.index();
-            if fork.heights[i] > fork.ancestors[i] {
+            if fork.heights[i] != fork.ancestors[i] {
                 require(
                     theirs.ledger(strand).block_id(fork.heights[i])
                         == Some(next.ledger(strand).tip()),
@@ -418,4 +428,18 @@ impl Network {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn relay_clock_wraps_even_for_large_jumps() -> Result<()> {
+    let cycle = INTERVAL_MS * (1 << 24);
+    let mut network = Network {
+        clock: cycle - 1,
+        ..Network::default()
+    };
+    network.tick(2)?;
+    assert_eq!(network.clock, 1);
+    network.tick(u64::MAX)?;
+    assert_eq!(network.clock, ((1u128 << 64) % u128::from(cycle)) as u64);
+    Ok(())
 }

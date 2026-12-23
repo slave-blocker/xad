@@ -46,10 +46,26 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     assert!(wallet.prove_exclusion(node.ledger(strand), source).is_err());
     let bound = |chain: &Ledger| SaleBound::with_bodies(chain, Some(2), 1, None).unwrap();
     let before = bound(node.ledger(strand));
+    let live = node.ledger(strand).audit_live_supply().unwrap();
+    assert_eq!(live.current, 61 * crate::protocol::INITIAL_SUBSIDY);
+    assert_eq!(live.imported, 0);
+    let replay = node.ledger(strand).replay().unwrap();
+    assert_eq!(replay.audit_live_supply(61).unwrap(), live);
+    assert!(replay.audit_live_supply(62).is_err());
+    assert!(replay.verify_with([0; 32], 8000, &mut Work).is_err());
+    assert!(
+        crate::ledger::LiveSupply::from_masters(
+            Strand::new(1).unwrap(),
+            61,
+            node.ledger(strand).masters()
+        )
+        .is_err()
+    );
     let full = wallet.scan_report(node.ledger(strand)).unwrap();
     assert_eq!(full.warning, None);
     assert_eq!(full.ordinary_spends[&61], 16);
     node.set_slave_window(strand, 0).unwrap();
+    assert_eq!(node.ledger(strand).audit_live_supply().unwrap(), live);
     let compact = wallet.scan_report(node.ledger(strand)).unwrap();
     assert_eq!(compact.pruned_masters, 1);
     assert_eq!(compact.ordinary_spends, full.ordinary_spends);
@@ -59,6 +75,7 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     let mut bytes = vec![];
     let pins = node.snapshot(&mut bytes).unwrap();
     let clean = Node::restore_with(&mut bytes.as_slice(), &pins, &mut Work, 8000).unwrap();
+    assert_eq!(clean.ledger(strand).audit_live_supply().unwrap(), live);
     assert!(
         wallet
             .prove_exclusion(clean.ledger(strand), source)
@@ -130,6 +147,23 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     assert_eq!(
         Node::restore_with(&mut snapshot.as_slice(), &pins, &mut Work, 8000).err(),
         Some(Error("source is a possible signer"))
+    );
+}
+
+#[test]
+fn retained_frames_follow_chain_order_across_wrap() {
+    use crate::protocol::{LOOP_START, MAX_HEIGHT};
+    let mut trail = Trail::default();
+    for h in [MAX_HEIGHT - 1, MAX_HEIGHT, LOOP_START + 1, LOOP_START + 2] {
+        trail.frames.push_back(Arc::new(reward(h, 1)));
+        assert_eq!(frame_at(&trail.frames, h).unwrap().height, h);
+    }
+    assert!(frame_at(&trail.frames, LOOP_START).is_none());
+    trail.expire(LOOP_START);
+    assert!(frame_at(&trail.frames, MAX_HEIGHT).is_none());
+    assert_eq!(
+        frame_at(&trail.frames, LOOP_START + 1).unwrap().height,
+        LOOP_START + 1
     );
 }
 

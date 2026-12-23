@@ -15,7 +15,7 @@ use crate::ledger::Ledger;
 use crate::output::{Output, Role};
 use crate::protocol::{
     FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN, REWARD_AGE, SPEND_AGE, coinbase_outputs,
-    previous_period, subsidy,
+    linear_height, previous_period, subsidy,
 };
 use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
@@ -49,6 +49,17 @@ fn migration(master: &SignedMaster) -> u128 {
         .deductions()
         .find(|&(source, _)| source == boundary)
         .map_or(0, |(_, amount)| u128::from(amount))
+}
+
+// Balances are queried by physical label. After a wrap the older pool
+// has a numerically larger label than the current tip.
+fn receipt_pool(height: u64, tip: u64) -> u64 {
+    let start = previous_period(height);
+    if start == previous_period(tip) {
+        tip
+    } else {
+        start + RETAIN
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -185,8 +196,8 @@ impl Observations {
         if let Some(at) = spent {
             self.changes.entry(at).or_default().migrated += u128::from(adjusted);
         } else {
-            let pool = previous_period(height).saturating_add(RETAIN);
-            *self.live.entry(pool.min(chain.height())).or_default() += u128::from(adjusted);
+            let pool = receipt_pool(height, chain.height());
+            *self.live.entry(pool).or_default() += u128::from(adjusted);
         }
         Ok(None)
     }
@@ -261,7 +272,10 @@ impl Observations {
     // Walk back from the tip, undoing each public migration and the subset
     // of spends we saw. Add other miners' rewards as they become immature.
     fn check_older_rewards(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
-        let boundary = previous_period(chain.height());
+        let Some(start) = super::older_period(chain.first_height(), chain.height()) else {
+            return Ok(None);
+        };
+        let boundary = start + RETAIN;
         let Some(balance) = chain.pool_balance(boundary) else {
             // Genesis or a pool already discarded at the cutoff.
             return Ok(None);
@@ -269,9 +283,14 @@ impl Observations {
         let mut available = u128::from(balance);
         let mut required = self.live.get(&boundary).copied().unwrap_or_default();
         let mut reward_height = boundary;
-        for master in chain.masters().rev().take_while(|m| m.height() > boundary) {
+        let current = previous_period(chain.height());
+        for master in chain
+            .masters()
+            .rev()
+            .take_while(|m| previous_period(m.height()) == current)
+        {
             let height = master.height();
-            while reward_height > height.saturating_sub(REWARD_AGE) {
+            while linear_height(reward_height, height) > height.saturating_sub(REWARD_AGE) {
                 // There is exactly one reward output this far past bootstrap.
                 let own = self
                     .changes
@@ -375,5 +394,20 @@ impl Period {
         // balance at this height. Later subsidies cannot fund it retroactively.
         self.unseen.push(credit - required as u64);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{LOOP_START, MAX_HEIGHT};
+
+    #[test]
+    fn wrapped_receipts_stay_in_their_physical_pool() {
+        let tip = LOOP_START + 22;
+        assert_eq!(receipt_pool(MAX_HEIGHT - 30, tip), MAX_HEIGHT);
+        assert_eq!(receipt_pool(LOOP_START - 30, tip), LOOP_START);
+        assert_eq!(receipt_pool(LOOP_START + 1, tip), tip);
+        assert_eq!(receipt_pool(MAX_HEIGHT - 1, MAX_HEIGHT), MAX_HEIGHT);
     }
 }

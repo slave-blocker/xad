@@ -1,8 +1,8 @@
 //! Wallet-only ring selection. A local node supplies the strand's ordered
 //! output index. Never disclose the real input to a remote sampler.
 use crate::protocol::{
-    OutputId, REWARD_AGE, References, SPEND_AGE, TARGET_SECONDS, monthly_rings, previous_period,
-    validate_references,
+    OutputId, REWARD_AGE, References, SPEND_AGE, TARGET_SECONDS, linear_height, monthly_rings,
+    previous_period, validate_references,
 };
 use crate::{Error, RING_SIZE, Result, require};
 use rand::{Rng, seq::SliceRandom};
@@ -164,25 +164,53 @@ fn sane(index: &[OutputId], rings: &[References]) -> bool {
     median >= index.len() * 6 / 10
 }
 
+// Ledger outputs arrive in chronological order. Within a single physical
+// period their ordinary OutputId order is still the correct wire order.
+fn position(id: OutputId, at: u64) -> (u64, u32) {
+    (linear_height(id.height, at), id.index)
+}
+
+pub(crate) fn index_position(index: &[OutputId], id: OutputId, at: u64) -> usize {
+    let target = position(id, at);
+    index.partition_point(|&item| position(item, at) < target)
+}
+
 pub fn rings(
     index: &[OutputId],
     inputs: &[OutputId],
     at: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Vec<References>> {
+    let first = *inputs.first().ok_or(Error("missing input"))?;
+    let oldest = index.first().ok_or(Error("empty output index"))?;
+    let old_period = previous_period(oldest.height);
+    let current = previous_period(at);
     require(
-        index.windows(2).all(|w| w[0] < w[1]),
-        "invalid output order",
-    )?;
-    require(
-        index.first().is_some_and(|id| id.height > 0)
-            && index.last().is_some_and(|id| id.height < at),
+        oldest.height > 0
+            && index
+                .last()
+                .is_some_and(|id| linear_height(id.height, at) < at),
         "invalid index height",
     )?;
-    let first = inputs.first().ok_or(Error("missing input"))?;
+    // At a repeated label the ledger can contain one of two preceding
+    // periods. Never merge them, even if their linear coordinates agree.
+    require(
+        index.windows(2).all(|w| {
+            let period = previous_period(w[1].height);
+            (period == old_period || period == current) && position(w[0], at) < position(w[1], at)
+        }),
+        "invalid output order",
+    )?;
     let boundary = previous_period(first.height);
-    let start = index.partition_point(|id| id.height <= boundary);
-    let end = index.partition_point(|id| previous_period(id.height) <= boundary);
+    let start = index_position(
+        index,
+        OutputId {
+            height: boundary + 1,
+            index: 0,
+        },
+        at,
+    );
+    let end = start + index[start..].partition_point(|id| previous_period(id.height) == boundary);
     let index = &index[start..end];
     require(
         inputs
@@ -227,7 +255,8 @@ pub fn rings(
 mod tests {
     use super::*;
     use crate::protocol::{
-        BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, HISTORY_LIMIT, RETAIN, validate_transaction_rings,
+        BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, RETAIN,
+        advance, next_height, validate_transaction_rings,
     };
     use rand_core::OsRng;
 
@@ -247,7 +276,7 @@ mod tests {
 
     #[test]
     fn monthly_rule_uses_the_source_period_and_first_mature_reward() {
-        for start in [0, RETAIN, HISTORY_LIMIT, 1000 * RETAIN] {
+        for start in [0, RETAIN, HISTORY_LIMIT, MAX_HEIGHT - RETAIN] {
             let ring = months(start);
             let at = ring.last().unwrap().height + REWARD_AGE;
             let same_month = startup(start);
@@ -257,9 +286,29 @@ mod tests {
             assert!(has_ring(ring.into_iter(), start, at));
             assert_eq!(rings(&ring, &[ring[2]], at, &mut OsRng).unwrap(), [ring]);
             assert!(validate_references(&ring, at - 1).is_err());
-            validate_references(&ring, start + HISTORY_LIMIT).unwrap();
-            assert!(validate_references(&ring, start + HISTORY_LIMIT + 1).is_err());
+            let last = advance(start, HISTORY_LIMIT).unwrap();
+            validate_references(&ring, last).unwrap();
+            assert!(validate_references(&ring, next_height(last)).is_err());
         }
+    }
+
+    #[test]
+    fn wrapped_index_keeps_exact_ids_and_restarts_gamma() {
+        let old = months(MAX_HEIGHT - RETAIN);
+        let earlier = months(LOOP_START - RETAIN);
+        let current = startup(LOOP_START);
+        let at = LOOP_START + 1 + SPEND_AGE;
+        let index = [old, current].concat();
+        assert_eq!(index_position(&index, current[0], at), RING_SIZE);
+        assert_eq!(
+            rings(&index, &[current[0]], at, &mut OsRng).unwrap(),
+            [current]
+        );
+        assert_eq!(rings(&index, &[old[3]], at, &mut OsRng).unwrap(), [old]);
+        assert!(rings(&index, &[earlier[3]], at, &mut OsRng).is_err());
+        let mut mixed = index;
+        mixed[3] = earlier[3];
+        assert!(rings(&mixed, &[current[0]], at, &mut OsRng).is_err());
     }
 
     #[test]

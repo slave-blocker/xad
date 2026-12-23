@@ -3,7 +3,7 @@
 //! separately from the per-ring check, using a fresh graph for each scan.
 use super::matching::Funding;
 use crate::ledger::FundingPayment;
-use crate::protocol::OutputId;
+use crate::protocol::{OutputId, previous_period};
 use crate::transaction::BATCH_SIZE;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -29,8 +29,11 @@ fn current_rings(
     tx: FundingPayment<'_>,
 ) -> impl Iterator<Item = impl Iterator<Item = OutputId> + '_> {
     let boundary = tx.boundary;
-    tx.sources()
-        .map(move |ring| ring.iter().copied().filter(move |id| id.height > boundary))
+    tx.sources().map(move |ring| {
+        ring.iter()
+            .copied()
+            .filter(move |id| previous_period(id.height) == boundary)
+    })
 }
 
 impl Sources {

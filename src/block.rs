@@ -27,7 +27,7 @@ pub(crate) const BATCH_BLOCK_FLOOR: usize = BATCH_SIZE * 32 * 1024;
 const _: () = assert!(BATCH_BLOCK_FLOOR <= MAX_BLOCK_BYTES);
 const MAX_SLAVES: usize = 2048;
 const MINER_SLAVE: u16 = 1 << 15;
-const MASTER_FORMAT: u8 = 0x70;
+const MASTER_FORMAT: u8 = 0x78;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
@@ -71,7 +71,7 @@ impl Slave {
 
 impl Encode for Slave {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.height.encode(out);
+        crate::protocol::write_position(self.height, out);
         if let Some(tx) = self.coinbase() {
             (MINER_SLAVE | 1).encode(out);
             0u16.encode(out);
@@ -89,7 +89,7 @@ impl Encode for Slave {
 impl Decode for Slave {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let start = input.remaining();
-        let height = u64::decode(input)?;
+        let height = crate::protocol::read_position(input)?;
         let tag = u16::decode(input)?;
         let count = usize::from(tag & !MINER_SLAVE);
         require(u16::decode(input)? == 0, "nonzero reserved slave field")?;
@@ -133,9 +133,13 @@ struct Summary {
 impl Summary {
     // A batch is always larger than a normal slave. The authenticated body
     // must contain exactly one group with 64 independent authorizations.
+    fn is_batch(&self) -> bool {
+        self.payments == 1 && self.images.len() == BATCH_SIZE
+    }
+
     fn signed_payments(&self) -> Result<usize> {
         let groups = usize::from(self.payments);
-        if groups == 1 && self.images.len() == BATCH_SIZE {
+        if self.is_batch() {
             return Ok(BATCH_SIZE);
         }
         require(
@@ -190,7 +194,14 @@ impl Master {
             last.images.is_empty() && last.payments == 0,
             "wrong coinbase position",
         )?;
-        require(self.height > 0, "unexpected genesis master")?;
+        require(
+            (1..=crate::protocol::MAX_HEIGHT).contains(&self.height),
+            "invalid master position",
+        )?;
+        require(
+            self.timestamp < crate::difficulty::CLOCK,
+            "invalid master time",
+        )?;
         let count = payments
             .iter()
             .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
@@ -216,7 +227,7 @@ impl Encode for Master {
         // Bit 5 requires a single coinbase and signed payment counts. Bit 6 selects expiry pools. Bit 7 selects a parent proof.
         (MASTER_FORMAT | self.strand.index() as u8 | (u8::from(self.merged.is_some()) << 7))
             .encode(out);
-        self.height.encode(out);
+        crate::protocol::write_position(self.height, out);
         self.timestamp.encode(out);
         self.ticket.encode(out);
         if let Some(parent) = &self.merged {
@@ -234,7 +245,7 @@ impl Decode for Master {
         require(tag & 0x78 == MASTER_FORMAT, "unsupported master format")?;
         let master = Self {
             strand: Strand::new(tag & 7)?,
-            height: u64::decode(input)?,
+            height: crate::protocol::read_position(input)?,
             timestamp: u64::decode(input)?,
             ticket: Ticket::decode(input)?,
             merged: if tag & 0x80 != 0 {
@@ -293,6 +304,9 @@ impl SignedMaster {
     pub fn height(&self) -> u64 {
         self.master.height
     }
+    pub fn number(&self) -> u64 {
+        crate::protocol::block_number(self.height())
+    }
     pub fn timestamp(&self) -> u64 {
         self.master.timestamp
     }
@@ -315,9 +329,7 @@ impl SignedMaster {
 
     pub(crate) fn weight_limit(&self, standard: usize) -> usize {
         match self.master.slaves.as_slice() {
-            [group, _] if group.payments == 1 && group.images.len() == BATCH_SIZE => {
-                standard.max(BATCH_BLOCK_FLOOR)
-            }
+            [group, _] if group.is_batch() => standard.max(BATCH_BLOCK_FLOOR),
             _ => standard,
         }
     }
@@ -328,6 +340,10 @@ impl SignedMaster {
             .iter()
             .map(|s| usize::from(s.payments))
             .sum()
+    }
+
+    pub(crate) fn renewal_batches(&self) -> usize {
+        self.master.slaves.iter().filter(|s| s.is_batch()).count()
     }
 
     pub fn slave_hash(&self, index: usize) -> Option<Hash> {
@@ -460,6 +476,9 @@ impl Block {
     pub fn height(&self) -> u64 {
         self.signed.height()
     }
+    pub fn number(&self) -> u64 {
+        crate::protocol::block_number(self.height())
+    }
     pub fn timestamp(&self) -> u64 {
         self.signed.timestamp()
     }
@@ -531,7 +550,7 @@ impl Block {
         let master = Master {
             strand,
             height: packing.height,
-            timestamp,
+            timestamp: timestamp % crate::difficulty::CLOCK,
             ticket: solution.ticket().clone(),
             merged: solution.merged.clone(),
             reward,

@@ -51,7 +51,7 @@ impl Coinbase {
 impl Encode for Coinbase {
     fn encode(&self, out: &mut Vec<u8>) {
         self.strand.encode(out);
-        self.height.encode(out);
+        crate::protocol::write_position(self.height, out);
         self.amount.encode(out);
         (self.outputs.len() as u8).encode(out);
         for output in &self.outputs {
@@ -63,7 +63,7 @@ impl Encode for Coinbase {
 impl Decode for Coinbase {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let strand = Strand::decode(input)?;
-        let height = u64::decode(input)?;
+        let height = crate::protocol::read_position(input)?;
         let amount = u64::decode(input)?;
         let count = usize::from(u8::decode(input)?);
         require(

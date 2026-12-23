@@ -134,15 +134,14 @@ impl Graph<'_> {
         if height == self.candidate.height {
             return Some(self.candidate);
         }
-        let offset = height.checked_sub(self.previous.front()?.height)?;
-        self.previous
-            .get(offset as usize)
-            .map(Arc::as_ref)
-            .filter(|f| f.height == height)
+        super::frame_at(self.previous, height)
     }
 
     pub fn includes(&self, height: u64) -> bool {
         self.frame(height).is_some()
+            || (height == crate::protocol::LOOP_START
+                && previous_period(self.candidate.height) == height
+                && self.frame(crate::protocol::MAX_HEIGHT).is_some())
     }
 
     fn payment(&self, source: Origin) -> Payment<'_> {
@@ -178,14 +177,14 @@ impl Graph<'_> {
             let mut old_max = 0;
             let mut new_max = 0;
             for id in self.choices(Input { payment, index }) {
-                if id.height <= boundary && !self.includes(boundary) {
+                if previous_period(id.height) != boundary && !self.includes(boundary) {
                     old_max = tx.moved();
                     continue;
                 }
                 let Some((_, high)) = self.source(id) else {
                     continue;
                 };
-                if id.height <= boundary {
+                if previous_period(id.height) != boundary {
                     old_max = old_max.max(self.scale.ratio().divide(high).0);
                 } else {
                     new_max = new_max.max(high);
@@ -204,7 +203,7 @@ impl Graph<'_> {
         let moved = self.payment(input.payment).moved();
         let (prior, current) = self.minimum_contribution(input);
         self.choices(input).filter(move |&id| {
-            if id.height > boundary {
+            if previous_period(id.height) == boundary {
                 return prior == 0
                     && (current == 0 || self.source(id).is_some_and(|(_, high)| high >= current));
             }
@@ -247,7 +246,7 @@ impl Graph<'_> {
     fn offers(&self, input: Input, older: bool) -> impl Iterator<Item = (Origin, u64)> + '_ {
         let boundary = previous_period(input.payment.height);
         self.choices(input)
-            .filter(move |id| (id.height <= boundary) == older)
+            .filter(move |id| (previous_period(id.height) != boundary) == older)
             .filter_map(|id| self.source(id))
     }
 
@@ -285,7 +284,7 @@ impl Graph<'_> {
         let minimum = self
             .choices(input)
             .map(|id| {
-                if id.height <= boundary {
+                if previous_period(id.height) != boundary {
                     0
                 } else {
                     self.minimum(id)
@@ -325,7 +324,7 @@ impl Graph<'_> {
                 index,
             };
             for id in self.choices(input) {
-                if id.height <= boundary {
+                if previous_period(id.height) != boundary {
                     older_slots.insert(id);
                     if !self.includes(boundary) {
                         continue;
@@ -351,7 +350,7 @@ impl Graph<'_> {
             let remaining = total.positions;
             let totals = total.possible();
             require(selectable <= remaining, "too many distinct payment outputs")?;
-            if source.height <= boundary {
+            if previous_period(source.height) != boundary {
                 prior.as_mut().expect("older source included").include(
                     selectable,
                     remaining,
@@ -377,7 +376,7 @@ impl Graph<'_> {
                 id.eligible(input.payment.height),
                 "ineligible payment trail source",
             )?;
-            if id.height <= boundary && !self.includes(boundary) {
+            if previous_period(id.height) != boundary && !self.includes(boundary) {
                 prior.push(Term::older(0, moved));
                 continue;
             }
@@ -387,7 +386,7 @@ impl Graph<'_> {
             let group = self.total(origin);
             let one = group.single(self.receipts.get(&id).copied());
             for &Span { low, high } in one.possible() {
-                if id.height > boundary {
+                if previous_period(id.height) == boundary {
                     here.push(Term::current(low, high));
                     least = least.min(low);
                 } else {

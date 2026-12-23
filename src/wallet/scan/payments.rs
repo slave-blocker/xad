@@ -149,7 +149,7 @@ impl Observations {
         let limits: Vec<_> = tx
             .sources()
             .map(|ring| {
-                let old = ring.partition_point(|id| id.height <= boundary);
+                let old = ring.partition_point(|id| previous_period(id.height) != boundary);
                 let maximum = ring[old..].iter().map(|&id| ceiling(id)).max().unwrap_or(0);
                 (maximum, old != 0)
             })
@@ -181,7 +181,9 @@ impl Observations {
             let choices = ring
                 .iter()
                 .copied()
-                .filter(|&id| id.height > boundary && u128::from(ceiling(id)) >= minimum)
+                .filter(|&id| {
+                    previous_period(id.height) == boundary && u128::from(ceiling(id)) >= minimum
+                })
                 .collect();
             if !period.funding.include(choices) {
                 return warning(
@@ -229,7 +231,7 @@ impl Observations {
             older.add_ring(
                 ring.iter()
                     .copied()
-                    .filter(|id| id.height <= boundary)
+                    .filter(|id| previous_period(id.height) != boundary)
                     .map(|id| {
                         (
                             id,

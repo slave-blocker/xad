@@ -104,7 +104,7 @@ impl Console {
             let time = now()?;
             let block = self.network.assemble(local, solution, time, miner)?;
             let strand = block.strand().index();
-            let height = block.height();
+            let height = block.number();
             self.network.node_mut(local)?.accept(block, engine, time)?;
             println!("XAD {strand} {height}");
         } else {

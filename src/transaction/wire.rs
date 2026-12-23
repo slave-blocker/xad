@@ -1,4 +1,4 @@
-//! Canonical v7 statements, embedded conservation evidence and authorizations.
+//! Canonical v8 statements, embedded conservation evidence and authorizations.
 //! Amount balance uniquely determines the last pseudo-output. Reconstruct
 //! it before checking any signature, including for a completed batch.
 use super::*;
@@ -125,6 +125,12 @@ impl Decode for Transaction {
         let fee = u64::decode(input)?;
         let scale = DecimalScale::decode(input)?;
         let boundary = u64::decode(input)?;
+        require(
+            boundary < crate::protocol::MAX_HEIGHT
+                && boundary.is_multiple_of(crate::protocol::RETAIN),
+            "invalid payment period",
+        )?;
+        let anchor = input.array()?;
         let count = usize::from(u8::decode(input)?);
         let batch = count == BATCH_SIZE;
         require(
@@ -186,6 +192,7 @@ impl Decode for Transaction {
                 inputs,
                 outputs,
                 boundary,
+                anchor,
                 proofs,
             },
             projection,
@@ -203,6 +210,7 @@ impl Encode for Core {
         self.fee.encode(out);
         self.scale.encode(out);
         self.boundary.encode(out);
+        self.anchor.encode(out);
         (self.inputs.len() as u8).encode(out);
         for (i, input) in self.inputs.iter().enumerate() {
             input.write(out, i + 1 == self.inputs.len());

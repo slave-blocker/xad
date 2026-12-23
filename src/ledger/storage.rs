@@ -12,8 +12,8 @@ use crate::{Error, Hash, Result, require};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"XADDEV07";
-const LOCAL_MAGIC: &[u8; 8] = b"XADLOC07";
+const MAGIC: &[u8; 8] = b"XADDEV08";
+const LOCAL_MAGIC: &[u8; 8] = b"XADLOC08";
 const COMPACT: u64 = 1 << 63;
 const MAX_MANIFEST: u64 = (4 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
 // An ordinary local manifest starts with a window no greater than HISTORY_LIMIT.

@@ -103,8 +103,7 @@ impl Trail {
         };
         let scale = pools.scale(next_height);
         for frame in self.frames.iter().rev() {
-            let age = next_height
-                .checked_sub(frame.height)
+            let age = crate::protocol::distance(frame.height, next_height)
                 .ok_or(Error("spend pool order"))?;
             if age >= REWARD_AGE {
                 break;
@@ -116,7 +115,7 @@ impl Trail {
             } else {
                 0
             };
-            let remaining = if frame.height <= boundary {
+            let remaining = if previous_period(frame.height) != boundary {
                 &mut pool.previous_ceiling
             } else {
                 &mut pool.current_ceiling
@@ -134,12 +133,10 @@ impl Trail {
 
 impl Ledger {
     pub fn spend_pool(&self) -> Result<SpendPool> {
-        self.trail.spend_pool(self.height() + 1, &self.pools)
+        self.trail.spend_pool(self.next_height(), &self.pools)
     }
 
     pub fn spend_debit(&self, height: u64) -> Option<Spend> {
-        let first = self.trail.frames.front()?.height;
-        let frame = self.trail.frames.get(height.checked_sub(first)? as usize)?;
-        (frame.height == height).then_some(frame.debit)
+        Some(super::frame_at(&self.trail.frames, height)?.debit)
     }
 }

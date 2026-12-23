@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 pub(super) struct Chain {
     pub(super) height: u64,
+    pub(super) anchor: Hash,
     pub(super) scale: DecimalScale,
     pub(super) outputs: BTreeMap<OutputId, Output>,
 }
@@ -13,6 +14,9 @@ pub(super) struct Chain {
 impl View for Chain {
     fn strand(&self) -> Strand {
         Strand::new(0).unwrap()
+    }
+    fn period_anchor(&self) -> Hash {
+        self.anchor
     }
     fn next_height(&self) -> u64 {
         self.height
@@ -44,6 +48,7 @@ impl Chain {
         let scale = DecimalScale::at_height(height).with_shortfall(shortfall);
         let mut chain = Self {
             height,
+            anchor: [0; 32],
             scale,
             outputs: BTreeMap::new(),
         };

@@ -1,0 +1,179 @@
+# Live supply across history cuts
+
+The [retained verifier](live.rs) reconstructs the exact public backing on
+one strand from its surviving masters. The amount includes immature funds
+and any rounding residue in public pools. It can exceed the sum of amounts
+currently spendable by wallets.
+
+## Conservation
+
+Let a period contain 345,600 masters. Let `L` be the [retained limit](../amount.rs).
+Use integer atoms throughout. Let `A` be the previous period's balance at
+its close, `M` the gross amount transferred out of that balance by renewal
+batches during the next period, and `R` the sum of scheduled subsidies
+in the next period.
+
+At genesis both pools are zero. Within each period, after any prefix with
+gross transfers `m` and subsidies `r`, the pools contain
+
+```text
+previous = A - m
+current  = r + m
+```
+
+Each master consumes the entire current carry and deducts its migration
+from the previous pool. It credits the sum plus exactly its subsidy. The
+coinbase includes fees that the payments already funded. Adding fees a
+second time would create value. These operations preserve the two equations
+by induction on the masters. Neither pool may become negative.
+
+At the last master of the period, include its transfers and subsidy first.
+The previous pool expires. The public reduction and closing stock are
+
+```text
+expired   = A - M
+reduction = max(0, R + M - L)
+closing   = A + R - expired - reduction
+          = min(L, R + M)
+```
+
+The opening balance cancels. The closing stock becomes the next previous
+pool and the current pool starts at zero. This proves the same invariant
+at every subsequent cut. The first period ends without a cut and its
+subsidies fit below the limit. The first actual cut includes the last
+26.4000 XAD reward. Subsequent rewards are 0.6000 XAD per master.
+
+The retained history contains at most one completed period and a partial
+successor. Only the completed period can import from discarded history.
+Thus, at any tip, the sum of the two live pools equals
+
+```text
+retained subsidies + gross imports from outside the window - retained cut reduction
+```
+
+Before the first cut both imports and reduction are zero. The identity
+uses no count of previous cuts, cumulative issuance or historical losses.
+In version 8, `Supply.issued` counts only subsidies in retained masters.
+`expired` and `reduced` describe the latest cut. These three quantities
+cover different intervals. Use the equation above to check live backing.
+
+## Bounded positions in version 8
+
+Let `N = 345,600` and `H = 2N = 691,200`. Genesis is always zero.
+Each subsequent block has a public number in `1..=H`. Accepted history
+contains fewer than H masters, so a retained number has at most one match.
+A candidate may temporarily complete the window before the cut.
+
+The [block encoding](../protocol.rs) uses a 32-bit number followed by a
+32-bit phase, both little endian. The internal coordinate used by
+`height()` and output IDs is `phase × H + number`. Only coordinates
+1 through 7N are legal. The console and `number()` show the public number.
+
+| Internal coordinates | Public numbers | Phase | Subsidy per master |
+| --- | --- | ---: | ---: |
+| 1 through 2N | 1 through H | 0 | 26.4000 XAD |
+| 2N + 1 through 3N | 1 through N | 1 | 0.6000 XAD |
+| 3N + 1 through 4N | N + 1 through H | 1 | 0.6000 XAD |
+| 4N + 1 through 6N | 1 through H | 2 | 0.6000 XAD |
+| 6N + 1 through 7N | 1 through N | 3 | 0.6000 XAD |
+
+After 7N the coordinate returns to 3N + 1. This subtracts 4N, exactly
+two public number cycles. The initial reward and first 60 bootstrap
+masters are unreachable from the loop. The scale slots advance from 0
+to 5, then repeat 2 through 5. There is no stored lap count.
+
+Immediately after that wrap, the older retained period still holds its
+original IDs in 6N + 1 through 7N. For age and pool arithmetic only,
+subtract 4N from those positions. Their closing pool can be debited only
+under its canonical accounting label 3N. The labels 3N and 7N cannot
+fund two separate deductions. The following cut removes the old IDs.
+
+The sealed parent immediately before a period identifies it. Each
+transaction signs that 32-byte identifier, and renewal directories and
+swap offers bind it too. An old signature therefore refers to a different
+period when the same coordinates recur, assuming the usual integrity of
+hashes and signatures. Fork choice locates actual common block IDs,
+orders entries from the retained parent and compares work on the two
+suffixes. Even an entire temporary window on eight strands has at most
+`8 × H × (2^64 − 1)` work, which fits in 128 bits.
+
+The [difficulty window](../difficulty.rs) compares timestamps modulo
+2^48 seconds. It requires the samples to span less than half that cycle.
+The isolated relay clock rolls over after 2^24 five-second rounds and
+rebases outstanding local timers. Neither clock counts chain cuts.
+
+## How much prior backing was necessary?
+
+The first opening at height 345,600 is exactly one period of initial
+subsidies. Later openings are capped at `L`. Each of those periods had to
+include a batch at each of its first ten heights while current outputs were
+immature. A [batch](../transaction/renewal.rs) has 64 one-atom fees and
+its gross debit must exceed those fees. This guarantees at least 650 atoms
+of imports across the ten heights. Adding that minimum to one period of
+subsidies still fits below `L`, even at the initial rate. This gives the
+protocol lower bound shown by `supply STRAND live`.
+
+The verifier also checks every import prefix. At offset `t` in the new
+period, at least `max(0, 60 - t)` old rewards remain locked. Each was one
+output. For an old reduction `d` and old per-master subsidy `s`, reserve at
+least `floor(s × L / (L + d))` atoms for each locked reward. This rounds
+each reward separately. Old fees and immature payment amounts can require
+more backing.
+
+Even the largest permitted reduction must leave room for the imports
+and these locked subsidies. A reduction can only have occurred at an
+opening equal to `L`. Every smaller opening owes the full subsidies. Hence
+the reported lower bound is the largest prefix sum of imports plus locked
+full subsidies, capped at the opening limit after the feasibility check.
+With a validated boundary, the [integer ledger](pools.rs) additionally
+checks the actual opening balance and reduction at every deduction.
+
+## What a new node can verify
+
+- `LiveSupply::from_masters` checks a complete ordered window for a specified
+  strand and tip. `Replay::audit_live_supply` runs this check on received
+  masters without consulting the sender's boundary. Both use a fixed amount
+  of working memory. Neither installs state.
+- `Ledger::audit_live_supply` compares the result with every stored pool,
+  the last reduction and the live total. Snapshot restoration and full
+  replay include this check. On a normal cut both periods are available.
+  The node rebuilds the outgoing period, checks it against its seal, and
+  reconciles exact expiry and reduction before discarding anything.
+- [Full replay](replay.rs) checks work, signatures, slave bodies, transaction
+  proofs, spends and old ring witnesses. An independently validated parent
+  binds the opening. A parent supplied solely by the same sender gives a
+  conditional result about the suffix.
+
+For example, consider the same retained gross imports of `M` atoms with
+opening balances of `M`, `M + 1` and `M - 1`. Assume the first two meet all
+prefix obligations. They expire zero and one atom respectively and give
+identical live stock. The third is overdrawn. The retained monetary
+statements alone cannot tell which opening was real. This example compares
+integer statements only. The authenticated parent identifiers can differ.
+Proving the actual origin of the old credits without an independent parent
+would require further evidence of the discarded transitions' validity.
+A live supply calculation alone cannot certify that history or prove the
+backing of individual confidential receipts.
+
+## Reproduce locally
+
+```sh
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+cargo test --locked --offline --release --lib ledger::live::tests
+cargo test --locked --offline --release --lib only_a_contradictory_history_accepts_the_wallet_report
+```
+
+The [integer tests](live/tests.rs) stream synthetic public statements
+through real period lengths, compare against genesis replay, and check that
+one full rotation returns an identical pool state for repeating inputs.
+The rotation test begins from a synthetic opening. The extreme amounts
+test accounting limits without assuming wallets can form all the required
+rings. The [signed history test](trail/tests.rs)
+uses a test work engine and real payment blocks through height 61, checks
+the replay, prunes local payment bodies and restores a pinned snapshot.
+
+The [fork tests](../node/choice.rs) compare short signed branches and
+exercise rejection of a peer with a missing parent. The [renewal tests](../transaction/RENEWALS.md)
+check the first signed block after the internal coordinate wraps, using
+a synthetic opening. These tests do not simulate a full network of eight
+strands mining through multiple cuts.

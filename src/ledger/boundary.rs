@@ -38,7 +38,6 @@ fn side_marker() -> Hash {
 pub(super) struct Boundary {
     pub strand: Strand,
     pub height: u64,
-    pub work: u128,
     pub history: History,
     pub pools: PoolLedger,
     raw_tip: Hash,
@@ -70,7 +69,6 @@ impl Boundary {
         Self {
             strand: ledger.strand(),
             height: ledger.height(),
-            work: ledger.work,
             history: ledger.history.clone(),
             pools: ledger.pools.clone(),
             raw_tip,
@@ -82,7 +80,6 @@ impl Boundary {
     fn header(&self, out: &mut Vec<u8>) {
         self.strand.encode(out);
         self.height.encode(out);
-        self.work.encode(out);
         self.history.encode(out);
         self.pools.encode(out);
         self.raw_tip.encode(out);
@@ -92,7 +89,7 @@ impl Boundary {
     pub fn seal(&self) -> Hash {
         let mut header = Vec::new();
         self.header(&mut header);
-        hash(b"boundary", &[&header, self.hashes.as_flattened()])
+        hash(b"boundary/v8", &[&header, self.hashes.as_flattened()])
     }
 
     pub fn spent(&self, image: &Compressed) -> bool {
@@ -146,10 +143,9 @@ impl Decode for Boundary {
         let strand = Strand::decode(input)?;
         let height = u64::decode(input)?;
         require(
-            height > 0 && height.is_multiple_of(RETAIN) && height <= u64::MAX - RETAIN,
+            height > 0 && height.is_multiple_of(RETAIN) && height <= crate::protocol::MAX_HEIGHT,
             "invalid boundary height",
         )?;
-        let work = u128::decode(input)?;
         let history = History::decode(input)?;
         let pools = PoolLedger::read(height, input)?;
         let raw_tip = input.array()?;
@@ -167,7 +163,6 @@ impl Decode for Boundary {
         let mut result = Self {
             strand,
             height,
-            work,
             history,
             pools,
             raw_tip,
@@ -190,5 +185,39 @@ impl Decode for Boundary {
             result.witnesses.insert(id, record);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+impl Ledger {
+    // A sparse, synthetic seal for the signed rollover test. The next
+    // master must pass normal replay checks using only these witnesses.
+    pub(crate) fn wrapped_test_parent(
+        strand: Strand,
+        witnesses: BTreeMap<OutputId, RingRecord>,
+    ) -> Result<Self> {
+        use crate::amount::RESERVE;
+        use crate::protocol::MAX_HEIGHT;
+        let mut bytes = RESERVE.bytes();
+        0u64.encode(&mut bytes);
+        bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
+        (RESERVE + 40_000).encode(&mut bytes);
+        let mut hashes = witnesses
+            .iter()
+            .map(|(&id, &record)| member_digest(id, record))
+            .collect::<Vec<_>>();
+        hashes.sort_unstable();
+        let boundary = Boundary {
+            strand,
+            height: MAX_HEIGHT,
+            history: History::default(),
+            pools: PoolLedger::read(MAX_HEIGHT, &mut Reader::new(&bytes))?,
+            raw_tip: [3; 32],
+            hashes,
+            witnesses,
+        };
+        let seal = boundary.seal();
+        let parsed = Boundary::from_bytes(&boundary.bytes())?;
+        Ledger::start_replay(strand, Some(parsed.into()), seal, RETAIN as usize)
     }
 }

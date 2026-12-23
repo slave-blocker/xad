@@ -65,7 +65,7 @@ impl Graph<'_> {
                 let mut older = false;
                 let mut current = false;
                 for id in self.choices(Input { payment, index }) {
-                    if id.height <= boundary {
+                    if previous_period(id.height) != boundary {
                         slots.older.insert(id);
                         older = true;
                     } else {

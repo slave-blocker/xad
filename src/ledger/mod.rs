@@ -2,6 +2,7 @@
 //! acceptance path is available in normal builds.
 mod boundary;
 mod compact;
+mod live;
 mod pools;
 mod replay;
 mod storage;
@@ -25,6 +26,7 @@ pub use compact::StorageStats;
 use compact::Stored;
 #[cfg(test)]
 pub(crate) use compact::check_pruned_batch;
+pub use live::LiveSupply;
 pub use pools::{PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -99,9 +101,94 @@ impl Ledger {
         self.height
     }
 
+    /// Public numbers restart at one after each pair of periods.
+    pub fn number(&self) -> u64 {
+        crate::protocol::block_number(self.height)
+    }
+
+    pub fn anchor_at(&self, height: u64) -> Option<Hash> {
+        self.master(height)?;
+        self.master(crate::protocol::previous_period(height) + 1)
+            .map(SignedMaster::parent)
+    }
+
+    pub(crate) fn floor(&self) -> u64 {
+        self.retained
+            .as_deref()
+            .or_else(|| self.historical())
+            .map_or(0, |b| b.height)
+    }
+
+    /// Position relative to the oldest independently validated parent.
+    pub(crate) fn rank(&self, height: u64) -> Option<u64> {
+        if height == self.floor() {
+            return Some(0);
+        }
+        self.entry(height)?;
+        crate::protocol::distance(self.floor(), height)
+    }
+
+    pub(crate) fn can_finish(&self, ancestor: u64, new_tip: u64) -> bool {
+        let Some(kept) = self.rank(ancestor) else {
+            return false;
+        };
+        let Some(added) = crate::protocol::distance(ancestor, new_tip) else {
+            return false;
+        };
+        self.retained.is_none() || kept + added >= RETAIN
+    }
+
+    pub fn first_height(&self) -> u64 {
+        self.masters().next().map_or(1, SignedMaster::height)
+    }
+
+    pub fn resolve_number(&self, number: u64) -> Option<u64> {
+        if !(1..=HISTORY_LIMIT).contains(&number) {
+            return None;
+        }
+        let start = crate::protocol::block_number(self.first_height());
+        let index = (number + HISTORY_LIMIT - start) % HISTORY_LIMIT;
+        self.entries
+            .get(index as usize)
+            .map(|e| e.block.master().height())
+    }
+
+    /// For schedule previews only. Prefer a retained master. Otherwise
+    /// return the next occurrence of the requested public number.
+    pub fn scheduled_height(&self, number: u64) -> Option<u64> {
+        if number == 0 {
+            return Some(0);
+        }
+        if number > HISTORY_LIMIT {
+            return None;
+        }
+        self.resolve_number(number).or_else(|| {
+            let next = self.next_height();
+            let offset =
+                (number + HISTORY_LIMIT - crate::protocol::block_number(next)) % HISTORY_LIMIT;
+            crate::protocol::advance(next, offset)
+        })
+    }
+
+    pub fn next_height(&self) -> u64 {
+        crate::protocol::next_height(self.height)
+    }
+
+    /// The sealed parent immediately before the current payment period.
+    pub fn period_anchor(&self) -> Hash {
+        match &self.pending {
+            None => Self::genesis(self.strand),
+            Some(_) if self.replaying => self
+                .entries
+                .front()
+                .map_or(self.tip, |e| e.block.master().parent()),
+            Some(b) => self.block_id(b.height).expect("pending seal is retained"),
+        }
+    }
+
     /// Scale to use for payments and rewards in the next master.
     pub fn next_scale(&self) -> DecimalScale {
-        self.pools.scale(self.height + 1)
+        self.pools.scale(self.next_height())
     }
     pub fn tip(&self) -> Hash {
         self.tip
@@ -132,7 +219,7 @@ impl Ledger {
     }
 
     fn entry(&self, height: u64) -> Option<&Entry> {
-        let offset = height.checked_sub(self.entries.front()?.block.master().height())? as usize;
+        let offset = crate::protocol::distance(self.first_height(), height)? as usize;
         self.entries
             .get(offset)
             .filter(|e| e.block.master().height() == height)
@@ -260,10 +347,7 @@ impl Ledger {
     ) -> Result<()> {
         let block = stored.master();
         require(block.strand() == self.strand, "wrong block strand")?;
-        require(
-            self.height < u64::MAX - 1 && block.height() == self.height + 1,
-            "wrong block height",
-        )?;
+        require(block.height() == self.next_height(), "wrong block height")?;
         require(block.parent() == self.tip, "stale master parent")?;
         self.history.check_time(block.timestamp(), now)?;
         let bytes = stored.weight();
@@ -279,7 +363,7 @@ impl Ledger {
         block.verify(self.tip, difficulty, verifier)?;
         let effects = stored.effects(self)?;
         let trail = self.trail.prepare(&stored, &self.pools)?;
-        self.pools.apply(&stored)?;
+        self.apply_pools(&stored)?;
         self.trail.commit(trail);
         let sample = Sample {
             timestamp: block.timestamp(),
@@ -331,9 +415,9 @@ impl Ledger {
         for id in self
             .entries
             .iter()
-            .filter(|e| e.block.master().height() > cut)
+            .filter(|e| crate::protocol::previous_period(e.block.master().height()) == cut)
             .flat_map(|e| e.block.references())
-            .filter(|id| id.height <= cut)
+            .filter(|id| crate::protocol::previous_period(id.height) != cut)
         {
             if witnesses.contains_key(&id) {
                 continue;
@@ -347,11 +431,21 @@ impl Ledger {
         }
         Arc::make_mut(&mut boundary).witnesses = witnesses;
         self.entries
-            .retain(|entry| entry.block.master().height() > cut);
-        self.positions.retain(|_, height| *height > cut);
-        self.keys.retain(|_, height| *height > cut);
-        self.images.retain(|_, height| *height > cut);
-        self.locks.retain(|id, _| id.height > cut);
+            .retain(|entry| crate::protocol::previous_period(entry.block.master().height()) == cut);
+        // Only work on the retained suffix survives, including during replay.
+        self.work = self
+            .entries
+            .iter()
+            .map(|e| u128::from(e.sample.difficulty))
+            .sum();
+        self.positions
+            .retain(|_, height| crate::protocol::previous_period(*height) == cut);
+        self.keys
+            .retain(|_, height| crate::protocol::previous_period(*height) == cut);
+        self.images
+            .retain(|_, height| crate::protocol::previous_period(*height) == cut);
+        self.locks
+            .retain(|id, _| crate::protocol::previous_period(id.height) == cut);
         self.retained = Some(boundary);
         self.replaying = false;
     }
@@ -370,7 +464,10 @@ impl View for Ledger {
         self.strand
     }
     fn next_height(&self) -> u64 {
-        self.height + 1
+        self.next_height()
+    }
+    fn period_anchor(&self) -> Hash {
+        self.period_anchor()
     }
     fn record(&self, id: OutputId) -> Option<RingRecord> {
         self.output(id)

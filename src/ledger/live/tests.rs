@@ -1,0 +1,397 @@
+use super::*;
+use crate::codec::{Decode, Encode, Reader};
+use crate::ledger::PoolLedger;
+use crate::protocol::{LOOP_START, TAIL_SUBSIDY};
+
+const INITIAL: u64 = RETAIN * INITIAL_SUBSIDY;
+const EARLY: u64 = 128;
+
+// Generate public integer statements only. No private amounts or claims
+// about the existence of wallet transactions for these extremes are needed.
+fn pool(h: u64, slots: &[(u64, u64)], fees: u64) -> MasterPool {
+    let mut bytes = vec![];
+    let credit = subsidy(h) + slots.iter().map(|&(_, v)| v).sum::<u64>();
+    credit.encode(&mut bytes);
+    ((1u32 << 31) | slots.len() as u32).encode(&mut bytes);
+    fees.encode(&mut bytes);
+    for (height, amount) in slots {
+        height.encode(&mut bytes);
+        amount.encode(&mut bytes);
+    }
+    MasterPool::from_bytes(&bytes).unwrap()
+}
+
+// Independent closed form for a period. Early renewals keep the period
+// moving. Renew the rest on the last eligible master, before expiry.
+fn statement(height: u64, total: u64) -> MasterPool {
+    let boundary = previous_period(height);
+    let offset = height - boundary;
+    let gross = |n: u64| match n {
+        RETAIN => total,
+        _ if boundary == 0 => 0,
+        _ => n.min(SPEND_AGE) * EARLY,
+    };
+    let moved = gross(offset) - gross(offset - 1);
+    let carry = gross(offset - 1) + (offset - 1) * subsidy(height);
+    let mut slots = Vec::new();
+    if moved > 0 {
+        slots.push((boundary, moved));
+    }
+    if carry > 0 {
+        slots.push((height - 1, carry));
+    }
+    pool(height, &slots, if moved == 0 { 0 } else { BATCH_FEES })
+}
+
+fn feed(window: &mut Window, height: u64, pool: &MasterPool) -> Result<()> {
+    let batches = usize::from(pool.fees() > 0);
+    window.push(height, subsidy(height) + pool.fees(), pool, batches)
+}
+
+fn imports(boundary: u64) -> u64 {
+    match boundary {
+        0 => 0,
+        RETAIN => INITIAL,
+        HISTORY_LIMIT => RETAINED_LIMIT,
+        _ => 40_000,
+    }
+}
+
+fn reconstruct(tip: u64) -> LiveSupply {
+    let mut window = Window::new(tip).unwrap();
+    for h in first_retained(tip)..=tip {
+        let master = statement(h, imports(previous_period(h)));
+        feed(&mut window, h, &master).unwrap();
+    }
+    window.finish().unwrap()
+}
+
+#[test]
+fn live_state_repeats_without_carrying_a_lifetime_counter() {
+    let early = Window::new(4 * RETAIN + 11).unwrap();
+    let late = Window::new(MAX_HEIGHT - RETAIN + 11).unwrap();
+    assert_eq!(early.length, RETAIN + 11);
+    assert_eq!(late.length, early.length);
+    assert_eq!(late.seen, 0);
+    assert_eq!(early.live, late.live);
+    assert!(Window::new(MAX_HEIGHT + 1).is_err());
+
+    let live = LiveSupply {
+        subsidies: RESERVE,
+        imported: RETAINED_LIMIT,
+        required_opening: RETAINED_LIMIT,
+        opening_floor: RESERVE + MINIMUM_ROLLOVER,
+        reduction: RESERVE,
+        previous: RETAINED_LIMIT,
+        current: 0,
+    };
+    let mut balance = RETAINED_LIMIT;
+    for _ in 0..1000 {
+        live.check_transition(balance, live.remaining(), 0, RESERVE)
+            .unwrap();
+        balance = live.remaining();
+    }
+    assert_eq!(balance, RETAINED_LIMIT);
+    assert!(
+        live.check_transition(balance, balance + 1, 0, RESERVE)
+            .is_err()
+    );
+}
+
+#[test]
+fn surviving_masters_agree_with_genesis_replay_through_successive_cuts() {
+    let mut full = PoolLedger::default();
+    let mut opening = Supply::default();
+    for h in 1..=4 * RETAIN + 11 {
+        let master = statement(h, imports(previous_period(h)));
+        full.apply_amounts(h, master.created(), master.fees(), master.deductions())
+            .unwrap();
+        if ![
+            RETAIN,
+            HISTORY_LIMIT - 1,
+            HISTORY_LIMIT,
+            3 * RETAIN,
+            4 * RETAIN,
+            4 * RETAIN + 11,
+        ]
+        .contains(&h)
+        {
+            continue;
+        }
+        let live = reconstruct(h);
+        full.check_live(h, live).unwrap();
+        assert_eq!(live.remaining(), full.supply().remaining);
+        if h.is_multiple_of(RETAIN) {
+            if h >= HISTORY_LIMIT {
+                live.check_cut(opening, full.supply()).unwrap();
+                let mut wrong = full.supply();
+                wrong.expired += 1;
+                assert!(live.check_cut(opening, wrong).is_err());
+                wrong.expired -= 1;
+                wrong.reduced += 1;
+                assert!(live.check_cut(opening, wrong).is_err());
+            }
+            opening = full.supply();
+        }
+        match h {
+            RETAIN => assert_eq!(live.previous, INITIAL),
+            HISTORY_LIMIT => {
+                assert_eq!(live.imported, INITIAL);
+                assert_eq!(live.reduction, 2 * INITIAL - RETAINED_LIMIT);
+            }
+            _ if h == 3 * RETAIN => assert_eq!(live.reduction, RESERVE),
+            _ if h == 4 * RETAIN => assert_eq!(live.previous, RESERVE + 40_000),
+            _ if h < HISTORY_LIMIT => assert_eq!(live.imported, 0),
+            _ => {
+                assert_eq!(live.imported, 40_000);
+                assert!(live.required_opening < live.opening_floor);
+                assert_eq!(live.reduction, 0);
+                assert_eq!(live.current, 11 * TAIL_SUBSIDY + EARLY * SPEND_AGE);
+                let mut wrong = live;
+                wrong.previous -= 1;
+                wrong.current += 1;
+                assert_eq!(wrong.remaining(), live.remaining());
+                assert!(full.check_live(h, wrong).is_err());
+                assert_eq!(live, reconstruct(MAX_HEIGHT - RETAIN + 11));
+            }
+        }
+    }
+}
+
+fn opening(height: u64, remaining: u64) -> Result<PoolLedger> {
+    let imported = remaining - RETAIN * subsidy(height);
+    let expired = opening_floor(height - RETAIN).saturating_sub(imported);
+    snapshot(height, remaining, expired, 0)
+}
+
+fn snapshot(height: u64, remaining: u64, expired: u64, reduced: u64) -> Result<PoolLedger> {
+    let mut bytes = Vec::new();
+    expired.encode(&mut bytes);
+    reduced.encode(&mut bytes);
+    bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
+    remaining.encode(&mut bytes);
+    PoolLedger::read(height, &mut Reader::new(&bytes))
+}
+
+#[test]
+fn snapshots_require_an_admissible_prior_opening() {
+    let h = HISTORY_LIMIT;
+    let kept = INITIAL + MINIMUM_ROLLOVER;
+    let expired = INITIAL - MINIMUM_ROLLOVER;
+    snapshot(h, kept, expired, 0).unwrap();
+    for wrong in [expired - 1, expired + 1, u64::MAX] {
+        assert!(snapshot(h, kept, wrong, 0).is_err());
+    }
+    assert!(snapshot(h, kept, expired - 1, 1).is_err());
+    assert!(snapshot(h, RETAINED_LIMIT, 0, maximum_reduction(h) + 1).is_err());
+    // At 3N the preceding period paid initial rewards. At 7N it paid tail rewards.
+    let tail = RESERVE + MINIMUM_ROLLOVER;
+    assert!(snapshot(LOOP_START, tail, RESERVE, 0).is_err());
+    snapshot(MAX_HEIGHT, tail, RESERVE, 0).unwrap();
+    assert!(snapshot(MAX_HEIGHT, tail, RETAINED_LIMIT, 0).is_err());
+    assert!(snapshot(MAX_HEIGHT + RETAIN, tail, RESERVE, 0).is_err());
+}
+
+#[test]
+fn rollover_preserves_old_backing_until_the_next_cut() {
+    let initial = RESERVE + 40_000;
+    let mut full = opening(MAX_HEIGHT - RETAIN, initial).unwrap();
+    let mut window = Window::new(LOOP_START + 11).unwrap();
+    let apply = |p: &mut PoolLedger, h, m: &MasterPool| {
+        p.apply_amounts(h, m.created(), m.fees(), m.deductions())
+    };
+    for h in MAX_HEIGHT - RETAIN + 1..=MAX_HEIGHT {
+        let master = statement(h, 40_000);
+        feed(&mut window, h, &master).unwrap();
+        apply(&mut full, h, &master).unwrap();
+    }
+    assert_eq!(full.pool_balance(LOOP_START), Some(initial));
+    assert_eq!(full.pool_balance(MAX_HEIGHT), Some(initial));
+    let sealed = full.clone();
+    let mut bytes = Vec::new();
+    sealed.encode(&mut bytes);
+    let revived = PoolLedger::read(MAX_HEIGHT, &mut Reader::new(&bytes)).unwrap();
+    assert_eq!(revived, sealed);
+    for h in [1, LOOP_START + 2, MAX_HEIGHT + 1] {
+        let master = statement(LOOP_START + 1, 40_000);
+        assert!(feed(&mut window, h, &master).is_err());
+        assert!(apply(&mut full, h, &master).is_err());
+        assert_eq!(full, sealed);
+    }
+    // The old physical label must not become a second source of funds.
+    let duplicate = pool(
+        LOOP_START + 1,
+        &[(LOOP_START, EARLY), (MAX_HEIGHT, EARLY)],
+        BATCH_FEES,
+    );
+    assert!(apply(&mut full, LOOP_START + 1, &duplicate).is_err());
+    assert_eq!(full, sealed);
+    for h in LOOP_START + 1..=LOOP_START + 11 {
+        let master = statement(h, 40_000);
+        feed(&mut window, h, &master).unwrap();
+        apply(&mut full, h, &master).unwrap();
+    }
+    let live = window.finish().unwrap();
+    full.check_live(LOOP_START + 11, live).unwrap();
+    assert_eq!(live.opening_floor, RESERVE + MINIMUM_ROLLOVER);
+    assert_eq!(live, reconstruct(4 * RETAIN + 11));
+    assert_eq!(full.pool_balance(MAX_HEIGHT), Some(live.previous));
+    assert_eq!(full.pool_balance(LOOP_START), Some(live.previous));
+    assert_eq!(full.supply().issued, RESERVE + 11 * TAIL_SUBSIDY);
+    for h in LOOP_START + 12..=MAX_HEIGHT {
+        apply(&mut full, h, &statement(h, 40_000)).unwrap();
+        if h == LOOP_START + RETAIN {
+            assert_eq!(full.pool_balance(MAX_HEIGHT), None);
+            assert_eq!(full.pool_balance(LOOP_START), None);
+            assert_eq!(full.supply().expired, RESERVE);
+            assert_eq!(full.supply().issued, RESERVE);
+        }
+    }
+    assert_eq!(full, sealed);
+}
+
+#[test]
+fn a_boundary_with_only_subsidies_cannot_have_passed_rollover() {
+    let minimum = RESERVE + MINIMUM_ROLLOVER;
+    assert_eq!(
+        opening(3 * RETAIN, minimum - 1),
+        Err(Error("boundary omits mandatory renewals"))
+    );
+    opening(3 * RETAIN, minimum).unwrap();
+}
+
+#[test]
+fn old_residual_cancels_but_the_origin_of_imports_still_matters() {
+    let boundary = 3 * RETAIN;
+    let gross = RESERVE + 100_000;
+    let mut insufficient = opening(boundary, gross - 1).unwrap();
+    let mut exact = opening(boundary, gross).unwrap();
+    let mut surplus = opening(boundary, gross + 1).unwrap();
+    let low = insufficient.supply();
+    let enough = exact.supply();
+    let extra = surplus.supply();
+    let mut window = Window::new(boundary + RETAIN).unwrap();
+    for h in boundary + 1..=boundary + RETAIN {
+        let master = statement(h, gross);
+        feed(&mut window, h, &master).unwrap();
+        let apply = |p: &mut PoolLedger| {
+            p.apply_amounts(h, master.created(), master.fees(), master.deductions())
+        };
+        apply(&mut exact).unwrap();
+        apply(&mut surplus).unwrap();
+        if h == boundary + RETAIN {
+            let before = insufficient.clone();
+            assert_eq!(
+                apply(&mut insufficient),
+                Err(Error("overdrawn source pool"))
+            );
+            assert_eq!(insufficient, before);
+        } else {
+            apply(&mut insufficient).unwrap();
+        }
+    }
+    let live = window.finish().unwrap();
+    assert_eq!(live.required_opening, gross);
+    assert!(live.required_opening > live.opening_floor);
+    assert_eq!(live.remaining(), RESERVE + gross);
+    assert_eq!(
+        live.check_cut(low, exact.supply()),
+        Err(Error("insufficient opening balance"))
+    );
+    live.check_cut(enough, exact.supply()).unwrap();
+    live.check_cut(extra, surplus.supply()).unwrap();
+    exact.check_live(boundary + RETAIN, live).unwrap();
+    surplus.check_live(boundary + RETAIN, live).unwrap();
+}
+
+#[test]
+fn only_a_full_opening_can_have_reduced_locked_rewards() {
+    let b = HISTORY_LIMIT;
+    let locked = locked_subsidies(b, b + 1, maximum_reduction(b));
+    let full = (REWARD_AGE - 1) * INITIAL_SUBSIDY;
+    assert!(locked < full);
+    let mut window = Window::new(b + RETAIN).unwrap();
+    window.renew(b, b + 1, RETAINED_LIMIT - locked).unwrap();
+    assert_eq!(window.live.required_opening, RETAINED_LIMIT);
+    let mut window = Window::new(b + RETAIN).unwrap();
+    window.renew(b, b + 1, EARLY).unwrap();
+    assert_eq!(window.live.required_opening, EARLY + full);
+    assert!(window.renew(b, b + 2, RETAINED_LIMIT).is_err());
+}
+
+#[test]
+fn internal_renewals_cannot_count_the_same_backing_twice() {
+    let mut window = Window::new(RETAIN + REWARD_AGE + 1).unwrap();
+    window.seen = RETAIN + REWARD_AGE - 1;
+    window.live.previous = INITIAL;
+    window
+        .renew(RETAIN, RETAIN + REWARD_AGE, INITIAL - 1)
+        .unwrap();
+    assert_eq!(
+        window.renew(RETAIN, RETAIN + REWARD_AGE + 1, 2),
+        Err(Error("excess internal renewal")),
+    );
+}
+
+#[test]
+fn a_renewal_must_leave_locked_subsidies_even_without_old_bodies() {
+    let h = RETAIN + 1;
+    let max = INITIAL - (REWARD_AGE - 1) * INITIAL_SUBSIDY;
+    let mut window = Window::new(HISTORY_LIMIT).unwrap();
+    let too_much = pool(h, &[(RETAIN, max + 1)], BATCH_FEES);
+    assert_eq!(
+        feed(&mut window, h, &too_much),
+        Err(Error("impossible opening balance"))
+    );
+    let mut pinned = opening(RETAIN, INITIAL).unwrap();
+    assert_eq!(
+        pinned.apply_amounts(
+            h,
+            too_much.created(),
+            too_much.fees(),
+            too_much.deductions()
+        ),
+        Err(Error("renewal consumes immature rewards")),
+    );
+    let valid = pool(h, &[(RETAIN, max)], BATCH_FEES);
+    feed(&mut Window::new(HISTORY_LIMIT).unwrap(), h, &valid).unwrap();
+    pinned
+        .apply_amounts(h, valid.created(), valid.fees(), valid.deductions())
+        .unwrap();
+}
+
+#[test]
+fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
+    let strand = Strand::new(0).unwrap();
+    let ledger = Ledger::new(strand);
+    assert_eq!(ledger.audit_live_supply().unwrap(), LiveSupply::default());
+    assert!(LiveSupply::from_masters(strand, 1, ledger.masters()).is_err());
+    assert!(Window::new(u64::MAX).is_err());
+    let mut window = Window::new(2).unwrap();
+    let first = pool(1, &[], 0);
+    assert!(window.push(1, INITIAL_SUBSIDY + 1, &first, 0).is_err());
+    feed(&mut window, 1, &first).unwrap();
+    let fee = pool(2, &[(1, INITIAL_SUBSIDY)], 1);
+    assert_eq!(
+        window.push(2, INITIAL_SUBSIDY + 1, &fee, 0),
+        Err(Error("immature claims exceed pool credit")),
+    );
+    let mut window = Window::new(2).unwrap();
+    feed(&mut window, 1, &first).unwrap();
+    assert!(feed(&mut window, 1, &first).is_err());
+    assert!(feed(&mut window, 2, &pool(2, &[(1, INITIAL_SUBSIDY - 1)], 0)).is_err());
+    let h = RETAIN + 1;
+    let mut window = Window::new(HISTORY_LIMIT).unwrap();
+    assert!(feed(&mut window, h, &pool(h, &[], 0)).is_err());
+    assert!(feed(&mut window, h, &pool(h, &[(1, EARLY)], BATCH_FEES)).is_err());
+    let batch = pool(h, &[(RETAIN, EARLY)], BATCH_FEES);
+    assert!(window.push(h, subsidy(h) + BATCH_FEES, &batch, 0).is_err());
+    assert!(
+        feed(
+            &mut window,
+            h,
+            &pool(h, &[(RETAIN, BATCH_FEES)], BATCH_FEES)
+        )
+        .is_err()
+    );
+}

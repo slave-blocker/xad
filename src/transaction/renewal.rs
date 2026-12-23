@@ -63,18 +63,16 @@ impl Directory {
         id: OutputId,
     ) -> Result<Self> {
         let boundary = previous_period(chain.next_height());
-        let start = boundary
-            .checked_sub(RETAIN)
-            .ok_or(Error("no older period"))?;
+        let start = previous_period(id.height);
         require(
-            id.height > start && id.height <= boundary,
+            start != boundary && id.eligible(chain.next_height()),
             "not an old receipt",
         )?;
         let source = Source::from_record(chain, id)?;
         let matching = || {
             outputs().filter_map(|(i, output)| {
                 (i.height > start
-                    && i.height <= boundary
+                    && i.height <= start + RETAIN
                     && output.terms().is_none()
                     && Source::new(i, output.bounds.is_some_and(|b| b.first_split)) == source)
                     .then_some(i)
@@ -115,12 +113,16 @@ impl Directory {
         view.strand().encode(&mut statement);
         view.next_scale().encode(&mut statement);
         boundary.encode(&mut statement);
+        view.period_anchor().encode(&mut statement);
         let source = Source::from_record(view, rings[0][0])?;
         let mut keys = Vec::with_capacity(BATCH_SIZE);
         let mut seen = BTreeSet::new();
         for ring in &rings {
             for &id in ring {
-                require(id.height <= boundary, "renewal needs older inputs")?;
+                require(
+                    previous_period(id.height) != boundary,
+                    "renewal needs older inputs",
+                )?;
                 let record = view.record(id).ok_or(Error("missing renewal member"))?;
                 let credit = record.credit.ok_or(Error("missing renewal credit"))?;
                 require(
@@ -279,6 +281,7 @@ impl Transaction {
                 scale: self.scale(),
                 fee: RENEWAL_FEE,
                 boundary: self.expiry_boundary(),
+                anchor: self.core.anchor,
                 inputs: vec![self.core.inputs[i].clone()],
                 outputs: vec![self.outputs()[i].clone()],
                 proofs: vec![self.core.proofs[i].clone()],
@@ -369,6 +372,7 @@ impl RenewalBatch {
             strand: view.strand(),
             scale: view.next_scale(),
             boundary: previous_period(view.next_height()),
+            anchor: view.period_anchor(),
             fee: RENEWAL_FEE * BATCH_SIZE as u64,
             inputs: vec![],
             outputs: vec![],

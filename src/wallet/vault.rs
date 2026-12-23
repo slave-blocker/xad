@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"XADKEY01";
 const MAX_VAULT: usize = 16 * 1024 * 1024;
-const MAX_SESSIONS: usize = 4096;
+pub(super) const MAX_SESSIONS: usize = 4096;
 
 fn cipher(password: &[u8], salt: &[u8]) -> Result<XChaCha20Poly1305> {
     require(!password.is_empty(), "empty wallet password")?;

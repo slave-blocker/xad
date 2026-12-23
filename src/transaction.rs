@@ -40,11 +40,12 @@ use fail_stop::funding::serial::{Possession, Serial};
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 
 pub(crate) trait View {
     fn strand(&self) -> Strand;
     fn next_height(&self) -> u64;
+    fn period_anchor(&self) -> Hash;
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
     fn credit(&self, id: OutputId) -> Option<Credit> {
@@ -199,6 +200,7 @@ struct Core {
     inputs: Vec<Input>,
     outputs: Vec<Output>,
     boundary: u64,
+    anchor: Hash,
     // One joint proof for a payment, independent proofs for batch members.
     proofs: Vec<PaymentProof>,
 }
@@ -327,7 +329,8 @@ impl Transaction {
         )?;
         validate_transaction_rings(self.rings(), view.next_height())?;
         require(
-            self.expiry_boundary() == previous_period(view.next_height()),
+            self.expiry_boundary() == previous_period(view.next_height())
+                && self.core.anchor == view.period_anchor(),
             "stale expiry period",
         )?;
         self.check_period()?;
@@ -432,7 +435,7 @@ impl Spend {
     ) -> Result<(Input, SigningMasks)> {
         let units = self.units(scale)?;
         let conversion = if Conversion::required(ids[0], scale)? {
-            let old = DecimalScale::at_height(self.id.height).epoch() < scale.epoch();
+            let old = DecimalScale::at_height(self.id.height).precedes(scale);
             Some(Conversion::prepare(
                 self.opening.amount,
                 old,
@@ -525,7 +528,9 @@ pub(crate) fn build(
     let scale = view.next_scale();
     let boundary = previous_period(view.next_height());
     require(
-        spends.iter().all(|s| s.id.height > boundary),
+        spends
+            .iter()
+            .all(|s| previous_period(s.id.height) == boundary),
         "older inputs require a renewal batch",
     )?;
     let mut total_in = 0u128;
@@ -538,7 +543,7 @@ pub(crate) fn build(
     let mut augmented;
     let available = if spends.len() == 1 && spends[0].action.lock().is_some() {
         augmented = index.to_vec();
-        let position = augmented.partition_point(|id| id < &real[0]);
+        let position = select::index_position(&augmented, real[0], view.next_height());
         augmented.insert(position, real[0]);
         &augmented[..]
     } else {
@@ -622,6 +627,7 @@ fn finish(
         inputs,
         outputs,
         boundary: previous_period(view.next_height()),
+        anchor: view.period_anchor(),
         proofs: vec![PaymentProof {
             range,
             nonce,
