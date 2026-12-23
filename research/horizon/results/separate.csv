@@ -1,0 +1,2 @@
+case,n,submitted,slaves,body,peak,master,coinbase,total,post,record,calendar,payment,proof,credential,pairs,weight,post_us,collector_us,open_us,assemble_us,tries,work_us,verify_us,prior_heights,limit,single_mean_us,dual_mean_us,speedup
+SEPARATE,64,475072,8,470944,58868,4703,319,475966,7423,7357,8,2393,3897,1031,2016,477758,63816723,43275780,5052,33280,8,1446388,43395716,0,600000,43537520.0,22152305.0,1.96537

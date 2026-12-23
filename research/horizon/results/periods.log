@@ -1,0 +1,21 @@
+rustc 1.88.0 (6b00bc388 2025-06-23)
+   Compiling xad v0.1.0 (/home/dollner/projects/git/xad/target/horizon-lab/session.Qd87x5jg)
+    Finished `release` profile [optimized] target(s) in 1m 42s
+     Running unittests src/lib.rs (/home/dollner/projects/git/xad/target/horizon-lab/objects/release/deps/xad-c99ef15b6d1b5a89)
+
+running 12 tests
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_horizon ... ignored, real monthly receipts, signed payments, aggregate verification and RandomX
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_portable ... ignored, independent public receiver with two different winners and the same payment vector
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_scale_only ... ignored, real aggregate and ticket work with size-only payment and proof buffers
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::each_position_rebuilds_the_same_root ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::links_cover_the_order_and_all_nonces ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::the_same_input_binds_work_to_all_eight_leaves ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::directory::benchmark_directory ... ignored, one post per selected old output using a public directory
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::directory::credential::benchmark_separate ... ignored, one independent old eligibility receipt and one ordinary spend per wallet
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::pads::sum_requires_all_shares_and_matches_both_commitments ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::periods::eligibility_moves_only_after_the_cut ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::periods::separate_inputs_and_mixed_rings_are_rejected ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::settle::accounting_forks_do_not_change_the_schedule ... ok
+
+test result: ok. 7 passed; 0 failed; 5 ignored; 0 measured; 225 filtered out; finished in 1.67s
+

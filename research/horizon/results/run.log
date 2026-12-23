@@ -1,0 +1,39 @@
+
+running 7 tests
+SCALE,1,50,132850,194850,6,59034,327972,319,3843,332134,333534,0,600000,328200,9800,21,1145358,28342,3782749,178961,432332
+SOURCES,2,0,62,2,4,15696,3300000000000,2602341
+SOURCES,2,1,21662,4,8,31392,6600000000000,2541981
+SCALE,1,100,265700,389700,12,59034,655944,319,6871,663134,665934,150,780000,656400,19600,11,1910889,43023,2007898,179798,878146
+SOURCES,2,2,43262,6,12,47088,9900000000000,2576168
+SOURCES,2,3,64862,8,16,62784,13200000000000,2576523
+SOURCES,2,4,86462,10,20,78480,16500000000000,2550813
+SCALE,1,200,531400,779400,23,59034,1311876,319,12889,1325084,1330684,200,1380000,1312800,39200,2,3778021,68207,365467,177151,1711842
+SOURCES,2,5,108062,12,24,94176,19800000000000,2575646
+SOURCES,2,6,129662,14,28,109872,23100000000000,2536155
+SOURCES,2,7,151262,16,32,125568,26400000000000,2621863
+SOURCES,2,8,172862,18,36,141264,29700000000000,2599098
+SOURCES,2,9,194462,20,40,156960,33000000000000,2791640
+SOURCES,2,10,216062,22,44,172656,36300000000000,2597682
+SOURCES,2,11,237662,24,48,188352,39600000000000,2618161
+SOURCES,2,12,259262,26,52,204048,42900000000000,2605192
+SCALE,1,500,1328500,1948500,56,59034,3279672,319,30943,3310934,3324934,251,3360000,3282000,98000,35,9384402,176290,6293179,178176,4311798
+SOURCES,2,13,280862,28,56,219744,46200000000000,2562768
+SOURCES,2,14,302462,30,60,235440,49500000000000,2624842
+SOURCES,2,15,324062,32,64,251136,52800000000000,2569087
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_horizon has been running for over 60 seconds
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_scale_only has been running for over 60 seconds
+SCALE,1,1000,2657000,3897000,112,59034,6559344,319,61071,6620734,6648734,302,7740000,6564000,196000,14,19100660,353802,2563090,176968,8603201
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_scale_only ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::each_position_rebuilds_the_same_root ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::links_cover_the_order_and_all_nonces ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::the_same_input_binds_work_to_all_eight_leaves ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::pads::sum_requires_all_shares_and_matches_both_commitments ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::settle::accounting_forks_do_not_change_the_schedule ... ok
+VALIDATED,0,50
+HORIZON,0,50,132450,194850,5,65512,327560,319,3805,331684,333484,0,600000,327800,9800,2,51346993,25267,366785,178861,433639
+VALIDATED,1,50
+HORIZON,1,50,132450,194850,5,65512,327560,319,3805,331684,333484,0,600000,327800,9800,3,50877723,28036,542819,171744,422804
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_horizon ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 225 filtered out; finished in 151.90s
+

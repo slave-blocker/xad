@@ -1,0 +1,60 @@
+rustc 1.88.0 (6b00bc388 2025-06-23)
+   Compiling xad v0.1.0 (/home/dollner/projects/git/xad/target/horizon-lab/session.VHXN5Pv6)
+    Finished `release` profile [optimized] target(s) in 1m 40s
+     Running unittests src/lib.rs (/home/dollner/projects/git/xad/target/horizon-lab/objects/release/deps/xad-c99ef15b6d1b5a89)
+
+running 8 tests
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_horizon ... SOURCES,2,0,62,2,4,15696,3300000000000,2592690
+SOURCES,2,1,21662,4,8,31392,6600000000000,2492026
+SOURCES,2,2,43262,6,12,47088,9900000000000,2509525
+SOURCES,2,3,64862,8,16,62784,13200000000000,2516893
+SOURCES,2,4,86462,10,20,78480,16500000000000,2489806
+SOURCES,2,5,108062,12,24,94176,19800000000000,2486936
+SOURCES,2,6,129662,14,28,109872,23100000000000,2493291
+SOURCES,2,7,151262,16,32,125568,26400000000000,2521107
+SOURCES,2,8,172862,18,36,141264,29700000000000,2516619
+SOURCES,2,9,194462,20,40,156960,33000000000000,2504813
+SOURCES,2,10,216062,22,44,172656,36300000000000,2469837
+SOURCES,2,11,237662,24,48,188352,39600000000000,2530174
+SOURCES,2,12,259262,26,52,204048,42900000000000,2499182
+SOURCES,2,13,280862,28,56,219744,46200000000000,2504456
+SOURCES,2,14,302462,30,60,235440,49500000000000,2544524
+SOURCES,2,15,324062,32,64,251136,52800000000000,2519487
+VALIDATED,0,50
+HORIZON,0,50,132450,194850,5,65512,327560,319,3805,331684,333484,0,600000,327800,9800,11,50879344,24984,2106042,185172,112989
+VALIDATED,1,50
+HORIZON,1,50,132450,194850,5,65512,327560,319,3805,331684,333484,0,600000,327800,9800,9,50569372,28356,1600651,171073,426712
+ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_portable ... SOURCES,2,0,62,2,4,15696,3300000000000,2455621
+SOURCES,2,1,21662,4,8,31392,6600000000000,2468090
+SOURCES,2,2,43262,6,12,47088,9900000000000,2487753
+SOURCES,2,3,64862,8,16,62784,13200000000000,2479405
+SOURCES,2,4,86462,10,20,78480,16500000000000,2489277
+SOURCES,2,5,108062,12,24,94176,19800000000000,2489320
+SOURCES,2,6,129662,14,28,109872,23100000000000,2475922
+SOURCES,2,7,151262,16,32,125568,26400000000000,2512379
+SOURCES,2,8,172862,18,36,141264,29700000000000,2470347
+SOURCES,2,9,194462,20,40,156960,33000000000000,2634027
+SOURCES,2,10,216062,22,44,172656,36300000000000,2474079
+SOURCES,2,11,237662,24,48,188352,39600000000000,2499459
+SOURCES,2,12,259262,26,52,204048,42900000000000,2491971
+SOURCES,2,13,280862,28,56,219744,46200000000000,2474888
+SOURCES,2,14,302462,30,60,235440,49500000000000,2493344
+SOURCES,2,15,324062,32,64,251136,52800000000000,2502674
+VALIDATED,2,50
+PORTABLE,50,331384,331684,9800,51334456
+ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::bench::benchmark_scale_only ... SCALE,1,50,132850,194850,6,59034,327972,319,3843,332134,333534,0,600000,328200,9800,5,895959,25180,857230,166519,410737
+SCALE,1,100,265700,389700,12,59034,655944,319,6871,663134,665934,150,780000,656400,19600,10,1797989,38839,1675193,169695,817929
+SCALE,1,200,531400,779400,23,59034,1311876,319,12889,1325084,1330684,200,1380000,1312800,39200,1,3564841,73406,172215,174420,1628958
+SCALE,1,500,1328500,1948500,56,59034,3279672,319,30943,3310934,3324934,251,3360000,3282000,98000,8,9298569,176724,1367619,167615,4022099
+SCALE,1,1000,2657000,3897000,112,59034,6559344,319,61071,6620734,6648734,302,7740000,6564000,196000,2,17970734,323589,364981,180327,8361108
+ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::each_position_rebuilds_the_same_root ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::links_cover_the_order_and_all_nonces ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::chain::the_same_input_binds_work_to_all_eight_leaves ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::pads::sum_requires_all_shares_and_matches_both_commitments ... ok
+test transaction::fail_stop::funding::compact::trials::exact::conservation::archive::cohort::period::batch::private::replay::horizon::settle::accounting_forks_do_not_change_the_schedule ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 225 filtered out; finished in 359.21s
+
