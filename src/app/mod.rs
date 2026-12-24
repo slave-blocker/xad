@@ -100,7 +100,7 @@ pub const HELP: &str = "XAD isolated development console
   node new ID | node use ID          Create or select a local node
   connect ID [RTT_MS] | disconnect ID  Manage a simulated direct link
   sample ID STRAND                   Compare public mempools
-  template STRAND                    Show signed round, peers and reserved payments
+  template STRAND                    Show round, peers, reservations and rollover needs
   tick MILLISECONDS                  Advance relay and five-second template rounds
   sync ID [STRAND]                   Compare linked histories across all strands
   sides STRAND HEIGHT                Show direct and indirect side confirmations
@@ -501,11 +501,16 @@ impl Console {
             ["disconnect", id] => self.network.disconnect(self.selected, amount(id)?)?,
             ["tick", ms] => self.network.tick(amount(ms)?)?,
             ["template", s] => {
-                let (round, peers, reserved) = self
-                    .network
-                    .node(self.selected)?
-                    .template_status(strand(s)?);
+                let node = self.network.node(self.selected)?;
+                let strand = strand(s)?;
+                let (round, peers, reserved) = node.template_status(strand);
                 println!("Round {round}   qualifying peers {peers}   reserved payments {reserved}");
+                let (blocks, batches) = node.rollover_status(strand);
+                if blocks > 0 {
+                    println!(
+                        "Rollover   {blocks} blocks still require a batch each   {batches} public batches fit individually for native mining"
+                    );
+                }
             }
             ["sample", id, s] => {
                 let score = self

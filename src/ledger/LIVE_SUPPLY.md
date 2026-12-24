@@ -99,8 +99,10 @@ suffixes. Even an entire temporary window on eight strands has at most
 
 The [difficulty window](../difficulty.rs) compares timestamps modulo
 2^48 seconds. It requires the samples to span less than half that cycle.
-The isolated relay clock rolls over after 2^24 five-second rounds and
-rebases outstanding local timers. Neither clock counts chain cuts.
+The isolated relay uses a separate monotonic millisecond clock for
+five-second template rounds and pending deadlines. Neither clock counts
+chain cuts. Changes to the tip still trigger fresh checks of pending
+payments, including their expiry period.
 
 ## How much prior backing was necessary?
 

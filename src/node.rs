@@ -325,23 +325,6 @@ impl Node {
         }
     }
 
-    pub(crate) fn rebase_clock(&mut self, elapsed: u64) {
-        self.router.rebase_clock(elapsed);
-        // Renew the local signing key before reusing round numbers.
-        self.signer = templates::Signer::new();
-        for pool in &mut self.pools {
-            pool.agreement = templates::Agreement::default();
-            for entry in pool.entries.values_mut() {
-                if let Some(deadline) = entry.embargo.as_mut() {
-                    *deadline = deadline.saturating_sub(elapsed);
-                }
-                if entry.advertised.is_some() {
-                    entry.advertised = Some(0);
-                }
-            }
-        }
-    }
-
     /// Drive fail-safe embargoes and randomized per-link diffusion batches.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Dispatch> {
         if self.halt.is_some() {
@@ -397,6 +380,10 @@ impl Node {
         let mut packing = self.pools[strand.index()].select(chain, solution.extra_bytes());
         let missing = packing.missing_payments();
         if missing > 0 {
+            require(
+                packing.mandatory_batch_blocks() == 0,
+                "rollover needs a complete public renewal batch that fits this block",
+            )?;
             let wallet = miner
                 .wallet
                 .ok_or(Error("miner wallet required for missing payments"))?;

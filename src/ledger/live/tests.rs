@@ -361,6 +361,27 @@ fn a_renewal_must_leave_locked_subsidies_even_without_old_bodies() {
 }
 
 #[test]
+fn each_early_block_needs_its_own_import_even_after_a_surplus() {
+    for boundary in [RETAIN, HISTORY_LIMIT, LOOP_START, MAX_HEIGHT - RETAIN] {
+        for offset in 1..=SPEND_AGE {
+            let h = boundary + offset;
+            assert_eq!(
+                check_batches(h, boundary, 0, 0, 0),
+                Err(Error("missing rollover funding"))
+            );
+            for count in [1, 2, SPEND_AGE] {
+                let fees = count * BATCH_FEES;
+                check_batches(h, boundary, fees + count, fees, count).unwrap();
+            }
+        }
+        // Only the import requirement ends. The block still needs payments.
+        let next = boundary + SPEND_AGE + 1;
+        check_batches(next, boundary, 0, 0, 0).unwrap();
+        assert_eq!(crate::protocol::minimum_payments(next), 16);
+    }
+}
+
+#[test]
 fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
     let strand = Strand::new(0).unwrap();
     let ledger = Ledger::new(strand);

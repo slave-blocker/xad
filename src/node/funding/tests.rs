@@ -93,17 +93,23 @@ fn full_history_optional_attachment_and_respend() {
             .validate_transaction(&tx)
             .is_ok()
     );
+    // Cross the old relay reset with a live public transaction.
+    let interval = crate::node::templates::INTERVAL_MS;
+    let former_reset = 1u64 << 24;
+    network
+        .tick((former_reset - 1) * interval - 600_000)
+        .unwrap();
     network.submit_funded(0, tx.clone(), proof.clone()).unwrap();
     network.tick(600_000).unwrap();
-    // Public inventory survives rollover and is advertised in round zero
-    // under a fresh signing key. An older ballot cannot be reused.
-    let key = network.node(0).unwrap().template_key();
-    network.tick(crate::network::CYCLE_MS - 600_000).unwrap();
-    assert!(network.node(0).unwrap().template_key() != key);
-    assert_eq!(network.node(0).unwrap().template_status(s).0, 0);
-    network.tick(5_000).unwrap();
-    assert_eq!(network.node(0).unwrap().template_status(s).0, 1);
     let miner = network.node(1).unwrap();
+    let key = miner.template_key();
+    let first = miner.pools[s.index()].entries[&id].advertised.unwrap();
+    assert!(first > 0 && first < former_reset);
+    network.tick(2 * interval).unwrap();
+    let miner = network.node(1).unwrap();
+    assert!(miner.template_key() == key);
+    assert_eq!(miner.template_status(s).0, former_reset + 1);
+    assert_eq!(miner.pools[s.index()].entries[&id].advertised, Some(first));
     assert!(miner.attachment(s, &id).is_some());
     assert!(network.node(2).unwrap().attachment(s, &id).is_none());
     let marker = tx.serials().next().unwrap().marker();

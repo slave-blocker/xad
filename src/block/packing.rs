@@ -5,8 +5,8 @@ use crate::amount::DecimalScale;
 use crate::crypto::curve::WIDTH;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::pool::{HEADER_BYTES, SLOT_BYTES};
-use crate::protocol::{STRANDS, coinbase_outputs, subsidy};
-use crate::transaction::Transaction;
+use crate::protocol::{SPEND_AGE, STRANDS, coinbase_outputs, previous_period, subsidy};
+use crate::transaction::{BATCH_SIZE, Transaction};
 use crate::{Hash, Result, require};
 
 pub const SLAVE_TARGET_BYTES: usize = 64 * 1024;
@@ -36,7 +36,8 @@ pub(crate) struct Packing {
     pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
     fee_budget: u64,
-    has_migration: bool,
+    batches: usize,
+    batch_limit: usize,
     remaining: usize,
     batch_extra: usize,
     priority_left: usize,
@@ -46,8 +47,8 @@ pub(crate) struct Packing {
 
 impl Packing {
     pub(crate) fn for_chain(chain: &crate::ledger::Ledger, limit: usize) -> Self {
-        let height = crate::protocol::next_height(chain.height());
-        let carry = if height - 1 == crate::protocol::previous_period(height) {
+        let height = chain.next_height();
+        let carry = if height - 1 == previous_period(height) {
             0
         } else {
             chain.pool_balance(chain.height()).expect("retained tip")
@@ -62,8 +63,7 @@ impl Packing {
     }
 
     #[cfg(test)]
-    pub(crate) fn at_rollover(height: u64, scale: DecimalScale) -> Self {
-        let limit = crate::difficulty::History::default().weight_limit();
+    pub(crate) fn at_rollover(height: u64, scale: DecimalScale, limit: usize) -> Self {
         Self::new(height, limit, limit, scale, 0)
     }
 
@@ -76,7 +76,8 @@ impl Packing {
             height,
             scale,
             bodies: Vec::new(),
-            has_migration: false,
+            batches: 0,
+            batch_limit: usize::MAX,
             carry,
             fee_budget: u64::MAX - subsidy(height),
             remaining,
@@ -85,6 +86,35 @@ impl Packing {
             current_bytes: 0,
             target: SLAVE_TARGET_BYTES,
         }
+    }
+
+    /// Including this master, how many more blocks need a complete batch
+    /// before the first current-period payments can mature?
+    pub(crate) fn mandatory_batch_blocks(&self) -> usize {
+        let start = previous_period(self.height);
+        if start == 0 {
+            return 0;
+        }
+        (SPEND_AGE + 1).saturating_sub(self.height - start) as usize
+    }
+
+    /// Local mining policy. Spend at least one available batch now and
+    /// leave one for each later mandatory block when possible. A peer can
+    /// still mine several batches together under the usual weight rules.
+    pub(crate) fn plan_rollover(
+        &mut self,
+        public_batch_sizes: impl Iterator<Item = usize>,
+    ) -> usize {
+        let blocks = self.mandatory_batch_blocks();
+        if blocks == 0 {
+            return 0;
+        }
+        // A standalone batch has one deduction, one slave and 64 images.
+        let overhead = SLOT_BYTES + SLAVE_HEADER + SUMMARY_HEADER + WIDTH * BATCH_SIZE;
+        let limit = (self.remaining + self.batch_extra).saturating_sub(overhead);
+        let ready = public_batch_sizes.filter(|&bytes| bytes <= limit).count();
+        self.batch_limit = ready.saturating_sub(blocks - 1).max(1);
+        ready
     }
 
     pub(crate) fn missing_payments(&self) -> usize {
@@ -104,10 +134,7 @@ impl Packing {
         }
         // Exceed the standard limit only for an indivisible batch alone.
         // Never spend the priority reservation or merge-mining allowance.
-        if self.batch_extra == 0
-            || !self.bodies.is_empty()
-            || tx.signed_payments() != crate::transaction::BATCH_SIZE
-        {
+        if self.batch_extra == 0 || !self.bodies.is_empty() || tx.signed_payments() != BATCH_SIZE {
             return false;
         }
         let prior = self.remaining;
@@ -146,7 +173,11 @@ impl Packing {
         if tx.scale() != self.scale || tx.fee() > self.fee_budget {
             return false;
         }
-        let additional = usize::from(!self.has_migration && tx.migration() > 0);
+        let batch = tx.signed_payments() == BATCH_SIZE;
+        if batch && self.batches >= self.batch_limit {
+            return false;
+        }
+        let additional = usize::from(self.batches == 0 && batch);
         let start = self.bodies.is_empty() || self.current_bytes + bytes > self.target;
         let mut cost = bytes + WIDTH * tx.images().count() + additional * SLOT_BYTES;
         if start {
@@ -167,11 +198,63 @@ impl Packing {
             self.current_bytes = SLAVE_HEADER;
         }
         let last = self.bodies.last_mut().expect("started a slave");
-        self.has_migration |= tx.migration() > 0;
+        self.batches += usize::from(batch);
         last.transactions.push(tx.clone());
         self.current_bytes += bytes;
         self.remaining -= cost;
         self.fee_budget -= tx.fee();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{HISTORY_LIMIT, MAX_HEIGHT, RETAIN, next_height};
+
+    fn packing(height: u64) -> Packing {
+        Packing::at_rollover(height, DecimalScale::at_height(height), MAX_BLOCK_BYTES)
+    }
+
+    #[test]
+    fn only_the_first_ten_blocks_of_later_periods_require_batches() {
+        assert_eq!(packing(1).mandatory_batch_blocks(), 0);
+        for end in [RETAIN, HISTORY_LIMIT, MAX_HEIGHT] {
+            let first = next_height(end);
+            for offset in 0..=10 {
+                let mut block = packing(first + offset);
+                assert_eq!(block.mandatory_batch_blocks(), 10 - offset as usize);
+                block.plan_rollover([400_000; 10].into_iter());
+                if offset == 10 {
+                    assert_eq!(block.batch_limit, usize::MAX);
+                } else {
+                    assert_eq!(block.batch_limit, 1 + offset as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conserve_scarce_batches_without_waiting_for_more() {
+        // Model the available stock with no new arrivals and enough space
+        // to pack it all at once. Actual inclusion still checks every proof.
+        for initial in 0..=15usize {
+            let mut stock = initial;
+            let mut mined = 0;
+            for offset in 1..=SPEND_AGE {
+                let mut block = packing(RETAIN + offset);
+                let sizes = std::iter::repeat_n(400_000, stock).chain([MAX_BLOCK_BYTES]);
+                let ready = block.plan_rollover(sizes);
+                assert_eq!(ready, stock);
+                let used = ready.min(block.batch_limit);
+                if used == 0 {
+                    break;
+                }
+                stock -= used;
+                mined += 1;
+            }
+            assert_eq!(mined, initial.min(SPEND_AGE as usize));
+            assert_eq!(stock, 0);
+        }
     }
 }

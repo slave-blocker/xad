@@ -1,5 +1,5 @@
-//! Dandelion++ routing and peer observations. Time is in milliseconds.
-//! The local event loop rebases pending deadlines on clock rollover. No route, timer or score enters a block.
+//! Dandelion++ routing and peer observations. Time is monotonic milliseconds
+//! supplied by the local event loop. No route, timer or score enters a block.
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{STRANDS, Strand};
 use crate::transaction::Transaction;
@@ -111,7 +111,7 @@ impl Decode for Inventory {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reputation {
-    pub observations: u16,
+    pub observations: u64,
     pub basis_points: u16,
 }
 
@@ -130,6 +130,21 @@ impl Reputation {
         };
         self.observations = self.observations.saturating_add(1);
     }
+}
+
+#[test]
+fn peer_observations_keep_counting_past_65535() {
+    let inventory = Inventory::new(Strand::all()[0], std::iter::once([1; 32]));
+    let mut score = Reputation {
+        observations: u64::from(u16::MAX),
+        basis_points: 6000,
+    };
+    score.observe(&inventory, &inventory);
+    assert_eq!(score.observations, 65_536);
+    assert_eq!(score.basis_points, 7000);
+    score.observations = u64::MAX;
+    score.observe(&inventory, &inventory);
+    assert_eq!(score.observations, u64::MAX);
 }
 
 struct Link {
@@ -161,15 +176,6 @@ fn after(now: u64, mean: f64, rng: &mut impl CryptoRngCore) -> u64 {
 }
 
 impl Router {
-    pub(crate) fn rebase_clock(&mut self, elapsed: u64) {
-        self.until = self.until.saturating_sub(elapsed);
-        for link in self.links.values_mut() {
-            if let Some(deadline) = link.flush_at.as_mut() {
-                *deadline = deadline.saturating_sub(elapsed);
-            }
-        }
-    }
-
     pub fn connect(&mut self, peer: Peer, direction: Direction) -> Result<()> {
         require(
             self.links.len() < MAX_PEERS && !self.links.contains_key(&peer),

@@ -138,16 +138,35 @@ fn check_signed_batch(start: u64) -> Result<()> {
     assert!(tx.verify(&chain).is_err());
     chain.anchor[0] ^= 1;
     let height = chain.next_height();
-    let mut packing = Packing::at_rollover(height, chain.next_scale());
+    let standard = crate::difficulty::History::default().weight_limit();
+    let mut packing = Packing::at_rollover(height, chain.next_scale(), standard);
     assert_eq!(packing.missing_payments(), 16);
     assert!(packing.push_public(&tx, bytes.len()));
     assert_eq!(packing.missing_payments(), 0);
     // Simulate the cached wire charge for a batch with additional ranges.
-    let mut extended = Packing::at_rollover(height, chain.next_scale());
+    let mut extended = Packing::at_rollover(height, chain.next_scale(), standard);
     assert!(!extended.push_priority(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, crate::block::BATCH_BLOCK_FLOOR));
     assert!(extended.push_public(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, bytes.len()));
+    // Reuse a transaction solely to charge its wire cost. Both packing
+    // passes must share the same limit, even with ample room in the block.
+    let roomy = || {
+        Packing::at_rollover(
+            height,
+            chain.next_scale(),
+            crate::difficulty::MAX_BLOCK_BYTES,
+        )
+    };
+    let mut scarce = roomy();
+    assert_eq!(scarce.plan_rollover([bytes.len(); 10].into_iter()), 10);
+    assert!(scarce.push_priority(&tx, bytes.len()));
+    assert!(!scarce.push_public(&tx, bytes.len()));
+    let mut surplus = roomy();
+    assert_eq!(surplus.plan_rollover([bytes.len(); 11].into_iter()), 11);
+    assert!(surplus.push_priority(&tx, bytes.len()));
+    assert!(surplus.push_public(&tx, bytes.len()));
+    assert!(!surplus.push_public(&tx, bytes.len()));
     let miner = Account::generate(&mut OsRng);
     let mut tips = [[0; 32]; crate::protocol::STRANDS];
     tips[chain.strand().index()] = chain.anchor;
@@ -205,6 +224,27 @@ fn check_signed_batch(start: u64) -> Result<()> {
     assert!(forged.verify(&chain).is_err());
     assert!(Transaction::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     if let Some(mut replay) = replay {
+        // A private stem must neither count toward the public batch supply
+        // nor enter a template before it becomes public.
+        let strand = replay.strand();
+        let mut node = crate::node::Node::new();
+        *node.history.ledger_mut(strand) = replay.clone();
+        node.connect(1, crate::relay::Direction::Outgoing)?;
+        assert_eq!(node.rollover_status(strand), (10, 0));
+        let stem = node.submit(tx.clone(), 0)?.expect("one outgoing stem");
+        assert_eq!(node.rollover_status(strand), (10, 0));
+        assert_eq!(
+            node.assemble(test_solution(node.tips()), height * 120, miner.address())
+                .err(),
+            Some(Error(
+                "rollover needs a complete public renewal batch that fits this block"
+            ))
+        );
+        node.receive(1, stem.packet, 1)?;
+        assert_eq!(node.rollover_status(strand), (10, 1));
+        let selected = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
+        assert_eq!(selected.master().renewal_batches(), 1);
+        assert_eq!(selected.transactions().next().unwrap().id(), tx.id());
         let before = replay.supply().remaining;
         replay.append(block, &mut Work, height * 120)?;
         assert_eq!(replay.period_anchor(), chain.anchor);

@@ -97,6 +97,10 @@ XAD dev   node 1   peers [0]   mining off
 The two nodes are connected. Both public mempools are empty, so there are
 no payments to compare. `tick 5000` advances the simulation by five seconds.
 All eight heights stay at zero until a node accepts a valid block.
+The local relay clock advances monotonically. Five-second template rounds
+continue past round 16,777,216 without resetting the age of public payments
+or clearing deferred decisions. The node tracks peer observations with a
+64-bit counter outside consensus.
 
 Next, compare the reward on strand 2 before and after the first history cut.
 You can inspect the schedule without mining 691,200 blocks.
@@ -155,10 +159,16 @@ are the only mature rewards. They must fund 16 separate payments. If the
 public mempool is short, the miner needs enough eligible wallet outputs to
 fill the remaining slots with genuine current-period self-transfers.
 
-After a rollover, no current outputs are mature for the first ten heights.
-Each of those blocks needs at least one complete batch. The 64 independently
-signed renewals count toward the minimum of 16. **A strand can stall** if a
-batch is missing. There is no bootstrap reset or single-wallet fallback.
+The first ten masters of every later 16-month period each need a complete
+renewal batch. The first such period starts at block 345,601, before the
+first history cut. Each batch supplies 64 signed renewals, satisfying the
+minimum of 16 while current outputs are immature.
+
+Use `template 2` to see how many of those blocks remain on strand 2 and how
+many public batches fit individually. The local miner saves a batch for
+each later mandatory block when possible. **A strand can still stall** if
+it runs out. See [rollover availability](src/transaction/RENEWALS.md#rollover-and-availability)
+for the limits of this policy.
 
 See [protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
 
