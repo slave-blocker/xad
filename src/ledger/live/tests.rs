@@ -436,6 +436,10 @@ fn early_blocks_allow_zero_batches_but_no_unfunded_fees() {
                 for count in [1, 2, SPEND_AGE] {
                     let fees = count * BATCH_FEES;
                     check_batches(h, boundary, fees + count, fees, count, age).unwrap();
+                    check_batches(h, boundary, fees + count + 9, fees + 9, count, age).unwrap();
+                    assert!(
+                        check_batches(h, boundary, fees + count, fees - 1, count, age).is_err()
+                    );
                     assert!(
                         check_batches(h, boundary, fees + count, fees + 1, count, age).is_err()
                     );

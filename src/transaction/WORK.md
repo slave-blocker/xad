@@ -1,18 +1,46 @@
 # Sender work and block expansion
 
-Every payment carries a work stamp authorized by its spender. The wallet
-solves it once, before CLSAG signing. The recipient can be offline. A miner
-can include the payment or leave it pending. Raising the level requires a
-new signature from the spender. A valid stamp proves a qualifying result
-was signed. It cannot identify the computer that searched for it or rule
-out outsourcing.
+A payment that fits inside the baseline needs no transaction PoW. To
+qualify for expansion, its sender chooses a level and solves a work stamp
+before signing. The fee and stamp are part of the CLSAG message. Changing
+either requires a fresh signature. The recipient can be offline. A valid
+stamp proves a qualifying result was signed, without identifying which
+computer performed the search.
 
-The fixed transfer fee is one atom (0.0001 XAD) per signed payment at
-every level. Swap funding, claims and refunds each count as a payment.
-Each of the 64 renewal members pays one atom and supplies a separate stamp.
-The coinbase requires no payment stamp. RandomX tickets, block rewards and
-confirmation counts are independent of sender work. Expansion incurs no
-extra monetary charge or reduction in subsidy.
+The sender bids a total fee in atoms. The minimum and default are both
+one atom (0.0001 XAD). Swap funding, claims and refunds each carry a bid.
+A [renewal batch](RENEWALS.md) combines the 64 signed member fees. All
+bids are public, so an unusual fee can make a payment easier to recognize.
+The miner receives the scheduled subsidy plus the verified fees. Expansion
+does not reduce the subsidy or change the RandomX ticket.
+
+## Local selection
+
+When building a block, the node orders public candidates by descending
+fee per byte of the complete serialized transaction. For a batch, it uses
+the sum of member fees divided by the encoded batch size. To compare A
+and B, it compares `fee_A × bytes_B` and `fee_B × bytes_A` as 128-bit
+integers. For instance, 8 atoms for 8,000 bytes wins against 10 atoms for
+15,000 bytes if both payments qualify.
+
+The miner tries each payment at its turn and skips one that cannot fit or
+lacks the required work. A payment with extra work has no ranking advantage.
+Here is a race for a position that takes a 15,000-byte payment into the
+110–120% band. All three payments have that size.
+
+| Fee | Signed level | Outcome |
+|---:|---:|---|
+| 100 atoms | 0 | Ineligible at this position |
+| 7 atoms | 2 | Wins this position |
+| 3 atoms | 4 | Considered for the next position |
+
+Equal fee rates use the peer-agreement order first, then the earliest
+public round and transaction ID. Private stems stay out. Only selected
+payments supported by the peer panel can enter the existing local omission
+review, up to a quarter of the payment budget. This review can briefly
+defer a block. It cannot reserve space ahead of a higher bid. Fee ranking
+is a local policy because validators cannot know every bid a miner saw.
+They can independently enforce work, fee bounds and balance.
 
 ## Choosing a level
 
@@ -21,21 +49,23 @@ level 3 for new transactions. Levels run from 0 to 10. Opening a wallet
 resets it to 0. Existing signed payments keep their level, including
 prepared swap transactions. Wallets never need to respond to a miner.
 
-| Level | Expected trials | Multiple of base work | Ceiling at a 300,000-byte baseline |
+| Level | Expected trials | Multiple of 4,096 trials | Ceiling at a 300,000-byte baseline |
 |---:|---:|---:|---:|
-| 0 | 4,096 | 1× | 300,000 bytes |
+| 0 | 0 | No work | 300,000 bytes |
 | 1 | 8,192 | 2× | 330,000 bytes |
 | 2 | 16,384 | 4× | 360,000 bytes |
 | 3 | 32,768 | 8× | 390,000 bytes |
+| 4 | 65,536 | 16× | 420,000 bytes |
 | 5 | 131,072 | 32× | 450,000 bytes |
+| 6 | 262,144 | 64× | 480,000 bytes |
+| 7 | 524,288 | 128× | 510,000 bytes |
+| 8 | 1,048,576 | 256× | 540,000 bytes |
+| 9 | 2,097,152 | 512× | 570,000 bytes |
 | 10 | 4,194,304 | 1,024× | 600,000 bytes |
 
-These are geometric expectations assuming independent uniform hashes.
-An individual solution can take one try. No level guarantees inclusion.
-The local builder considers the reserved peer-agreement list first, then
-public transactions in order of first advertised round and transaction ID.
-Private stems stay out. Nodes enforce the work rules even if a different
-miner chooses a different order.
+For levels 1 through 10 the expected trials assume independent uniform
+hashes. An individual solution can take one try. No level guarantees
+inclusion.
 
 ## Exact validation rule
 
@@ -44,26 +74,28 @@ Let B be the greater of 300,000 bytes and the median of the previous
 at startup. For an even count, round the midpoint down. W is the full
 encoded block length including signed master, ticket, any merged-mining
 proof, repeated key images, all summaries, slave headers and coinbase.
-Let T[i] be the sum of serialized transaction lengths at signed level i.
-For each integer k from 0 through 10, require
+Let t[i] be each serialized payment length in block order and L[i] its
+signed level. The overhead H is W minus the sum of those lengths.
+Require H ≤ B and W ≤ min(2B, 32 MiB). For every payment i require
 
 ```text
-W − sum(T[i] for i > k) ≤ floor(B × (10 + k) / 10)
+H + sum(t[j] for j ≤ i) ≤ floor(B × (10 + L[i]) / 10)
 ```
 
-Also require W ≤ 32 MiB. The last inequality at k = 10 limits W to twice
-B. The first charges all framing overhead and all base-level transactions
-against B. Each intermediate inequality counts that same overhead plus
-every transaction at or below k. This is equivalent to checking the
-cumulative bytes after sorting by ascending level. The verifier uses
-eleven byte totals, so reordering the same payload cannot change the
-result at a fixed W. A transaction that straddles a threshold must
-qualify for its last byte.
+All overhead counts before the first payment. Each payment must qualify
+for the band containing its last byte, even when it straddles a threshold.
+Work on an earlier payment cannot cover a later one. At B = 300,000,
+a level-0 payment ending at byte 300,001 fails even if the previous
+payment supplied level 10.
 
-For example, with B = 300,000, a block containing 300,000 base bytes
-including overhead and 25,000 level-1 bytes passes. Moving one byte from
-level 1 into base bytes fails, even though W stays at 325,000. A tiny
-level-10 payment cannot authorize extra level-0 payload.
+The [builder and verifier](../block/packing.rs) maintain one running
+ceiling C, initialized to B. On adding a transaction with length t and
+level L, set C to the smaller of C + t and floor(B × (10 + L) / 10).
+The first term preserves all previous limits because the new payload
+sits after every earlier payment. The second enforces the new payment's
+own limit. Checking W ≤ C therefore accounts for new header bytes against
+all earlier limits as well. This check is independent of the fee ordering
+policy and applies in the actual order chosen by the miner.
 
 The existing [renewal exception](RENEWALS.md#rollover-and-availability)
 keeps a single indivisible batch eligible on a quiet strand. When a block
@@ -73,15 +105,20 @@ Mixed blocks and larger blocks use the normal inequalities, with the
 lowest signed member level applied to the entire batch. The 64 KiB slave
 packing rule and its single oversized transaction exception still apply.
 
-## Version 9 wire format
+## Version 10 wire format
 
 The low 32 bits of the period word carry the boundary. Its upper 32 bits
 carry the stamp. The stamp is `(level << 28) | nonce`. Levels 11 through
-15 are invalid. The wallet tries counters from 0 through 2²⁸ − 1 and
+15 are invalid. Level 0 must have a zero counter and skips the search.
+For other levels, the wallet tries counters from 0 through 2²⁸ − 1 and
 reports failure on exhaustion. This adds zero bytes to a current-period
-payment. A combined renewal has a zero header stamp and carries 64 stamps
-in member order. The collector hashes the signed member IDs into an
-ordered chain with a fresh seed and records its final digest.
+payment. A combined renewal has a zero header stamp. Its seal carries
+64 public fees encoded as canonical unsigned LEB128, then 64 stamps, both
+in member order. Verification checks the sum against the header fee and
+reconstructs every signed member with its own fee and stamp. Bids from
+1 through 127 atoms occupy one byte each, adding 64 bytes to a batch
+if every bid is in that range. The collector hashes the signed member
+IDs into an ordered chain with a fresh seed and records its final digest.
 
 Use [XAD's hash function](../crypto/mod.rs), which takes 32 output bytes
 from SHAKE256 after the raw prefix `XAD/dev/1` and the domain and fields,
@@ -89,18 +126,18 @@ each prefixed by its own little-endian 64-bit byte length.
 
 ```text
 statement = encode(core with zero stamp) || encode(projection)
-seed      = hash("sender/statement/v9", statement)
-digest    = hash("sender/work/v9", seed, little_endian_u32(stamp))
+seed      = hash("sender/statement/v10", statement)
+digest    = hash("sender/work/v10", seed, little_endian_u32(stamp))
 ```
 
-Require at least `12 + level` leading zero bits, starting with the most
-significant bit of the first digest byte. The statement includes the
+Nonzero levels require at least `12 + level` leading zero bits, starting
+with the most significant bit of the first digest byte. The statement includes the
 strand, period anchor, inputs, outputs, embedded proofs and the current
 payment tag or renewal directory. A detached proof or masked share is
 bound by its digest. The CLSAG message uses the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
-Version 8 signed transactions and snapshots are incompatible. Start
+Pre-v10 signed transactions and snapshots are incompatible. Start
 with a fresh development chain. Locally pruned records rely on pins
 created after full validation. Only full bodies permit independent
 verification. This mechanism prices block admission in expected work.
@@ -113,16 +150,17 @@ The [full-block test](../block/packing/tests.rs) funds separate wallets
 on the first 90 masters and builds a candidate for height 91. It uses
 real payment proofs, signatures, wire encoding and ledger validation
 with a simulated ticket hash. The candidate exceeds 300,000 bytes by
-at most 10%. The node rejects it at level 0 and keeps its tip. After
-the last sender creates a level-1 payment, a block with the same payment
-count and reward passes. The test also checks the packer's byte estimate
-against the serialized candidate.
+at most 10%. The node rejects it at level 0 and keeps its tip. The miner then
+skips an ineligible higher bid and includes a 7-atom level-1 bid ahead of
+a 3-atom level-2 bid. The test checks the final reward, the packer's byte
+estimate and the receiving node's acceptance. The [peer test](../node/funding/tests.rs)
+checks the ranking when four voters endorse only the lowest bid.
 
 Run the focused tests from the repository root with local dependencies.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
-cargo test --release --locked --offline --all-features -- --include-ignored sender_work
+cargo test --release --locked --offline --all-features -- --include-ignored sender_work fee_rate_bids
 cargo test --release --locked --offline --all-features -- compact_payments_include_their_proofs_in_slaves
 cargo test --release --locked --offline --all-features -- --ignored signed_renewal_batch
 ```

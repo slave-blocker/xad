@@ -4,7 +4,7 @@ use super::super::Stored;
 use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
 use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, coinbase_outputs, reward_share};
-use crate::transaction::{BATCH_SIZE, PAYMENT_FEE, PAYMENT_LIMIT, Transaction};
+use crate::transaction::{BATCH_SIZE, PAYMENT_LIMIT, Transaction, check_payment_fee};
 use crate::{Error, RING_SIZE, Result, require};
 use std::sync::Arc;
 
@@ -53,9 +53,9 @@ impl Decode for Transfer {
         let count = u8::decode(input)?;
         require(
             match (moved, usize::from(count), usize::from(outputs)) {
-                (0, 1..=PAYMENT_LIMIT, 1..=PAYMENT_LIMIT) => fee == PAYMENT_FEE,
+                (0, 1..=PAYMENT_LIMIT, 1..=PAYMENT_LIMIT) => check_payment_fee(fee, 1).is_ok(),
                 (1.., BATCH_SIZE, BATCH_SIZE) => {
-                    fee == BATCH_SIZE as u64 * PAYMENT_FEE && moved > fee
+                    check_payment_fee(fee, BATCH_SIZE).is_ok() && moved > fee
                 }
                 _ => false,
             },

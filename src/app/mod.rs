@@ -103,7 +103,7 @@ pub const HELP: &str = "XAD isolated development console
   node new ID | node use ID          Create or select a local node
   connect ID [RTT_MS] | disconnect ID  Manage a simulated direct link
   sample ID STRAND                   Compare public mempools
-  template STRAND                    Show round, peers and reserved payments
+  template STRAND                    Show round, peers and payments under review
   tick MILLISECONDS                  Advance relay and five-second template rounds
   sync ID [STRAND]                   Compare linked histories across all strands
   sides STRAND HEIGHT                Show local, side and total confirmations
@@ -119,7 +119,8 @@ pub const HELP: &str = "XAD isolated development console
   import NAME                        Verify a block in .xad-expiry/blocks/
   wallet new NAME | wallet open NAME | wallet close NAME
   work NAME [LEVEL]                  Show or set sender work for new transactions (0 through 10)
-                                     Each level doubles expected work. Reopening resets to level 0.
+                                     0 disables work. Levels 1–10 cover expansion at 2x–1024x.
+                                     Reopening resets to level 0.
   address NAME                       Print a public payment address as hex
   balance NAME STRAND | coins NAME STRAND
   scan-for-scammers NAME STRAND      Review confirmed spending and check payment backing
@@ -134,8 +135,8 @@ pub const HELP: &str = "XAD isolated development console
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
   pay FROM TO STRAND AMOUNT [FEE]    Pay an open wallet name or a public address in hex
   pay-offline FROM TO STRAND AMOUNT [FEE]  Alias for pay. The recipient can be offline
-  renew-share NAME STRAND HEIGHT INDEX [TO]
-                                     Print one signed submission for the full value less one atom
+  renew-share NAME STRAND HEIGHT INDEX [TO] [fee FEE]
+                                     Print one signed submission for the full value less the fee.
                                      TO is an open wallet name or address hex. Omit for self.
   renew-add HEX                      Check and add one submission to a local batch
   renew-submit STRAND DIRECTORY      Verify and relay a complete batch
@@ -147,7 +148,8 @@ pub const HELP: &str = "XAD isolated development console
   help | quit
 
 Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts.
-The fixed fee is one atom. Omit FEE or supply 1 or 0.0001XAD.
+Fees are public bids. The minimum and default are one atom (0.0001 XAD).
+Omitting FEE on a swap funding retry reuses the saved fee.
 Block numbers run from 1 through 691200 and repeat. Swap deadlines stay in the current period.
 Slave indices start at zero. Shortening a window discards older local bodies.
 Use XAD_WALLET_PASSWORD through the process environment. No mining starts.";
@@ -183,8 +185,14 @@ fn money(s: &str) -> Result<u128> {
 fn payment_fee(args: &[&str]) -> Result<u64> {
     match args {
         [] => Ok(PAYMENT_FEE),
-        [fee] if money(fee)? == u128::from(PAYMENT_FEE) => Ok(PAYMENT_FEE),
-        _ => Err(Error("the fee is fixed at one atom")),
+        [fee] => {
+            let atoms = u64::try_from(money(fee)?).map_err(|_| Error("fee overflow"))?;
+            if atoms < PAYMENT_FEE {
+                return Err(Error("the fee must be at least one atom"));
+            }
+            Ok(atoms)
+        }
+        _ => Err(Error("expected a single fee bid")),
     }
 }
 
@@ -263,6 +271,19 @@ impl Console {
         mining::decode(to, 152)
             .and_then(|bytes| Address::from_bytes(&bytes))
             .map_err(|_| Error("expected an open wallet name or a valid payment address"))
+    }
+
+    fn renewal_terms(&self, wallet: &Wallet, args: &[&str]) -> Result<(Address, u64)> {
+        let (to, fee) = match args {
+            [to @ .., "fee", bid] => (to, payment_fee(&[bid])?),
+            _ => (args, PAYMENT_FEE),
+        };
+        let recipient = match to {
+            [] => wallet.address(),
+            [to] => self.recipient(to)?,
+            _ => return Err(Error("expected [TO] [fee FEE] for a renewal")),
+        };
+        Ok((recipient, fee))
     }
 
     fn status(&self) -> Result<()> {
@@ -529,8 +550,10 @@ impl Console {
             ["template", s] => {
                 let node = self.network.node(self.selected)?;
                 let strand = strand(s)?;
-                let (round, peers, reserved) = node.template_status(strand);
-                println!("Round {round}   qualifying peers {peers}   reserved payments {reserved}");
+                let (round, peers, reviewed) = node.template_status(strand);
+                println!(
+                    "Round {round}   qualifying peers {peers}   payments under review {reviewed}"
+                );
             }
             ["sample", id, s] => {
                 let score = self
@@ -717,10 +740,14 @@ impl Console {
                     wallet.set_work_level(WorkLevel::new(level)?);
                 }
                 let level = wallet.work_level().level();
-                println!(
-                    "Wallet {name}   work level {level}   {}x expected base work   resets to 0 on reopen",
-                    1u32 << level
-                );
+                if level == 0 {
+                    println!("Wallet {name}   work level 0   no transaction PoW");
+                } else {
+                    println!(
+                        "Wallet {name}   work level {level}   {}x reference work   resets to 0 on reopen",
+                        1u32 << level
+                    );
+                }
             }
             ["address", name] => println!("{}", mining::hex(&self.wallet(name)?.address().bytes())),
             ["scan-for-scammers", name, s] => {
@@ -835,11 +862,9 @@ impl Console {
                         .map_err(|_| Error("invalid output index"))?,
                 };
                 let wallet = self.wallet(name)?;
-                let submission = match destination {
-                    [] => wallet.renewal_submission(chain, id)?,
-                    [to] => wallet.renewal_submission_to(chain, id, self.recipient(to)?)?,
-                    _ => return Err(Error("a renewal accepts one destination and no amount")),
-                };
+                let (recipient, fee) = self.renewal_terms(wallet, destination)?;
+                let submission =
+                    wallet.renewal_submission_to_with_fee(chain, id, recipient, fee)?;
                 println!("{}", mining::hex(&submission.bytes()));
             }
             ["renew-add", hex] => {
@@ -968,7 +993,10 @@ impl Console {
                         status.first, status.second
                     );
                 } else {
-                    let fee = payment_fee(&words[3..])?;
+                    let fee = match (words[0], &words[3..]) {
+                        ("fund", []) => item.wallet.prepared_swap_fee(id)?.unwrap_or(PAYMENT_FEE),
+                        (_, args) => payment_fee(args)?,
+                    };
                     let tx = match words[0] {
                         "fund" => item.wallet.fund_swap(id, a, b, fee)?,
                         "claim" => item.wallet.claim_swap(id, a, b, fee)?,
@@ -1088,6 +1116,40 @@ mod tests {
         ] {
             assert!(console.recipient(invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fee_bids_are_exact_positive_atoms() {
+        assert_eq!(payment_fee(&[]), Ok(PAYMENT_FEE));
+        assert_eq!(payment_fee(&["1"]), Ok(1));
+        assert_eq!(payment_fee(&["0.0007XAD"]), Ok(7));
+        assert_eq!(payment_fee(&["25"]), Ok(25));
+        assert_eq!(payment_fee(&["18446744073709551615"]), Ok(u64::MAX));
+        for bid in ["0", "0.0000XAD", "-1", "0.00001XAD", "18446744073709551616"] {
+            assert!(payment_fee(&[bid]).is_err());
+        }
+        assert!(payment_fee(&["5", "10"]).is_err());
+    }
+
+    #[test]
+    fn renewal_fee_bids_are_explicit_and_independent_of_destination() -> Result<()> {
+        let console = Console::new()?;
+        let owner = Wallet::new();
+        let other = Wallet::new().address();
+        let hex = mining::hex(&other.bytes());
+        for (args, address, amount) in [
+            (vec![], owner.address(), PAYMENT_FEE),
+            (vec![hex.as_str()], other, PAYMENT_FEE),
+            (vec!["fee", "2"], owner.address(), 2),
+            (vec![hex.as_str(), "fee", "0.0015XAD"], other, 15),
+        ] {
+            let (to, fee) = console.renewal_terms(&owner, &args)?;
+            assert!(to == address);
+            assert_eq!(fee, amount);
+        }
+        assert!(console.renewal_terms(&owner, &[&hex, "2"]).is_err());
+        assert!(console.renewal_terms(&owner, &["fee", "0"]).is_err());
         Ok(())
     }
 

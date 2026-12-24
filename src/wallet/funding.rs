@@ -85,14 +85,26 @@ impl Wallet {
         self.renewal_submission_to(chain, id, self.address())
     }
 
-    /// Send the entire converted receipt, less the one-atom fee, to one
-    /// address. The recipient can be offline. There is no change output.
+    /// Send the entire converted receipt less the default fee.
     pub fn renewal_submission_to(
         &self,
         chain: &Ledger,
         id: OutputId,
         recipient: Address,
     ) -> Result<transaction::RenewalSubmission> {
+        self.renewal_submission_to_with_fee(chain, id, recipient, transaction::PAYMENT_FEE)
+    }
+
+    /// The selected fee is public. The recipient receives the converted
+    /// amount less this fee in a single output and can be offline.
+    pub fn renewal_submission_to_with_fee(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        recipient: Address,
+        fee: u64,
+    ) -> Result<transaction::RenewalSubmission> {
+        check_fee(fee)?;
         require(
             older_period(chain.first_height(), chain.next_height())
                 == Some(previous_period(id.height)),
@@ -114,6 +126,7 @@ impl Wallet {
                 opening,
             },
             recipient,
+            fee,
             self.work_level,
         )
     }

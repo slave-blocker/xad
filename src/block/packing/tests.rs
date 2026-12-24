@@ -6,38 +6,49 @@ fn sender_work_exact_tier_edges() -> Result<()> {
         for level in 0..=MAX_LEVEL {
             let ceiling = baseline * (10 + usize::from(level)) / 10;
             let mut budget = SenderBudget::default();
-            budget.add(WorkLevel::new(level)?, ceiling - 4000);
+            budget.add(WorkLevel::new(level)?, ceiling - 4000, baseline);
             assert!(budget.allows(ceiling, baseline, false));
             assert!(!budget.allows(ceiling + 1, baseline, false));
         }
     }
     let mut budget = SenderBudget::default();
-    budget.add(WorkLevel::new(10)?, MAX_BLOCK_BYTES / 2);
+    budget.add(WorkLevel::new(10)?, MAX_BLOCK_BYTES / 2, 20_000_000);
     assert!(budget.allows(MAX_BLOCK_BYTES, 20_000_000, false));
     assert!(!budget.allows(MAX_BLOCK_BYTES + 1, 20_000_000, false));
     Ok(())
 }
 
 #[test]
-fn sender_work_covers_own_bytes_in_any_order() -> Result<()> {
-    // Include 4,000 bytes of overhead and 296,000 base-level bytes.
-    let low = (WorkLevel::default(), 296_000);
-    let middle = (WorkLevel::new(2)?, 60_000);
-    let high = (WorkLevel::new(10)?, 1_000);
-    for entries in [
-        [low, middle, high],
-        [high, low, middle],
-        [middle, high, low],
-    ] {
-        let mut budget = SenderBudget::default();
-        for (level, bytes) in entries {
-            budget.add(level, bytes);
+fn sender_work_covers_the_last_byte_of_each_payment() -> Result<()> {
+    let base = 300_000;
+    let low = WorkLevel::default();
+    let middle = WorkLevel::new(2)?;
+    let high = WorkLevel::new(10)?;
+    let mut budget = SenderBudget::default();
+    budget.add(low, 296_000, base);
+    budget.add(middle, 60_000, base);
+    budget.add(high, 1_000, base);
+    assert!(budget.allows(361_000, base, false));
+    assert!(!budget.allows(361_001, base, false));
+    // Early excess work cannot sponsor a later payment in the expansion zone.
+    let mut reversed = SenderBudget::default();
+    reversed.add(high, 1_000, base);
+    reversed.add(low, 296_000, base);
+    reversed.add(middle, 60_000, base);
+    assert!(!reversed.allows(361_000, base, false));
+    // A higher level never restricts a later eligible bid. Compare the
+    // running ceiling to a direct prefix check with varying header sizes.
+    for a in 0..=MAX_LEVEL {
+        for b in 0..=MAX_LEVEL {
+            let mut budget = SenderBudget::default();
+            budget.add(WorkLevel::new(a)?, 296_000, base);
+            budget.add(WorkLevel::new(b)?, 60_000, base);
+            for overhead in [3_999, 4_000, 4_001, 34_000] {
+                let allowed = overhead + 296_000 <= base * (10 + usize::from(a)) / 10
+                    && overhead + 356_000 <= base * (10 + usize::from(b)) / 10;
+                assert_eq!(budget.allows(overhead + 356_000, base, false), allowed);
+            }
         }
-        assert!(budget.allows(361_000, 300_000, false));
-        // An extra header byte cannot borrow the high-level payment's work.
-        assert!(!budget.allows(361_001, 300_000, false));
-        budget.add(middle.0, 1);
-        assert!(!budget.allows(361_001, 300_000, false));
     }
     Ok(())
 }
@@ -46,7 +57,7 @@ fn sender_work_covers_own_bytes_in_any_order() -> Result<()> {
 fn sender_work_solo_batch_exception_is_limited() {
     let mut budget = SenderBudget::default();
     let limit = crate::block::BATCH_BLOCK_FLOOR;
-    budget.add(WorkLevel::default(), limit - 4000);
+    budget.add(WorkLevel::default(), limit - 4000, 300_000);
     assert!(budget.allows(limit, 300_000, true));
     assert!(!budget.allows(limit, 300_000, false));
     assert!(!budget.allows(limit + 1, 300_000, true));
@@ -60,7 +71,6 @@ fn sender_work_controls_expansion_on_a_live_strand() -> Result<()> {
     use crate::node::Node;
     use crate::protocol::{MINER_SHARE, Strand};
     use crate::ticket::{VerifyWork, test_solution};
-    use crate::transaction::PAYMENT_FEE;
     use crate::wallet::Wallet;
     use rand_core::OsRng;
 
@@ -87,9 +97,10 @@ fn sender_work_controls_expansion_on_a_live_strand() -> Result<()> {
     let baseline = node.ledger(strand).weight_baseline();
     assert_eq!(baseline, 300_000);
     let mut packing = Packing::for_ticket(node.ledger(strand), 0);
-    for sender in &mut senders {
+    let mut candidates = senders.iter_mut();
+    while let Some(sender) = candidates.next() {
         let amount = MINER_SHARE + 1;
-        let tx = sender.send(node.ledger(strand), receiver.address(), amount, PAYMENT_FEE)?;
+        let tx = sender.send(node.ledger(strand), receiver.address(), amount, 10)?;
         let bytes = tx.bytes().len();
         if packing.push_public(&tx, bytes) {
             node.submit(tx, 0)?;
@@ -98,6 +109,7 @@ fn sender_work_controls_expansion_on_a_live_strand() -> Result<()> {
         // Assemble an otherwise ordinary block as if the miner had used
         // a higher median. The receiver derives its own baseline.
         packing.baseline *= 2;
+        packing.budget.ceiling = Some(packing.baseline);
         assert!(packing.push_public(&tx, bytes));
         let estimate = packing.weight;
         let bad = Block::assemble(
@@ -117,16 +129,36 @@ fn sender_work_controls_expansion_on_a_live_strand() -> Result<()> {
         );
         assert_eq!(node.tips(), tips);
 
-        // Only the last sender opts into expansion and signs again.
-        sender.set_work_level(WorkLevel::new(1)?);
-        let expanded = sender.send(node.ledger(strand), receiver.address(), amount, PAYMENT_FEE)?;
-        node.submit(expanded, 0)?;
+        // A no-work bid competes for the same base space, while the
+        // next senders bid for expansion in reverse fee order.
+        node.submit(tx, 0)?;
+        for (level, bid) in [(2, 3), (1, 7)] {
+            let bidder = candidates
+                .next()
+                .expect("enough independently funded wallets");
+            bidder.set_work_level(WorkLevel::new(level)?);
+            let extra = bidder.send(node.ledger(strand), receiver.address(), amount, bid)?;
+            node.submit(extra, 0)?;
+        }
         node.tick(600_000);
         let good = node.assemble(test_solution(tips), time, &miner)?;
         let wire = good.bytes();
-        assert!(wire.len() > baseline && wire.len() <= baseline * 11 / 10);
-        assert_eq!(good.transactions().count(), bad.transactions().count());
-        assert_eq!(good.reward(), bad.reward());
+        assert!(wire.len() > baseline && wire.len() <= baseline * 12 / 10);
+        let normal = bad.transactions().count() - 1;
+        let mut expected = vec![10; normal];
+        expected.extend([7, 3]);
+        assert_eq!(
+            good.transactions()
+                .map(Transaction::fee)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            good.transactions()
+                .take(normal)
+                .all(|t| t.work_level().level() == 0)
+        );
+        assert_eq!(good.reward(), subsidy(91) + expected.iter().sum::<u64>());
         node.accept_with(Block::from_bytes(&wire)?, &mut Work, time)?;
         return Ok(());
     }

@@ -284,18 +284,23 @@ fn both_payment_commands_accept_an_address_without_opening_the_receiver() -> Res
     console.wallets.insert("sender".into(), sender);
     let recipient = super::mining::hex(&Wallet::new().address().bytes());
     for command in ["pay", "pay-offline", "pay-funded"] {
-        for fee in ["0", "2"] {
-            assert_eq!(
-                console.command(&[command, "sender", "sender", "2", "100", fee]),
-                Err(Error("the fee is fixed at one atom"))
-            );
-        }
+        assert_eq!(
+            console.command(&[command, "sender", "sender", "2", "100", "0"]),
+            Err(Error("the fee must be at least one atom"))
+        );
+        let insufficient = Err(Error(
+            "insufficient mature current-period funds in one transaction",
+        ));
         assert_eq!(
             console.command(&[command, "sender", "sender", "2", "100"]),
-            Err(Error(
-                "insufficient mature current-period funds in one transaction"
-            ))
+            insufficient
         );
+        for bid in ["2", "0.0015XAD"] {
+            assert_eq!(
+                console.command(&[command, "sender", "sender", "2", "100", bid]),
+                insufficient
+            );
+        }
     }
     for command in ["pay", "pay-offline"] {
         // Both forms reach the sender's balance check on an empty ledger.

@@ -111,10 +111,11 @@ subsidies. Later openings are capped at `L` and must cover at least the
 preceding period's subsidies. A quiet period can have zero imports, since
 its coinbases supply all 16 outputs. At offset `t` with minimum local
 ages `p` for payments and `r` for rewards, if `t ≤ min(p, r)` then only
-complete [batches](../transaction/renewal.rs)
-can pay fees. Each batch pays 64 one-atom fees and must move more than those
-fees. The public verifier releases payment and reward holds separately,
-once per newly eligible height. Use `PoolLedger::apply_amounts_with_ages`
+complete [batches](../transaction/renewal.rs) can pay fees. Each batch
+pays 64 independently signed fees of at least one atom each. Its gross
+transfer must exceed their sum. The public verifier releases payment and
+reward holds separately, once per newly eligible height.
+Use `PoolLedger::apply_amounts_with_ages`
 to replay both ages.
 [Confirmation counting](../node/MATURITY.md) separately checks that the
 ticket commits to 10 distinct confirmations for payments and 60 for

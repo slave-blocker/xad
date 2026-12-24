@@ -316,16 +316,17 @@ fn check_batches(
     batches: u64,
     youngest_age: u64,
 ) -> Result<()> {
-    // The seal requires a positive total after the fixed fee of each batch.
+    // Each signed member pays at least the minimum. The seal requires
+    // a positive remainder for each indivisible batch.
     let batch_fees = batches * BATCH_FEES;
     require(
         (moved == 0) == (batches == 0) && moved >= batch_fees + batches && fees >= batch_fees,
         "inconsistent renewal batches",
     )?;
-    // Until the first current-period output can mature, only the fixed
-    // batch fees are possible. Even age one excludes same-master spending.
+    // Before any new output matures, all bids must come from the
+    // imported value. Even age one excludes same-master spending.
     if boundary != 0 && height - boundary <= youngest_age {
-        require(fees == batch_fees, "unfunded rollover fees")?;
+        require(fees <= moved - batches, "unfunded rollover fees")?;
     }
     Ok(())
 }

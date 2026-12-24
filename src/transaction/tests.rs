@@ -112,19 +112,20 @@ fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
         &chain,
         &index,
         &[spend],
-        &mut [Payment::ordinary(owner.address(), 999)],
-        PAYMENT_FEE,
+        &mut [Payment::ordinary(owner.address(), 975)],
+        25,
         level,
         &mut OsRng,
     )?;
     let tx = Transaction::from_bytes(&tx.bytes())?;
     assert_eq!(tx.work_level(), level);
+    assert_eq!(tx.fee(), 25);
     tx.verify(&chain)?;
 
     let mut legacy = tx.bytes();
-    legacy[0] = 8;
+    legacy[0] = 9;
     assert!(Transaction::from_bytes(&legacy).is_err());
-    for fee in [0, 2] {
+    for fee in [0, crate::amount::CAPACITY, u64::MAX] {
         let mut wrong = tx.clone();
         wrong.core.fee = fee;
         assert!(Transaction::from_bytes(&wrong.bytes()).is_err());
@@ -132,7 +133,7 @@ fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
     }
     let mut invalid = tx.clone();
     for counter in 0..=u8::MAX {
-        invalid.core.stamp = Stamp::from_bits(u32::from(counter))?;
+        invalid.core.stamp = Stamp::from_bits((1 << 28) | u32::from(counter))?;
         if invalid.check_sender_work().is_err() {
             break;
         }
@@ -174,6 +175,10 @@ fn payment_and_swap_settlement() {
         ],
     );
     assert_eq!(tx.migration(), 0);
+    assert_eq!(tx.core.stamp.bits(), 0);
+    let mut rebid = tx.clone();
+    rebid.core.fee = 10;
+    assert!(rebid.verify(&chain).is_err());
     let mut wire = tx.bytes();
     assert_eq!(wire[0], VERSION);
     wire[0] = 6;
@@ -282,6 +287,7 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
             directory: [7; 32],
             commitment: [3; 32],
         },
+        PAYMENT_FEE,
         WorkLevel::default(),
         &mut OsRng,
     )?;

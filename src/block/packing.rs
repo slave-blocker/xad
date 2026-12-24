@@ -34,16 +34,22 @@ pub(super) fn check_size(count: usize, bytes: usize) -> Result<()> {
 
 const STEPS: usize = MAX_LEVEL as usize;
 
-/// Count only the signed payload. Headers, ticket, summaries and rewards
-/// stay charged even at level zero. Wire order never affects eligibility.
+/// All overhead precedes the payments. Each payment must cover the band
+/// containing its last byte in wire order. A later payload increases the
+/// earlier ceilings by its length, while any extra overhead still counts
+/// against every prefix. Keep only the tightest ceiling.
 #[derive(Clone, Copy, Default)]
 struct SenderBudget {
-    bytes: [usize; STEPS + 1],
+    payload: usize,
+    ceiling: Option<usize>,
 }
 
 impl SenderBudget {
-    fn add(&mut self, level: WorkLevel, bytes: usize) {
-        self.bytes[usize::from(level.level())] += bytes;
+    fn add(&mut self, level: WorkLevel, bytes: usize, baseline: usize) {
+        let band = baseline * (STEPS + usize::from(level.level())) / STEPS;
+        let prior = self.ceiling.unwrap_or(baseline);
+        self.ceiling = Some(band.min(prior + bytes));
+        self.payload += bytes;
     }
 
     fn allows(&self, weight: usize, baseline: usize, only_batch: bool) -> bool {
@@ -53,20 +59,9 @@ impl SenderBudget {
         // Keep a single indivisible renewal live on a quiet strand. The
         // exception covers its payload only, never unrelated transactions.
         if only_batch && weight <= super::BATCH_BLOCK_FLOOR {
-            return weight <= baseline + self.bytes.iter().sum::<usize>();
+            return weight <= baseline + self.payload;
         }
-        let mut charged = weight;
-        for level in (0..=STEPS).rev() {
-            if charged > baseline * (STEPS + level) / STEPS {
-                return false;
-            }
-            // Higher levels may pay for their own bytes only.
-            let Some(rest) = charged.checked_sub(self.bytes[level]) else {
-                return false;
-            };
-            charged = rest;
-        }
-        true
+        weight <= self.ceiling.unwrap_or(baseline)
     }
 }
 
@@ -77,7 +72,7 @@ impl Block {
         }
         let mut budget = SenderBudget::default();
         for tx in self.transactions() {
-            budget.add(tx.work_level(), tx.bytes().len());
+            budget.add(tx.work_level(), tx.bytes().len(), baseline);
         }
         let only_batch = self.master().payment_count() == 1 && self.master().renewal_batches() == 1;
         require(
@@ -180,8 +175,8 @@ impl Packing {
         accepted
     }
 
-    /// The reserved pass runs first. Charge its exact incremental wire cost.
-    /// Unused space stays available to the public pass.
+    /// Count a fee-ranked winner toward the local peer review limit only
+    /// if its entire incremental wire cost still fits that allowance.
     pub(crate) fn push_priority(&mut self, tx: &Transaction, bytes: usize) -> bool {
         let before = self.remaining;
         let accepted = self.push(tx, bytes, self.priority_left);
@@ -220,7 +215,7 @@ impl Packing {
             return false;
         }
         let mut budget = self.budget;
-        budget.add(tx.work_level(), bytes);
+        budget.add(tx.work_level(), bytes, self.baseline);
         let weight = self.weight + cost;
         if !budget.allows(weight, self.baseline, batch && self.bodies.is_empty()) {
             return false;

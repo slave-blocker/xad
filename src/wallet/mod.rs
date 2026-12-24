@@ -38,8 +38,8 @@ pub struct Wallet {
 
 fn check_fee(fee: u64) -> Result<()> {
     require(
-        fee == transaction::PAYMENT_FEE,
-        "the fee is fixed at one atom",
+        fee >= transaction::PAYMENT_FEE,
+        "the fee must be at least one atom",
     )
 }
 
@@ -156,7 +156,7 @@ impl Wallet {
         self.work_level
     }
 
-    /// Reopening the wallet restores the base work level. A prepared
+    /// Reopening the wallet restores level zero (no work). A prepared
     /// swap retains its original signed transaction across retries.
     pub fn set_work_level(&mut self, level: WorkLevel) {
         self.work_level = level;
@@ -321,6 +321,22 @@ mod tests {
     use crate::protocol::{
         BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, SPEND_AGE,
     };
+
+    #[test]
+    fn fee_bids_cannot_wrap_the_required_payment_amount() -> Result<()> {
+        let wallet = Wallet::new();
+        let chain = Ledger::new(crate::protocol::Strand::new(0)?);
+        assert!(check_fee(0).is_err());
+        check_fee(transaction::PAYMENT_FEE)?;
+        check_fee(25)?;
+        assert_eq!(
+            wallet.payment_inputs(&chain, 1, u64::MAX).err(),
+            Some(Error(
+                "insufficient mature current-period funds in one transaction"
+            ))
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_confirmed_split_reward_can_supply_the_first_ring_after_rollover() -> Result<()> {

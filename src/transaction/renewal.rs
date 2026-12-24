@@ -147,7 +147,7 @@ impl Directory {
 // The collector orders already signed, stamped submissions. No collector
 // nonce search contributes to admission or expansion.
 fn link(tip: Hash, row: Hash) -> Hash {
-    hash(b"renewal/link/v9", &[&tip, &row])
+    hash(b"renewal/link/v10", &[&tip, &row])
 }
 
 #[derive(Clone)]
@@ -181,10 +181,11 @@ impl RenewalSubmission {
         chain: &Ledger,
         spend: Spend,
         to: Address,
+        fee: u64,
         level: WorkLevel,
     ) -> Result<Self> {
         let directory = Directory::for_coin(chain, spend.id)?;
-        Self::make(chain, &directory, spend, to, level)
+        Self::make(chain, &directory, spend, to, fee, level)
     }
 
     fn make(
@@ -192,6 +193,7 @@ impl RenewalSubmission {
         directory: &Directory,
         spend: Spend,
         to: Address,
+        fee: u64,
         level: WorkLevel,
     ) -> Result<Self> {
         let slot = directory
@@ -201,8 +203,9 @@ impl RenewalSubmission {
             .position(|&id| id == spend.id)
             .ok_or(Error("missing renewal slot"))?;
         let value = spend.units(view.next_scale())?;
-        require(value > RENEWAL_FEE, "renewal does not cover fee")?;
-        let amount = value - RENEWAL_FEE;
+        check_payment_fee(fee, 1)?;
+        require(value > fee, "renewal does not cover fee")?;
+        let amount = value - fee;
         let (output, mask) =
             Payment::ordinary(to, amount).seal(view.strand(), view.next_scale(), &mut OsRng)?;
         let share = Share::masked(directory, slot, spend.opening.secret, value, mask)?;
@@ -217,6 +220,7 @@ impl RenewalSubmission {
             vec![output],
             Zeroizing::new(vec![(amount, mask)]),
             mode,
+            fee,
             level,
             &mut OsRng,
         )?;
@@ -250,7 +254,6 @@ impl Transaction {
         require(
             self.core.inputs.len() == 1
                 && self.outputs().len() == 1
-                && self.fee() == RENEWAL_FEE
                 && self.core.old()
                 && self.core.proofs.len() == 1
                 && matches!(self.core.inputs[0].action, Action::Ordinary),
@@ -259,12 +262,12 @@ impl Transaction {
         Ok(id)
     }
 
-    fn member(&self, i: usize, directory: Hash, stamp: Stamp) -> Self {
+    fn member(&self, i: usize, directory: Hash, fee: u64, stamp: Stamp) -> Self {
         Self {
             core: Core {
                 strand: self.strand(),
                 scale: self.scale(),
-                fee: RENEWAL_FEE,
+                fee,
                 boundary: self.expiry_boundary(),
                 stamp,
                 anchor: self.core.anchor,
@@ -350,13 +353,14 @@ impl RenewalBatch {
             "different renewal directory",
         )?;
         let mut total = Share::zero();
+        let fees = std::array::from_fn(|i| self.members[i].member.fee());
         let mut core = Core {
             strand: view.strand(),
             scale: view.next_scale(),
             boundary: previous_period(view.next_height()),
             stamp: Stamp::default(),
             anchor: view.period_anchor(),
-            fee: RENEWAL_FEE * BATCH_SIZE as u64,
+            fee: batch_fee(&fees)?,
             inputs: vec![],
             outputs: vec![],
             proofs: vec![],
@@ -381,6 +385,7 @@ impl RenewalBatch {
             proof,
             audit: total.audit,
             seed: self.seed,
+            fees,
             stamps,
             tip: self.tip,
         };
@@ -392,12 +397,25 @@ impl RenewalBatch {
     }
 }
 
+fn batch_fee(fees: &[u64; BATCH_SIZE]) -> Result<u64> {
+    let mut total = 0u64;
+    for &fee in fees {
+        check_payment_fee(fee, 1)?;
+        total = total
+            .checked_add(fee)
+            .ok_or(Error("renewal fee overflow"))?;
+    }
+    check_payment_fee(total, BATCH_SIZE)?;
+    Ok(total)
+}
+
 #[derive(Clone)]
 pub(super) struct Seal {
     pub moved: u64,
     proof: Proof,
     audit: Fr,
     seed: Hash,
+    fees: [u64; BATCH_SIZE],
     stamps: [Stamp; BATCH_SIZE],
     tip: Hash,
 }
@@ -408,6 +426,9 @@ impl Encode for Seal {
         self.proof.encode(out);
         self.audit.encode(out);
         self.seed.encode(out);
+        for fee in self.fees {
+            crate::codec::write_varint(fee, out);
+        }
         for stamp in self.stamps {
             stamp.bits().encode(out);
         }
@@ -421,6 +442,10 @@ impl Decode for Seal {
         let proof = Proof::decode(r)?;
         let audit = Fr::decode(r)?;
         let seed = r.array()?;
+        let mut fees = [0; BATCH_SIZE];
+        for fee in &mut fees {
+            *fee = crate::codec::read_varint(r)?;
+        }
         let mut stamps = [Stamp::default(); BATCH_SIZE];
         for stamp in &mut stamps {
             *stamp = Stamp::from_bits(u32::decode(r)?)?;
@@ -431,6 +456,7 @@ impl Decode for Seal {
             proof,
             audit,
             seed,
+            fees,
             stamps,
             tip,
         })
@@ -438,6 +464,10 @@ impl Decode for Seal {
 }
 
 impl Seal {
+    pub(super) fn check_fees(&self, claimed: u64) -> Result<()> {
+        require(batch_fee(&self.fees)? == claimed, "wrong renewal fee total")
+    }
+
     pub(super) fn level(&self) -> WorkLevel {
         self.stamps
             .iter()
@@ -447,9 +477,9 @@ impl Seal {
     }
 
     pub(super) fn verify(&self, tx: &Transaction, view: &impl View) -> Result<()> {
+        self.check_fees(tx.fee())?;
         require(
             tx.core.proofs.len() == BATCH_SIZE
-                && tx.fee() == RENEWAL_FEE * BATCH_SIZE as u64
                 && self.moved > tx.fee()
                 && self.moved <= crate::amount::CAPACITY,
             "invalid renewal total or fees",
@@ -468,7 +498,7 @@ impl Seal {
         let mut members = Vec::with_capacity(BATCH_SIZE);
         let mut tip = self.seed;
         for (i, &stamp) in self.stamps.iter().enumerate() {
-            let member = tx.member(i, directory.id, stamp);
+            let member = tx.member(i, directory.id, self.fees[i], stamp);
             member.member_directory()?;
             member.check_sender_work()?;
             tip = link(tip, member.id());

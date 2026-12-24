@@ -39,8 +39,8 @@ no network sockets.
 - 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
 
 > **Development use only.** The protocol and wallet are experimental and
-> unaudited. Use disposable data. Transaction version 9 requires a fresh
-> local chain and newly signed payments. Pre-v9 pruned validation pins
+> unaudited. Use disposable data. Version 10 requires a fresh local chain
+> and newly signed payments. Earlier snapshots and pruned validation pins
 > are incompatible. Earlier balances are not converted.
 > Only complete batches can cross the
 > horizon. They reveal the total and the set of old outputs spent.
@@ -219,34 +219,43 @@ Bob can scan later without taking part in signing or relay.
 
 ### Sender work and fees
 
-Each payment, swap funding transaction, claim, refund and individual renewal
-costs **one atom (0.0001 XAD)**. The console accepts an omitted fee, `1`
-or `0.0001XAD` wherever a fee argument is available. There is no fee bidding.
+Each sender chooses a public fee bid. The minimum and default are
+**one atom (0.0001 XAD)**. For example, `pay alice bob 2 1.0000XAD 5`
+pays Bob one XAD and bids five atoms. The last argument can also be
+`0.0005XAD`. The same optional final fee applies to `pay-offline`,
+`pay-funded`, `fund`, `claim` and `refund`. For [renewals](#renewing-a-balance),
+use the explicit suffix `fee FEE`.
 
-`work NAME` shows the open wallet's work level. `work NAME LEVEL` sets it
-for new transactions, including offline payments and renewals. Levels run
-from 0 to 10 and reset to 0 when the wallet reopens. For example,
-`work alice 2` asks Alice's wallet to do four times the expected base work.
+**Normal capacity requires no payment proof of work.** Each strand uses
+the greater of 300,000 bytes and its median full block size over the last
+100 masters as the baseline. Each additional 10% of capacity requires
+another level of sender work. Level 10 reaches twice the baseline, subject
+to a 32 MiB cap. The single-batch exception is described below.
 
-The sender finds a SHAKE256 digest with at least `12 + LEVEL` leading
-zero bits before signing with CLSAG. The four-bit level and 28-bit counter
-occupy the upper half of the 64-bit period boundary field. A miner cannot
-increase the signed level. RandomX master tickets are unchanged.
-
-The baseline is the greater of 300,000 bytes and the median full block
-weight over the previous 100 masters on that strand. Each level doubles
-expected sender work and qualifies the payment for another 10% of the
-baseline. Level 10 reaches twice the baseline, subject to a 32 MiB cap.
-These rules provide no guarantee of inclusion or proven resistance to
-spam. See [sender work](src/transaction/WORK.md) for the validation rules.
+`work NAME` shows the wallet setting. `work NAME LEVEL` sets it for new
+payments, including offline payments and renewals. Level 0 is the default
+on open and skips the nonce search. At levels 1 through 10, the sender
+finds a SHAKE256 digest with at least `12 + LEVEL` leading zero bits
+before signing with CLSAG. Expected trials range from 8,192 to 4,194,304.
+For example, `work alice 2` qualifies new payments for up to 120% of the
+baseline at 16,384 expected trials. Miners cannot raise a signed level.
+RandomX master tickets are independent. See [sender work](src/transaction/WORK.md)
+for the consensus rules and limitations.
 
 ### Payment selection and storage
 
+The local miner prefers the **highest fee per serialized transaction byte**
+among eligible public payments that fit. Extra work beyond the threshold
+gives no ranking advantage. A higher fee cannot bypass the work requirement.
+For a renewal batch, the rate uses all 64 fees and the full encoded group size.
+
 Every five seconds, direct peers compare signed lists of public payments.
-A payment reported by at least four of five selected peers can earn priority.
-The miner reserves up to a quarter of the payment space for the oldest
-qualifying payments. It then considers the remaining public payments
-by their advertised round, oldest first, with ties broken by transaction ID.
+Equal fee rates use peer agreement, then public age and transaction ID
+as tie breakers. A payment reported by at least four of five selected
+peers can qualify for omission review. The review covers up to a quarter
+of the payment budget and applies only to selected payments. It cannot
+displace a higher fee rate. Selection is local policy and gives no
+guarantee of inclusion.
 
 The node packs payments into slave blocks of up to 64 KiB including the
 header. A larger payment must fit alone in its slave. A master containing
@@ -319,7 +328,7 @@ must confirm between heights 345,601 and 691,200 inclusive. Allow time for
 inclusion and reorganizations. An unconfirmed submission cannot extend expiry.
 
 **Renewals are batch-only.** Each signed 1 → 1 renewal sends the entire
-converted value of one old output, less one atom (0.0001 XAD), to one
+converted value of one old output, less the selected fee, to one
 address on the same strand. Omit the destination to renew to yourself.
 There is no amount argument or change output. A complete batch moves 64
 old outputs into 64 new ones and publishes the combined value before fees.
@@ -331,14 +340,17 @@ old outputs into 64 new ones and publishes the combined value before fees.
 | `renew-share alice 2 HEIGHT INDEX` | Renew the selected output to Alice. |
 | `renew-share alice 2 HEIGHT INDEX bob` | Send the net value to the open wallet named Bob (`bob`). |
 | `renew-share alice 2 HEIGHT INDEX ADDRESS_HEX` | Send the net value to the supplied public address. |
+| `renew-share alice 2 HEIGHT INDEX fee 5` | Renew to Alice with a five-atom bid. |
+| `renew-share alice 2 HEIGHT INDEX bob fee 5` | Send to Bob with a five-atom bid. |
 | `renew-add HEX` | Verify one submission and display the directory ID and count. |
 | `renew-submit 2 DIRECTORY` | Recheck and relay a complete group on strand 2. |
 | `renew-drop 2 DIRECTORY` | Discard local work on the group. |
 
 Give the collector only the signed hex printed by `renew-share`. Check the
-destination before signing. An output worth 1.0000 XAD after conversion
-delivers 0.9999 XAD after the fee. The recipient can spend it under the
-usual maturity and ring rules once the batch confirms.
+destination and fee before signing. An output worth 1.0000 XAD after
+conversion delivers 0.9999 XAD at the default fee or 0.9995 XAD with
+a five-atom bid. Individual fees are public. Distinctive bids can link
+submissions. The usual maturity and ring rules apply after confirmation.
 
 Collection is in memory. Rewards, first outputs of two-output payments and
 other unlocked receipts use separate groups. Each group needs four complete
@@ -364,14 +376,16 @@ replacing `.current`, with one `.previous` backup. An interrupted update
 can leave a staging file that blocks another save. Preserve these files
 for recovery. An older wallet can lack recent swap state. Legacy numbered
 files are left in place. Key-only vaults remain readable. A vault containing
-v7 swap sessions or a saved pre-v9 funding transaction needs the earlier
+v7 swap sessions or a saved pre-v10 funding transaction needs the earlier
 software to open it. A vault holds up to 4,096 swap sessions subject
 to its 16 MiB size limit. Reaching the session limit blocks new offers
 and acceptances. The wallet keeps existing sessions for recovery.
 
 Two funded wallets can use `offer`, `accept`, `fund` and `claim` to exchange
-funds across strands. Each leg needs at least two atoms to cover settlement
-and leave a positive receipt. Each leg has its own refund height. Claims and refunds
+funds across strands. A funding retry with no fee argument uses the original
+signed bid. A conflicting fee is rejected. Each leg needs at least two atoms.
+The claim or refund fee must leave a positive receipt.
+Each leg has its own refund height. Claims and refunds
 must confirm within the same 16-month period as the lock. The wallet checks
 both calendars and reserves a 20-block margin before each rollover. An
 unsettled lock becomes unusable at rollover. Monitor both strands through
@@ -408,7 +422,7 @@ all but one amount reveals the last one by subtraction.
 
 ### Payment proofs
 
-Version 9 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
+Version 10 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
 including change. A completed batch occupies a single group in the block
 and contains 64 independently verified 1 → 1 renewals.
 

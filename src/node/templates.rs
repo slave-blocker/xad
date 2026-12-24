@@ -161,9 +161,27 @@ fn supported(ballots: &[&Ballot]) -> Vec<Hash> {
     ordered.into_iter().map(|(_, id)| id).collect()
 }
 
+// Compare exact fee rates without rounding fractional atoms or using
+// floating point. The largest product fits in u128 on 64-bit targets.
+fn bid_order(a: (u64, usize), b: (u64, usize)) -> std::cmp::Ordering {
+    let left = u128::from(a.0) * b.1 as u128;
+    let right = u128::from(b.0) * a.1 as u128;
+    right.cmp(&left)
+}
+
+#[test]
+fn fee_rate_bids_use_exact_integer_comparisons() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    assert_eq!(bid_order((10, 15_000), (8, 8_000)), Greater);
+    assert_eq!(bid_order((9, 15_000), (8, 15_000)), Less);
+    assert_eq!(bid_order((3, 15_000), (4, 20_000)), Equal);
+    assert_eq!(bid_order((u64::MAX, 10_000), (u64::MAX - 1, 10_000)), Less);
+}
+
 impl Pool {
-    /// Both local packing and live block review use this exact byte budget.
-    pub(super) fn reserved(
+    /// Assembly and short-lived omission review agree on the same winners.
+    /// A peer endorsement breaks ties, never overrides a higher fee rate.
+    pub(super) fn select(
         &self,
         chain: &Ledger,
         proof_bytes: usize,
@@ -171,16 +189,44 @@ impl Pool {
     ) -> (Packing, BTreeSet<Hash>) {
         let mut selected = Packing::for_ticket(chain, proof_bytes);
         selected.ages = ages;
-        let mut ids = BTreeSet::new();
-        for id in &self.agreement.ordered {
-            if let Some(p) = self.entries.get(id)
-                && p.embargo.is_none()
-                && selected.push_priority(&p.tx, p.bytes)
-            {
-                ids.insert(*id);
+        let ranks: BTreeMap<_, _> = self
+            .agreement
+            .ordered
+            .iter()
+            .enumerate()
+            .map(|(rank, &id)| (id, rank))
+            .collect();
+        let mut public: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, pending)| pending.embargo.is_none())
+            .map(|(id, pending)| {
+                let rank = ranks.get(id).copied().unwrap_or(usize::MAX);
+                (*id, pending, rank)
+            })
+            .collect();
+        // The map and stable sort preserve transaction ID order on a tie.
+        public.sort_by(|(_, a, ra), (_, b, rb)| {
+            bid_order((a.tx.fee(), a.bytes), (b.tx.fee(), b.bytes))
+                .then_with(|| ra.cmp(rb))
+                .then_with(|| {
+                    a.advertised
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.advertised.unwrap_or(u64::MAX))
+                })
+        });
+
+        let mut reviewed = BTreeSet::new();
+        for (id, pending, rank) in public {
+            // Both placement paths check the same work requirement. A
+            // rejected bid leaves room for the next eligible candidate.
+            if rank != usize::MAX && selected.push_priority(&pending.tx, pending.bytes) {
+                reviewed.insert(id);
+            } else {
+                selected.push_public(&pending.tx, pending.bytes);
             }
         }
-        (selected, ids)
+        (selected, reviewed)
     }
 }
 
@@ -224,10 +270,10 @@ impl Node {
         }
     }
 
-    /// Latest window, qualifying peers and reserved payments for native work.
+    /// Latest window, qualifying peers and reviewed payments for native work.
     pub fn template_status(&self, strand: Strand) -> (u64, usize, usize) {
         let pool = &self.pools[strand.index()];
-        let (_, ids) = pool.reserved(
+        let (_, ids) = pool.select(
             self.ledger(strand),
             0,
             self.ledger(strand).next_spend_ages(),
@@ -245,7 +291,7 @@ impl Node {
         {
             return None;
         }
-        let (_, mut required) = pool.reserved(
+        let (_, mut required) = pool.select(
             chain,
             block.master().extra_bytes(),
             block.master().spend_ages(),

@@ -498,6 +498,7 @@ pub(crate) fn pay(
         outputs,
         openings,
         Mode::Payment(extra.nonce()),
+        fee,
         level,
         rng,
     )?;

@@ -1,4 +1,4 @@
-//! Canonical v9 statements, embedded conservation evidence and authorizations.
+//! Canonical v10 statements, embedded conservation evidence and authorizations.
 //! Amount balance uniquely determines the last pseudo-output. Reconstruct
 //! it before checking any signature, including for a completed batch.
 use super::*;
@@ -136,7 +136,7 @@ impl Decode for Transaction {
         let count = usize::from(u8::decode(input)?);
         let batch = count == BATCH_SIZE;
         let signed = if batch { BATCH_SIZE } else { 1 };
-        require(fee == PAYMENT_FEE * signed as u64, "incorrect fixed fee")?;
+        check_payment_fee(fee, signed)?;
         require(!batch || stamp.bits() == 0, "unexpected aggregate work")?;
         require(
             batch || (1..=MAX_INPUTS).contains(&count),
@@ -174,6 +174,9 @@ impl Decode for Transaction {
             .collect::<Result<_>>()?;
         let projection = Projection::decode(input)?;
         projection.check_counts(inputs.len(), outputs.len())?;
+        if let Projection::Batch(seal) = &projection {
+            seal.check_fees(fee)?;
+        }
         let mut auth = Vec::with_capacity(inputs.len());
         for item in &inputs {
             let clsag = Signature::decode(input)?;

@@ -55,6 +55,32 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Canonical unsigned LEB128 for ring references and renewal bids.
+pub(crate) fn write_varint(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push((n as u8) | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64> {
+    let mut n = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = u8::decode(input)?;
+        require(shift != 63 || byte <= 1, "variable-length integer overflow")?;
+        n |= u64::from(byte & 127) << shift;
+        if byte < 128 {
+            require(
+                shift == 0 || byte != 0,
+                "non-canonical variable-length integer",
+            )?;
+            return Ok(n);
+        }
+    }
+    Err(Error("unterminated variable-length integer"))
+}
+
 pub fn put_list<T: Encode>(items: &[T], out: &mut Vec<u8>) {
     u32::try_from(items.len())
         .expect("bounded list")

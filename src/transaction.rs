@@ -18,7 +18,7 @@ use rand_core::CryptoRngCore;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-/// Fixed monetary charge for each signed payment, including a renewal member.
+/// Default and minimum fee in atoms per signed payment, including a renewal member.
 pub const PAYMENT_FEE: u64 = 1;
 
 /// Limit per payment. Every renewal member is a separate 1 → 1 payment.
@@ -47,7 +47,15 @@ pub use work::WorkLevel;
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 9;
+const VERSION: u8 = 10;
+
+/// An admissible fee leaves room for a positive payment.
+pub(crate) fn check_payment_fee(fee: u64, signed: usize) -> Result<()> {
+    require(
+        (PAYMENT_FEE * signed as u64..crate::amount::CAPACITY).contains(&fee),
+        "payment fee outside monetary bounds",
+    )
+}
 
 pub(crate) trait View {
     fn strand(&self) -> Strand;
@@ -548,7 +556,7 @@ pub(crate) fn build_with_work(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    require(fee == PAYMENT_FEE, "payment fee must be one atom")?;
+    check_payment_fee(fee, 1)?;
     let mut nonce = [0; 32];
     rng.fill_bytes(&mut nonce);
     require(
@@ -599,6 +607,7 @@ pub(crate) fn build_with_work(
         outputs,
         openings,
         Mode::Payment(nonce),
+        fee,
         level,
         rng,
     )
@@ -617,10 +626,11 @@ fn finish(
     mut outputs: Vec<Output>,
     mut openings: Zeroizing<Vec<(u64, Scalar)>>,
     mode: Mode,
+    fee: u64,
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    let fee = PAYMENT_FEE;
+    check_payment_fee(fee, 1)?;
     require(spends.len() == rings.len(), "wrong ring count")?;
     crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages())?;
     let scale = view.next_scale();

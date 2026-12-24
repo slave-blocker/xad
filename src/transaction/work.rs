@@ -1,5 +1,5 @@
-//! Sender work is part of the CLSAG message. The nonce search runs once
-//! before authorization. The miner cannot change the declared level.
+//! Expansion work is part of the CLSAG message. Level zero is an empty
+//! stamp. The miner cannot change the level or bid after authorization.
 use super::{Core, Projection, Transaction};
 use crate::codec::Encode;
 use crate::crypto::hash;
@@ -10,8 +10,8 @@ const BASE_BITS: u32 = 12;
 const COUNTER_BITS: u32 = 28;
 const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < COUNTER_BITS);
 
-/// Level zero covers the normal block budget. Each step doubles expected
-/// sender work and permits another tenth of the baseline.
+/// Level zero requires no work. Expansion starts at 13 bits and each
+/// further tenth doubles the expected number of trials.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct WorkLevel(u8);
 
@@ -37,7 +37,8 @@ pub(super) struct Stamp(u32);
 
 impl Stamp {
     pub(super) fn from_bits(bits: u32) -> Result<Self> {
-        WorkLevel::new((bits >> COUNTER_BITS) as u8)?;
+        let level = WorkLevel::new((bits >> COUNTER_BITS) as u8)?;
+        require(level.0 != 0 || bits == 0, "nonzero nonce without work")?;
         Ok(Self(bits))
     }
 
@@ -50,11 +51,14 @@ impl Stamp {
     }
 
     fn valid(self, seed: &Hash) -> bool {
-        let digest = hash(b"sender/work/v9", &[seed, &self.0.to_le_bytes()]);
+        let digest = hash(b"sender/work/v10", &[seed, &self.0.to_le_bytes()]);
         self.level().accepts(digest)
     }
 
     pub(super) fn solve(core: &Core, projection: &Projection, level: WorkLevel) -> Result<Self> {
+        if level.0 == 0 {
+            return Ok(Self::default());
+        }
         let seed = challenge(core, projection);
         let tag = u32::from(level.0) << COUNTER_BITS;
         for nonce in 0..(1 << COUNTER_BITS) {
@@ -73,7 +77,7 @@ fn challenge(core: &Core, projection: &Projection) -> Hash {
     let mut statement = Vec::new();
     core.write_with_stamp(&mut statement, Stamp::default());
     projection.encode(&mut statement);
-    hash(b"sender/statement/v9", &[&statement])
+    hash(b"sender/statement/v10", &[&statement])
 }
 
 impl Transaction {
@@ -90,10 +94,10 @@ impl Transaction {
             !matches!(self.projection, Projection::Batch(_)),
             "expected individual payment",
         )?;
-        require(
-            self.fee() == super::PAYMENT_FEE,
-            "payment fee must be one atom",
-        )?;
+        super::check_payment_fee(self.fee(), 1)?;
+        if self.core.stamp.bits() == 0 {
+            return Ok(());
+        }
         let seed = challenge(&self.core, &self.projection);
         require(self.core.stamp.valid(&seed), "invalid sender work")
     }
@@ -101,7 +105,10 @@ impl Transaction {
 
 #[test]
 fn sender_work_level_and_digest_boundaries() -> Result<()> {
-    for level in 0..=MAX_LEVEL {
+    assert_eq!(Stamp::from_bits(0)?.level(), WorkLevel::default());
+    assert!(Stamp::from_bits(1).is_err());
+    assert!(Stamp::from_bits((1 << COUNTER_BITS) - 1).is_err());
+    for level in 1..=MAX_LEVEL {
         let expected = WorkLevel::new(level)?;
         let stamp =
             Stamp::from_bits((u32::from(level) << COUNTER_BITS) | ((1 << COUNTER_BITS) - 1))?;

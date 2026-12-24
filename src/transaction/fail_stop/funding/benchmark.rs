@@ -76,6 +76,7 @@ fn sample(chain: &Ledger, inputs: &[Spend], split: bool) -> Result<Sample> {
         outputs,
         openings,
         Mode::Payment(nonce),
+        fee,
         WorkLevel::default(),
         &mut rng,
     )?;

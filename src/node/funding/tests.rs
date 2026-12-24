@@ -337,16 +337,43 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     accept(&mut node, &quiet);
 
     // Three independent spends create five outputs including two change outputs.
-    for (sender, amount) in [(&owner, MINER_SHARE - FEE), (&second, 500), (&third, 500)] {
-        let tx = sender.send(node.ledger(s), buyer.address(), amount, FEE)?;
+    let supported = owner.send(node.ledger(s), buyer.address(), MINER_SHARE - FEE, FEE)?;
+    node.submit(supported.clone(), 0)?;
+    for (sender, fee) in [(&second, 3), (&third, 6)] {
+        let tx = sender.send(node.ledger(s), buyer.address(), 500, fee)?;
         node.submit(tx, 0)?;
     }
     node.tick(u64::MAX / 2);
+    // Four independent peers endorse only the cheapest payment. It can
+    // enter omission review but must still follow both better bids.
+    let mut votes = Vec::new();
+    for peer in 1..=templates::QUORUM as u64 {
+        let mut voter = Node::with_history(node.history.clone());
+        voter.submit(supported.clone(), 0)?;
+        voter.tick(600_000);
+        let wire = voter.ballot(peer, s, 1);
+        votes.push(templates::Ballot::open(
+            &wire,
+            peer,
+            voter.template_key(),
+            s,
+            1,
+        )?);
+    }
+    let ballots: Vec<_> = votes.iter().collect();
+    node.agree(s, 1, &ballots, &BTreeSet::from([supported.id()]));
+    assert_eq!(node.template_status(s), (1, templates::QUORUM, 1));
     let block = node.assemble(test_solution(node.tips()), 63 * 120, owner.address())?;
-    assert_eq!(block.transactions().count(), 3);
+    assert_eq!(
+        block
+            .transactions()
+            .map(Transaction::fee)
+            .collect::<Vec<_>>(),
+        [6, 3, 1]
+    );
     assert_eq!(block.outputs().count(), 16);
     assert_eq!(block.coinbase().outputs().len(), 11);
-    assert_eq!(block.reward(), 264_003);
+    assert_eq!(block.reward(), 264_010);
     let weight = block.bytes().len();
     block.check_sender_budget(weight, weight)?;
     assert!(block.check_sender_budget(weight, weight - 1).is_err());
@@ -355,7 +382,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     for slot in 0..11 {
         assert_eq!(
             block.master().reward_amount(slot),
-            Some(if slot < 3 { 24_001 } else { 24_000 })
+            Some(if slot < 10 { 24_001 } else { 24_000 })
         );
     }
     for (limit, fits) in [

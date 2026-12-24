@@ -469,6 +469,11 @@ impl Wallet {
         })
     }
 
+    /// An omitted fee on a funding retry must reuse the signed bid.
+    pub fn prepared_swap_fee(&self, id: Hash) -> Result<Option<u64>> {
+        Ok(self.session(&id)?.funding.as_ref().map(Transaction::fee))
+    }
+
     pub fn fund_swap(
         &mut self,
         id: Hash,

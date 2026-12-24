@@ -106,11 +106,14 @@ fn check_signed_batch(start: u64) -> Result<()> {
     // One owner sends the whole net receipt to an independent offline
     // wallet. The other 63 keep their original self-renewals.
     let receiver = crate::wallet::Wallet::new();
-    let net = people[0].0.units(chain.next_scale())? - RENEWAL_FEE;
+    let bid = 7;
+    let fees = bid + (BATCH_SIZE as u64 - 1) * RENEWAL_FEE;
+    let net = people[0].0.units(chain.next_scale())? - bid;
     people[0].1 = Address::from_bytes(&receiver.address().bytes())?;
     for (spend, to) in people {
         let level = WorkLevel::new(u8::from(batch.count() == 0))?;
-        let sub = RenewalSubmission::make(&chain, &dir, spend, to, level)?;
+        let fee = if batch.count() == 0 { bid } else { RENEWAL_FEE };
+        let sub = RenewalSubmission::make(&chain, &dir, spend, to, fee, level)?;
         let bytes = sub.bytes();
         let copy = RenewalSubmission::from_bytes(&bytes)?;
         if batch.count() == 0 {
@@ -142,7 +145,17 @@ fn check_signed_batch(start: u64) -> Result<()> {
         seal.stamps.swap(0, 1);
     }
     assert!(swapped.verify(&chain).is_err());
-    assert_eq!(tx.fee(), BATCH_SIZE as u64);
+    assert_eq!(tx.fee(), fees);
+    let mut mismatched = tx.clone();
+    if let Projection::Batch(seal) = &mut mismatched.projection {
+        seal.fees[0] += 1;
+    }
+    assert!(Transaction::from_bytes(&mismatched.bytes()).is_err());
+    let mut reordered = tx.clone();
+    if let Projection::Batch(seal) = &mut reordered.projection {
+        seal.fees.swap(0, 1);
+    }
+    assert!(reordered.verify(&chain).is_err());
     assert_eq!(tx.outputs().len(), BATCH_SIZE);
     assert_eq!(tx.rings().count(), BATCH_SIZE);
     assert!(
@@ -204,7 +217,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
         vec![(previous_period(height), expected)]
     );
     assert_eq!(pool.created(), expected + subsidy(height));
-    assert_eq!(pool.fees(), BATCH_SIZE as u64);
+    assert_eq!(pool.fees(), fees);
     let mut wrong = tx.clone();
     if let Projection::Batch(seal) = &mut wrong.projection {
         seal.moved += 1;
@@ -289,6 +302,7 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
         &dir,
         spend,
         receiver.address(),
+        RENEWAL_FEE,
         WorkLevel::default(),
     )?;
     let tx = RenewalSubmission::from_bytes(&sub.bytes())?.member;

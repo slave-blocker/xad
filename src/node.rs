@@ -7,7 +7,7 @@ pub(crate) mod maturity;
 pub use funding::FundingMode;
 use funding::{Checked, FundingCache};
 pub(crate) mod templates;
-use crate::block::{Block, Packing};
+use crate::block::Block;
 use crate::codec::Encode;
 use crate::ledger::Ledger;
 use crate::output::Address;
@@ -99,26 +99,6 @@ impl Pool {
                 entry.funding = pending.funding;
             }
         }
-    }
-
-    fn select(
-        &self,
-        chain: &Ledger,
-        proof_bytes: usize,
-        ages: crate::protocol::SpendAges,
-    ) -> Packing {
-        let (mut selected, reserved) = self.reserved(chain, proof_bytes, ages);
-        let mut available: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(id, p)| (p.embargo.is_none() && !reserved.contains(id)).then_some(p))
-            .collect();
-        // Preserve transaction ID order within each public template round.
-        available.sort_by_key(|p| p.advertised.unwrap_or(u64::MAX));
-        for p in available {
-            selected.push_public(&p.tx, p.bytes);
-        }
-        selected
     }
 }
 
@@ -356,7 +336,7 @@ impl Node {
         )?;
         let tips = Strand::all().map(|s| solution.ticket().parent(s));
         let ages = self.history.ticket_ages(strand, chain.next_height(), tips);
-        let packing = self.pools[strand.index()].select(chain, solution.extra_bytes(), ages);
+        let (packing, _) = self.pools[strand.index()].select(chain, solution.extra_bytes(), ages);
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
         chain.check_trail_with_ages(block.transactions(), ages)?;
         let bytes = block.bytes().len();
