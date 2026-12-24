@@ -1,5 +1,7 @@
 //! A node runs all eight ledgers locally. It never initiates mining or
 //! opens any connections. Its owner supplies isolated transport links.
+mod admission;
+pub use admission::RelayQuote;
 pub(crate) mod choice;
 mod funding;
 mod history;
@@ -25,8 +27,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use templates::{Agreement, Signer};
 
-const POOL_BYTES: usize = 64 * 1024 * 1024;
-
 struct Pending {
     tx: Arc<Transaction>,
     embargo: Option<u64>,
@@ -39,66 +39,18 @@ struct Pending {
 #[derive(Default)]
 struct Pool {
     entries: BTreeMap<Hash, Pending>,
-    bytes: usize,
+    public_usage: admission::Usage,
+    stem_usage: admission::Usage,
     effects: Effects,
     agreement: Agreement,
 }
 
 impl Pool {
-    fn insert(
-        &mut self,
-        chain: &Ledger,
-        tx: Arc<Transaction>,
-        embargo: Option<u64>,
-    ) -> Result<Hash> {
-        let bytes = tx.bytes().len();
-        let id = tx.id();
-        require(!self.entries.contains_key(&id), "already in pool")?;
-        require(
-            self.entries.len() < MAX_INVENTORY && bytes <= POOL_BYTES - self.bytes,
-            "pool full",
-        )?;
-        let limit = if tx.signed_payments() == crate::transaction::BATCH_SIZE {
-            chain.weight_limit().max(crate::block::BATCH_BLOCK_FLOOR)
-        } else {
-            chain.weight_limit()
-        };
-        require(bytes <= limit, "transaction too heavy")?;
-        let effects = tx.verify(chain)?;
-        chain.check_payment_trail([tx.as_ref()])?;
-        self.effects.merge(effects)?;
-        self.bytes += bytes;
-        self.entries.insert(
-            id,
-            Pending {
-                tx,
-                embargo,
-                bytes,
-                advertised: None,
-                funding: None,
-            },
-        );
-        Ok(id)
-    }
-
     fn public(&self, id: &Hash) -> Option<&Arc<Transaction>> {
         self.entries
             .get(id)
             .filter(|p| p.embargo.is_none())
             .map(|p| &p.tx)
-    }
-
-    // Recheck the new spend context, especially activation, deadlines,
-    // removed commitments and ring references changed by a reorganization.
-    fn recheck(&mut self, chain: &Ledger) {
-        let old = std::mem::take(self);
-        for pending in old.entries.into_values() {
-            if let Ok(id) = self.insert(chain, pending.tx, pending.embargo) {
-                let entry = self.entries.get_mut(&id).expect("just inserted");
-                entry.advertised = pending.advertised;
-                entry.funding = pending.funding;
-            }
-        }
     }
 }
 
@@ -257,9 +209,13 @@ impl Node {
         let strand = packet.transaction.strand();
         let pool = &mut self.pools[strand.index()];
         let id = packet.transaction.id();
-        if let Some(known) = pool.entries.get_mut(&id) {
+        let chain = self.history.ledger(strand);
+        if let Some(known) = pool.entries.get(&id) {
             // A looped stem or an observed broadcast ends the embargo.
-            if from.is_some() && known.embargo.take().is_some() {
+            if from.is_some() && known.embargo.is_some() {
+                if pool.promote(chain, id)? {
+                    self.router.retain(strand, |id| pool.public(id).is_some());
+                }
                 self.router.diffuse(strand, id, from, now, &mut OsRng);
             }
             return Ok(None);
@@ -268,14 +224,15 @@ impl Node {
             Phase::Stem => self.router.forward(from, now, &mut OsRng),
             Phase::Fluff => Forward::Fluff,
         };
-        let chain = self.history.ledger(strand);
         match forward {
             Forward::Stem { to, embargo } => {
                 pool.insert(chain, packet.transaction.clone(), Some(embargo))?;
                 Ok(Some(Dispatch { to, packet }))
             }
             Forward::Fluff => {
-                pool.insert(chain, packet.transaction, None)?;
+                if pool.insert(chain, packet.transaction, None)? {
+                    self.router.retain(strand, |id| pool.public(id).is_some());
+                }
                 self.router.diffuse(strand, id, from, now, &mut OsRng);
                 Ok(None)
             }
@@ -287,14 +244,23 @@ impl Node {
         if self.halt.is_some() {
             return Vec::new();
         }
-        for pool in &mut self.pools {
+        for strand in Strand::all() {
+            let pool = &mut self.pools[strand.index()];
             pool.agreement.expire(now_ms);
-            for (&id, pending) in &mut pool.entries {
-                if pending.embargo.is_some_and(|time| time <= now_ms) {
-                    pending.embargo = None;
-                    self.router
-                        .diffuse(pending.tx.strand(), id, None, now_ms, &mut OsRng);
+            let expired: Vec<_> = pool
+                .entries
+                .iter()
+                .filter_map(|(&id, p)| p.embargo.is_some_and(|time| time <= now_ms).then_some(id))
+                .collect();
+            let mut evicted = false;
+            for id in expired {
+                if let Ok(changed) = pool.promote(self.history.ledger(strand), id) {
+                    evicted |= changed;
+                    self.router.diffuse(strand, id, None, now_ms, &mut OsRng);
                 }
+            }
+            if evicted {
+                self.router.retain(strand, |id| pool.public(id).is_some());
             }
         }
         self.router
@@ -499,17 +465,15 @@ impl Node {
                 continue;
             }
             // Only transactions still locally available can be requeued.
+            let pool = &mut self.pools[strand.index()];
             for tx in old
                 .blocks()
                 .filter(|b| old.rank(b.height()) > old.rank(ancestor))
                 .flat_map(Block::transactions)
             {
-                let _ = self.pools[strand.index()].insert(
-                    self.history.ledger(strand),
-                    Arc::new(tx.clone()),
-                    None,
-                );
+                let _ = pool.insert(self.history.ledger(strand), Arc::new(tx.clone()), None);
             }
+            self.router.retain(strand, |id| pool.public(id).is_some());
         }
     }
 }

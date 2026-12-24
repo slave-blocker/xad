@@ -90,7 +90,7 @@ Look for these lines among the output.
 
 ```text
 0 observations, 0 basis points
-Round 1   qualifying peers 0   reserved payments 0
+Round 1   qualifying peers 0   payments under review 0
 XAD dev   node 1   peers [0]   mining off
 ```
 
@@ -219,7 +219,7 @@ Bob can scan later without taking part in signing or relay.
 
 ### Sender work and fees
 
-Each sender chooses a public fee bid. The minimum and default are
+Each sender chooses a public fee bid. The consensus minimum and wallet default are
 **one atom (0.0001 XAD)**. For example, `pay alice bob 2 1.0000XAD 5`
 pays Bob one XAD and bids five atoms. The last argument can also be
 `0.0005XAD`. The same optional final fee applies to `pay-offline`,
@@ -241,6 +241,27 @@ For example, `work alice 2` qualifies new payments for up to 120% of the
 baseline at 16,384 expected trials. Miners cannot raise a signed level.
 RandomX master tickets are independent. See [sender work](src/transaction/WORK.md)
 for the consensus rules and limitations.
+
+### Local relay policy
+
+Use `relay 2 15000` to estimate the minimum total bid for a 15,000-byte
+payment on strand 2 at level 0. Use `relay 2 410000 2` for a 410,000-byte
+batch at level 2. Supply the entire serialized size and the lowest member
+level for a batch. All 64 members must still pay at least one atom each.
+The command only reports an estimate. It does not sign, submit, raise a bid
+or change wallet settings.
+
+The node checks the existing miner fee against a minimum of one atom
+per started 16 KiB. Relay adds no separate charge. Each strand's public
+pool allows twice the block baseline without work, clamped to 2–28 MiB.
+Every additional work level opens another 10% of this allowance, up to
+twice the allowance. Under pressure a better fee per byte can displace
+cheaper payments. A higher bid cannot replace a conflicting spend.
+Private stems have a separate 8 MiB limit and stay out of public estimates.
+
+This [relay policy](src/node/RELAY.md) is local. Other nodes may quote
+different bids, and admission does not guarantee inclusion in a block.
+The consensus rules and signed payment format are unchanged.
 
 ### Payment selection and storage
 

@@ -115,6 +115,10 @@ pub(super) struct Agreement {
 }
 
 impl Agreement {
+    pub(super) fn forget(&mut self, victims: &BTreeSet<Hash>) {
+        self.ordered.retain(|id| !victims.contains(id));
+    }
+
     pub(super) fn expire(&mut self, now: u64) {
         if self.round != now / INTERVAL_MS {
             self.round = now / INTERVAL_MS;
@@ -163,7 +167,7 @@ fn supported(ballots: &[&Ballot]) -> Vec<Hash> {
 
 // Compare exact fee rates without rounding fractional atoms or using
 // floating point. The largest product fits in u128 on 64-bit targets.
-fn bid_order(a: (u64, usize), b: (u64, usize)) -> std::cmp::Ordering {
+pub(super) fn bid_order(a: (u64, usize), b: (u64, usize)) -> std::cmp::Ordering {
     let left = u128::from(a.0) * b.1 as u128;
     let right = u128::from(b.0) * a.1 as u128;
     right.cmp(&left)

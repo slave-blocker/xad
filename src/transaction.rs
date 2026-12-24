@@ -252,6 +252,22 @@ impl Effects {
         Ok(())
     }
 
+    /// Only accepted, disjoint payments can be removed from a pool.
+    pub(crate) fn forget(&mut self, tx: &Transaction) {
+        for image in tx.images() {
+            self.images.remove(&image);
+        }
+        for serial in tx.serials() {
+            self.images.remove(&serial.marker());
+        }
+        for lock in tx.actions().filter_map(Action::lock) {
+            self.locks.remove(&lock);
+        }
+        for key in tx.outputs().iter().flat_map(Output::keys) {
+            self.keys.remove(&key.compress());
+        }
+    }
+
     pub fn merge(&mut self, next: Self) -> Result<()> {
         require(self.images.is_disjoint(&next.images), "duplicate key image")?;
         require(

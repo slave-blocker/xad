@@ -7,8 +7,9 @@ either requires a fresh signature. The recipient can be offline. A valid
 stamp proves a qualifying result was signed, without identifying which
 computer performed the search.
 
-The sender bids a total fee in atoms. The minimum and default are both
-one atom (0.0001 XAD). Swap funding, claims and refunds each carry a bid.
+The sender bids a total fee in atoms. The consensus minimum and wallet
+default are one atom (0.0001 XAD). The [local relay minimum](../node/RELAY.md)
+can be higher. Swap funding, claims and refunds each carry a bid.
 A [renewal batch](RENEWALS.md) combines the 64 signed member fees. All
 bids are public, so an unusual fee can make a payment easier to recognize.
 The miner receives the scheduled subsidy plus the verified fees. Expansion

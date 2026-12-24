@@ -103,6 +103,8 @@ pub const HELP: &str = "XAD isolated development console
   node new ID | node use ID          Create or select a local node
   connect ID [RTT_MS] | disconnect ID  Manage a simulated direct link
   sample ID STRAND                   Compare public mempools
+  relay STRAND BYTES [LEVEL]         Estimate the public relay bid for an encoded payment or batch.
+                                     LEVEL defaults to 0. No work or payment is submitted.
   template STRAND                    Show round, peers and payments under review
   tick MILLISECONDS                  Advance relay and five-second template rounds
   sync ID [STRAND]                   Compare linked histories across all strands
@@ -148,7 +150,8 @@ pub const HELP: &str = "XAD isolated development console
   help | quit
 
 Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts.
-Fees are public bids. The minimum and default are one atom (0.0001 XAD).
+The default bid and consensus minimum are one atom (0.0001 XAD) per signed payment.
+Local relay may require more. Use relay STRAND BYTES [LEVEL] to check before signing.
 Omitting FEE on a swap funding retry reuses the saved fee.
 Block numbers run from 1 through 691200 and repeat. Swap deadlines stay in the current period.
 Slave indices start at zero. Shortening a window discards older local bodies.
@@ -194,6 +197,13 @@ fn payment_fee(args: &[&str]) -> Result<u64> {
         }
         _ => Err(Error("expected a single fee bid")),
     }
+}
+
+fn work_level(s: &str) -> Result<WorkLevel> {
+    let level = s
+        .parse()
+        .map_err(|_| Error("expected a work level from 0 to 10"))?;
+    WorkLevel::new(level)
 }
 
 fn strand(s: &str) -> Result<Strand> {
@@ -318,6 +328,35 @@ impl Console {
         }
         println!(
             "{BLOCKS_PER_MONTH} blocks/month   trim at {HISTORY_LIMIT} retained   keep {RETAIN}"
+        );
+        Ok(())
+    }
+
+    fn relay_estimate(&self, strand: Strand, size: &str, level: WorkLevel) -> Result<()> {
+        let bytes = size
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(Error("expected a positive byte count"))?;
+        let node = self.network.node(self.selected)?;
+        let quote = node.relay_quote(strand, bytes, level)?;
+        let fee = quote.minimum_fee;
+        let xad = node.ledger(strand).next_scale().format_xad(fee.into());
+        println!(
+            "Strand {}   public pool {} bytes   base {} bytes   maximum {} bytes",
+            strand.index(),
+            quote.public_bytes,
+            quote.base_bytes,
+            quote.limit_bytes
+        );
+        println!(
+            "Local relay estimate for {bytes} bytes at level {}   minimum total bid {xad}   atoms {fee}   evictions {}",
+            level.level(),
+            quote.evictions
+        );
+        let batch_fee = fee.max(BATCH_SIZE as u64 * PAYMENT_FEE);
+        println!(
+            "For a {BATCH_SIZE}-member renewal batch, bid at least {batch_fee} atoms in total with at least one per member."
         );
         Ok(())
     }
@@ -547,6 +586,14 @@ impl Console {
             }
             ["disconnect", id] => self.network.disconnect(self.selected, amount(id)?)?,
             ["tick", ms] => self.network.tick(amount(ms)?)?,
+            ["relay", s, bytes] | ["relay", s, bytes, _] => {
+                let level = words
+                    .get(3)
+                    .map(|s| work_level(s))
+                    .transpose()?
+                    .unwrap_or_default();
+                self.relay_estimate(strand(s)?, bytes, level)?;
+            }
             ["template", s] => {
                 let node = self.network.node(self.selected)?;
                 let strand = strand(s)?;
@@ -734,10 +781,7 @@ impl Console {
                     .ok_or(Error("wallet is not open"))?
                     .wallet;
                 if let Some(level) = words.get(2) {
-                    let level = level
-                        .parse()
-                        .map_err(|_| Error("expected a work level from 0 to 10"))?;
-                    wallet.set_work_level(WorkLevel::new(level)?);
+                    wallet.set_work_level(work_level(level)?);
                 }
                 let level = wallet.work_level().level();
                 if level == 0 {
@@ -1116,6 +1160,29 @@ mod tests {
         ] {
             assert!(console.recipient(invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn relay_estimates_parse_bytes_and_optional_work_without_a_wallet() -> Result<()> {
+        let mut console = Console::new()?;
+        console.command(&["relay", "2", "15000"])?;
+        console.command(&["relay", "7", "409804", "10"])?;
+        for bad in [
+            &["relay", "8", "15000"][..],
+            &["relay", "2", "0"],
+            &["relay", "2", "-1"],
+            &["relay", "2", "1.5KB"],
+            &["relay", "2", "18446744073709551616"],
+            &["relay", "2", "15000", "11"],
+            &["relay", "2", "15000", "-1"],
+            &["relay", "2", "15000", "2", "3"],
+        ] {
+            assert!(console.command(bad).is_err());
+        }
+        let node = console.network.node(console.selected)?;
+        assert!(node.inventory(Strand::new(2)?).ids().is_empty());
+        assert!(node.inventory(Strand::new(7)?).ids().is_empty());
         Ok(())
     }
 

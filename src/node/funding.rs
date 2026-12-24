@@ -134,6 +134,10 @@ impl Node {
     ) -> Result<Option<Dispatch>> {
         let strand = tx.strand();
         let id = tx.id();
+        let pool = &self.pools[strand.index()];
+        if !pool.entries.contains_key(&id) {
+            pool.preflight(self.ledger(strand), &tx, tx.bytes().len())?;
+        }
         let checked = self.check_attachment(&tx, proof)?;
         let dispatch = self.submit(tx, now)?;
         self.pools[strand.index()]
