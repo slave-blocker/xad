@@ -3,7 +3,7 @@
 //! when its exact bytes are authenticated by the node's separate pins.
 use super::trail::Transfer;
 use super::{Entry, Ledger};
-use crate::block::{Block, SLAVE_TARGET_BYTES, SignedMaster, Slave};
+use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode, Reader, put_list};
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::Output;
@@ -40,17 +40,6 @@ pub(super) struct Compact {
 }
 
 impl Compact {
-    /// Old pins only attest to the former transaction-count limit. We can
-    /// still prove the byte rule if all omitted bodies together fit it.
-    pub(super) fn check_legacy_size(&self) -> Result<()> {
-        let omitted = (self.weight as usize)
-            .checked_sub(self.master.bytes().len() + self.coinbase.bytes().len());
-        require(
-            omitted.is_some_and(|n| (1..=SLAVE_TARGET_BYTES).contains(&n)),
-            "legacy slave sizes unknown, restore full blocks",
-        )
-    }
-
     pub(super) fn check_recovered(&self, block: &Block) -> Result<()> {
         let weight = block.bytes().len();
         require(

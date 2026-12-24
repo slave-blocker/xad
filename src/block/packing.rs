@@ -1,14 +1,15 @@
 //! Pack whole transactions in priority order, charging the exact wire cost
 //! of the signed master and every slave against a single block budget.
-use super::{MAX_SLAVES, Slave};
+use super::{Block, MAX_SLAVES, Slave};
 use crate::amount::DecimalScale;
+use crate::codec::Encode;
 use crate::crypto::curve::WIDTH;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::pool::{HEADER_BYTES, SLOT_BYTES};
 use crate::protocol::{
     MIN_BLOCK_OUTPUTS, REWARD_AGE, STRANDS, SpendAges, coinbase_outputs, previous_period, subsidy,
 };
-use crate::transaction::{BATCH_SIZE, Transaction};
+use crate::transaction::{BATCH_SIZE, MAX_LEVEL, Transaction, WorkLevel};
 use crate::{Hash, Result, require};
 
 pub const SLAVE_TARGET_BYTES: usize = 64 * 1024;
@@ -31,6 +32,61 @@ pub(super) fn check_size(count: usize, bytes: usize) -> Result<()> {
     )
 }
 
+const STEPS: usize = MAX_LEVEL as usize;
+
+/// Count only the signed payload. Headers, ticket, summaries and rewards
+/// stay charged even at level zero. Wire order never affects eligibility.
+#[derive(Clone, Copy, Default)]
+struct SenderBudget {
+    bytes: [usize; STEPS + 1],
+}
+
+impl SenderBudget {
+    fn add(&mut self, level: WorkLevel, bytes: usize) {
+        self.bytes[usize::from(level.level())] += bytes;
+    }
+
+    fn allows(&self, weight: usize, baseline: usize, only_batch: bool) -> bool {
+        if weight > MAX_BLOCK_BYTES {
+            return false;
+        }
+        // Keep a single indivisible renewal live on a quiet strand. The
+        // exception covers its payload only, never unrelated transactions.
+        if only_batch && weight <= super::BATCH_BLOCK_FLOOR {
+            return weight <= baseline + self.bytes.iter().sum::<usize>();
+        }
+        let mut charged = weight;
+        for level in (0..=STEPS).rev() {
+            if charged > baseline * (STEPS + level) / STEPS {
+                return false;
+            }
+            // Higher levels may pay for their own bytes only.
+            let Some(rest) = charged.checked_sub(self.bytes[level]) else {
+                return false;
+            };
+            charged = rest;
+        }
+        true
+    }
+}
+
+impl Block {
+    pub(crate) fn check_sender_budget(&self, weight: usize, baseline: usize) -> Result<()> {
+        if weight <= baseline {
+            return Ok(());
+        }
+        let mut budget = SenderBudget::default();
+        for tx in self.transactions() {
+            budget.add(tx.work_level(), tx.bytes().len());
+        }
+        let only_batch = self.master().payment_count() == 1 && self.master().renewal_batches() == 1;
+        require(
+            budget.allows(weight, baseline, only_batch),
+            "insufficient sender work for block weight",
+        )
+    }
+}
+
 pub(crate) struct Packing {
     pub(super) height: u64,
     pub(crate) ages: SpendAges,
@@ -42,6 +98,9 @@ pub(crate) struct Packing {
     has_batch: bool,
     payment_outputs: usize,
     remaining: usize,
+    weight: usize,
+    baseline: usize,
+    budget: SenderBudget,
     batch_extra: usize,
     priority_left: usize,
     current_bytes: usize,
@@ -49,6 +108,13 @@ pub(crate) struct Packing {
 }
 
 impl Packing {
+    pub(crate) fn for_ticket(chain: &crate::ledger::Ledger, proof_bytes: usize) -> Self {
+        let limit = chain.weight_limit().saturating_sub(proof_bytes);
+        let mut packing = Self::for_chain(chain, limit);
+        packing.weight += proof_bytes;
+        packing
+    }
+
     pub(crate) fn for_chain(chain: &crate::ledger::Ledger, limit: usize) -> Self {
         let height = chain.next_height();
         let carry = if height - 1 == previous_period(height) {
@@ -59,7 +125,7 @@ impl Packing {
         let mut packing = Self::new(
             height,
             limit,
-            chain.weight_limit(),
+            chain.weight_baseline(),
             chain.next_scale(),
             carry,
         );
@@ -69,15 +135,14 @@ impl Packing {
 
     #[cfg(test)]
     pub(crate) fn at_rollover(height: u64, scale: DecimalScale, limit: usize) -> Self {
-        Self::new(height, limit, limit, scale, 0)
+        Self::new(height, limit, limit / 2, scale, 0)
     }
 
-    fn new(height: u64, limit: usize, standard: usize, scale: DecimalScale, carry: u64) -> Self {
+    fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale, carry: u64) -> Self {
         let carry_bytes = usize::from(carry > 0) * SLOT_BYTES;
         let fixed = EMPTY_MASTER + carry_bytes + SLAVE_HEADER + COINBASE_HEADER;
-        let remaining = limit
-            .min(MAX_BLOCK_BYTES)
-            .saturating_sub(fixed + MIN_BLOCK_OUTPUTS * reward_bytes(scale));
+        let weight = fixed + MIN_BLOCK_OUTPUTS * reward_bytes(scale);
+        let remaining = limit.min(MAX_BLOCK_BYTES).saturating_sub(weight);
         Self {
             height,
             scale,
@@ -89,7 +154,10 @@ impl Packing {
             carry,
             fee_budget: u64::MAX - subsidy(height),
             remaining,
-            batch_extra: super::BATCH_BLOCK_FLOOR.saturating_sub(standard),
+            weight,
+            baseline,
+            budget: SenderBudget::default(),
+            batch_extra: super::BATCH_BLOCK_FLOOR.saturating_sub(2 * baseline),
             priority_left: remaining / 4,
             current_bytes: 0,
             target: SLAVE_TARGET_BYTES,
@@ -113,7 +181,7 @@ impl Packing {
     }
 
     /// The reserved pass runs first. Charge its exact incremental wire cost.
-    /// Unused space stays available to the ordinary fee pass.
+    /// Unused space stays available to the public pass.
     pub(crate) fn push_priority(&mut self, tx: &Transaction, bytes: usize) -> bool {
         let before = self.remaining;
         let accepted = self.push(tx, bytes, self.priority_left);
@@ -151,6 +219,14 @@ impl Packing {
         if cost > limit.min(self.remaining) {
             return false;
         }
+        let mut budget = self.budget;
+        budget.add(tx.work_level(), bytes);
+        let weight = self.weight + cost;
+        if !budget.allows(weight, self.baseline, batch && self.bodies.is_empty()) {
+            return false;
+        }
+        self.budget = budget;
+        self.weight = weight;
         if start {
             self.bodies.push(Slave {
                 height: self.height,
@@ -169,3 +245,6 @@ impl Packing {
         true
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -113,7 +113,7 @@ impl History {
             .map_err(|_| Error("difficulty out of range"))
     }
 
-    pub fn weight_limit(&self) -> usize {
+    pub fn weight_baseline(&self) -> usize {
         let mut sizes: Vec<_> = self
             .0
             .iter()
@@ -126,7 +126,11 @@ impl History {
         } else {
             median(&mut sizes) as usize
         };
-        (2 * typical.max(MEDIAN_FLOOR)).min(MAX_BLOCK_BYTES)
+        typical.max(MEDIAN_FLOOR)
+    }
+
+    pub fn weight_limit(&self) -> usize {
+        (2 * self.weight_baseline()).min(MAX_BLOCK_BYTES)
     }
 
     pub fn check_time(&self, timestamp: u64, now: u64) -> Result<()> {
@@ -158,6 +162,27 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_work_baseline_tracks_the_window_before_applying_the_cap() {
+        let mut history = History::default();
+        assert_eq!(history.weight_baseline(), MEDIAN_FLOOR);
+        let sample = |bytes| Sample {
+            timestamp: 0,
+            difficulty: 1,
+            bytes,
+        };
+        for _ in 0..WEIGHT_WINDOW {
+            history.record(sample(400_001));
+        }
+        for _ in 0..WEIGHT_WINDOW / 2 {
+            history.record(sample(20_000_000));
+        }
+        assert_eq!(history.weight_baseline(), 10_200_000);
+        history.record(sample(20_000_000));
+        assert_eq!(history.weight_baseline(), 20_000_000);
+        assert_eq!(history.weight_limit(), MAX_BLOCK_BYTES);
+    }
 
     #[test]
     fn clock_wrap_preserves_median_and_difficulty() -> Result<()> {

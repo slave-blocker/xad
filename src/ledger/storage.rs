@@ -12,8 +12,8 @@ use crate::{Error, Hash, Result, require};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"XADDEV08";
-const LOCAL_MAGIC: &[u8; 8] = b"XADLOC08";
+const MAGIC: &[u8; 8] = b"XADDEV09";
+const LOCAL_MAGIC: &[u8; 8] = b"XADLOC09";
 const COMPACT: u64 = 1 << 63;
 const MAX_MANIFEST: u64 = (4 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
 // An ordinary local manifest starts with a window no greater than HISTORY_LIMIT.
@@ -106,10 +106,10 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 }
 
 // A compact record no longer contains the bodies needed to recheck their
-// individual sizes. Bind the rule used at validation to the local pin.
+// individual sizes or work. Bind these rules to the local pin.
 fn compact_digest(bytes: &[u8]) -> Hash {
     hash(
-        b"snapshot/compact",
+        b"snapshot/compact/sender-work/v9",
         &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
     )
 }
@@ -123,18 +123,11 @@ fn read_block(input: &mut impl Read, manifest: &mut Reader<'_>) -> Result<Stored
         return Ok(Stored::Full(Arc::new(Block::from_bytes(&bytes)?)));
     }
     let expected = manifest.array::<32>()?;
-    let legacy = compact_digest(&bytes) != expected;
-    if legacy {
-        require(
-            hash(b"snapshot/compact", &[&bytes]) == expected,
-            "unrecognized compact record",
-        )?;
-    }
-    let compact = Compact::from_bytes(&bytes)?;
-    if legacy {
-        compact.check_legacy_size()?;
-    }
-    Ok(Stored::Compact(Arc::new(compact)))
+    require(
+        compact_digest(&bytes) == expected,
+        "unrecognized compact record",
+    )?;
+    Ok(Stored::Compact(Arc::new(Compact::from_bytes(&bytes)?)))
 }
 
 impl Node {

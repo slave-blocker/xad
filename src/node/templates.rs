@@ -169,8 +169,7 @@ impl Pool {
         proof_bytes: usize,
         ages: crate::protocol::SpendAges,
     ) -> (Packing, BTreeSet<Hash>) {
-        let mut selected =
-            Packing::for_chain(chain, chain.weight_limit().saturating_sub(proof_bytes));
+        let mut selected = Packing::for_ticket(chain, proof_bytes);
         selected.ages = ages;
         let mut ids = BTreeSet::new();
         for id in &self.agreement.ordered {

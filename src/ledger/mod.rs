@@ -229,6 +229,10 @@ impl Ledger {
     pub fn difficulty(&self) -> Result<u64> {
         self.history.difficulty()
     }
+    pub(crate) fn weight_baseline(&self) -> usize {
+        self.history.weight_baseline()
+    }
+
     pub fn weight_limit(&self) -> usize {
         self.history.weight_limit()
     }
@@ -399,6 +403,9 @@ impl Ledger {
             bytes <= block.weight_limit(self.weight_limit()),
             "dynamic block weight exceeded",
         )?;
+        if let Some(full) = stored.full() {
+            full.check_sender_budget(bytes, self.weight_baseline())?;
+        }
         let difficulty = self.difficulty()?;
         let next_work = self
             .work

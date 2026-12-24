@@ -113,11 +113,8 @@ impl Pool {
             .iter()
             .filter_map(|(id, p)| (p.embargo.is_none() && !reserved.contains(id)).then_some(p))
             .collect();
-        available.sort_by(|a, b| {
-            let left = u128::from(a.tx.fee()) * b.bytes as u128;
-            let right = u128::from(b.tx.fee()) * a.bytes as u128;
-            right.cmp(&left)
-        });
+        // Preserve transaction ID order within each public template round.
+        available.sort_by_key(|p| p.advertised.unwrap_or(u64::MAX));
         for p in available {
             selected.push_public(&p.tx, p.bytes);
         }
@@ -362,8 +359,10 @@ impl Node {
         let packing = self.pools[strand.index()].select(chain, solution.extra_bytes(), ages);
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
         chain.check_trail_with_ages(block.transactions(), ages)?;
+        let bytes = block.bytes().len();
+        block.check_sender_budget(bytes, chain.weight_baseline())?;
         require(
-            block.bytes().len() <= block.master().weight_limit(chain.weight_limit()),
+            bytes <= block.master().weight_limit(chain.weight_limit()),
             "assembled block exceeds weight",
         )?;
         Ok(block)

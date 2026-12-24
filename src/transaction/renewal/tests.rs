@@ -109,7 +109,8 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let net = people[0].0.units(chain.next_scale())? - RENEWAL_FEE;
     people[0].1 = Address::from_bytes(&receiver.address().bytes())?;
     for (spend, to) in people {
-        let sub = RenewalSubmission::make(&chain, &dir, spend, to)?;
+        let level = WorkLevel::new(u8::from(batch.count() == 0))?;
+        let sub = RenewalSubmission::make(&chain, &dir, spend, to, level)?;
         let bytes = sub.bytes();
         let copy = RenewalSubmission::from_bytes(&bytes)?;
         if batch.count() == 0 {
@@ -134,6 +135,13 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let tx = Transaction::from_bytes(&bytes)?;
     assert_eq!(tx.bytes(), bytes);
     assert_eq!(tx.migration(), expected);
+    assert_eq!(tx.work_level().level(), 0);
+    let mut swapped = tx.clone();
+    if let Projection::Batch(seal) = &mut swapped.projection {
+        assert_eq!(seal.stamps[0].level().level(), 1);
+        seal.stamps.swap(0, 1);
+    }
+    assert!(swapped.verify(&chain).is_err());
     assert_eq!(tx.fee(), BATCH_SIZE as u64);
     assert_eq!(tx.outputs().len(), BATCH_SIZE);
     assert_eq!(tx.rings().count(), BATCH_SIZE);
@@ -213,11 +221,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
     assert!(broken.verify(&chain).is_err());
     let mut forged = tx.clone();
     if let Projection::Batch(seal) = &mut forged.projection {
-        let first = tx.member(0, dir.id);
-        let digest = stamp(dir.id, &first, seal.stamps[0])?;
-        seal.links[0] = (0..u32::MAX)
-            .find(|&n| work(LINK, seal.seed, digest, n)[0] != 0)
-            .unwrap();
+        seal.tip[0] ^= 1;
     }
     assert!(forged.verify(&chain).is_err());
     assert!(Transaction::from_bytes(&bytes[..bytes.len() - 1]).is_err());
@@ -280,7 +284,13 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
     let receiver = Account::generate(&mut OsRng);
     let amount = spend.units(chain.next_scale())?;
     assert_eq!(amount + 1, spend.opening.amount);
-    let sub = RenewalSubmission::make(&chain, &dir, spend, receiver.address())?;
+    let sub = RenewalSubmission::make(
+        &chain,
+        &dir,
+        spend,
+        receiver.address(),
+        WorkLevel::default(),
+    )?;
     let tx = RenewalSubmission::from_bytes(&sub.bytes())?.member;
     tx.verify_payment(&chain)?;
     let [output] = tx.outputs() else {

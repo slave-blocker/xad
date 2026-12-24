@@ -12,7 +12,7 @@ use crate::output::{Account, Address, Opening, Payment, Role};
 use crate::protocol::{OutputId, RETAIN, SpendAges, expiry, linear_height, previous_period};
 use crate::select::has_ring_with;
 use crate::transaction::fail_stop::funding::serial::Serial;
-use crate::transaction::{self, Action, Spend, Transaction};
+use crate::transaction::{self, Action, Spend, Transaction, WorkLevel};
 use crate::{Error, Hash, Result, require};
 use rand_core::{CryptoRngCore, OsRng};
 use std::collections::BTreeMap;
@@ -33,6 +33,14 @@ fn spent_at(chain: &Ledger, opening: &Opening) -> Option<u64> {
 pub struct Wallet {
     account: Account,
     sessions: BTreeMap<Hash, Session>,
+    work_level: WorkLevel,
+}
+
+fn check_fee(fee: u64) -> Result<()> {
+    require(
+        fee == transaction::PAYMENT_FEE,
+        "the fee is fixed at one atom",
+    )
 }
 
 /// Amount in whole units of the strand’s next master.
@@ -139,7 +147,19 @@ impl Wallet {
         Self {
             account: Account::generate(rng),
             sessions: BTreeMap::new(),
+            work_level: WorkLevel::default(),
         }
+    }
+
+    /// Work chosen for new transactions during this wallet session.
+    pub fn work_level(&self) -> WorkLevel {
+        self.work_level
+    }
+
+    /// Reopening the wallet restores the base work level. A prepared
+    /// swap retains its original signed transaction across retries.
+    pub fn set_work_level(&mut self, level: WorkLevel) {
+        self.work_level = level;
     }
 
     pub fn address(&self) -> Address {
@@ -240,6 +260,7 @@ impl Wallet {
     }
 
     fn payment_inputs(&self, chain: &Ledger, amount: u64, fee: u64) -> Result<(Vec<Spend>, u64)> {
+        check_fee(fee)?;
         require(amount != 0, "zero payment")?;
         let needed = u128::from(amount) + u128::from(fee);
         let (inputs, total) = self.select_payment(chain, needed)?;
@@ -257,12 +278,13 @@ impl Wallet {
         if change > 0 {
             payments.push(Payment::ordinary(self.address(), change));
         }
-        transaction::build(
+        transaction::build_with_work(
             chain,
             &chain.decoys(),
             &inputs,
             &mut payments,
             fee,
+            self.work_level,
             &mut OsRng,
         )
     }

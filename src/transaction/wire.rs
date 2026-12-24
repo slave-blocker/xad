@@ -1,4 +1,4 @@
-//! Canonical v8 statements, embedded conservation evidence and authorizations.
+//! Canonical v9 statements, embedded conservation evidence and authorizations.
 //! Amount balance uniquely determines the last pseudo-output. Reconstruct
 //! it before checking any signature, including for a completed batch.
 use super::*;
@@ -124,7 +124,9 @@ impl Decode for Transaction {
         let strand = Strand::decode(input)?;
         let fee = u64::decode(input)?;
         let scale = DecimalScale::decode(input)?;
-        let boundary = u64::decode(input)?;
+        let period = u64::decode(input)?;
+        let stamp = Stamp::from_bits((period >> 32) as u32)?;
+        let boundary = period & u64::from(u32::MAX);
         require(
             boundary < crate::protocol::MAX_HEIGHT
                 && boundary.is_multiple_of(crate::protocol::RETAIN),
@@ -133,6 +135,9 @@ impl Decode for Transaction {
         let anchor = input.array()?;
         let count = usize::from(u8::decode(input)?);
         let batch = count == BATCH_SIZE;
+        let signed = if batch { BATCH_SIZE } else { 1 };
+        require(fee == PAYMENT_FEE * signed as u64, "incorrect fixed fee")?;
+        require(!batch || stamp.bits() == 0, "unexpected aggregate work")?;
         require(
             batch || (1..=MAX_INPUTS).contains(&count),
             "invalid input count",
@@ -192,6 +197,7 @@ impl Decode for Transaction {
                 inputs,
                 outputs,
                 boundary,
+                stamp,
                 anchor,
                 proofs,
             },
@@ -205,11 +211,19 @@ impl Decode for Transaction {
 
 impl Encode for Core {
     fn encode(&self, out: &mut Vec<u8>) {
+        self.write_with_stamp(out, self.stamp);
+    }
+}
+
+const _: () = assert!(crate::protocol::MAX_HEIGHT <= u32::MAX as u64);
+
+impl Core {
+    pub(super) fn write_with_stamp(&self, out: &mut Vec<u8>, stamp: Stamp) {
         VERSION.encode(out);
         self.strand.encode(out);
         self.fee.encode(out);
         self.scale.encode(out);
-        self.boundary.encode(out);
+        (self.boundary | (u64::from(stamp.bits()) << 32)).encode(out);
         self.anchor.encode(out);
         (self.inputs.len() as u8).encode(out);
         for (i, input) in self.inputs.iter().enumerate() {

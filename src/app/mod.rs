@@ -15,7 +15,9 @@ use xad::protocol::{
 };
 use xad::relay::Peer;
 use xad::ticket::RandomX;
-use xad::transaction::{BATCH_SIZE, FundingInvoice, RenewalBatch, RenewalSubmission};
+use xad::transaction::{
+    BATCH_SIZE, FundingInvoice, PAYMENT_FEE, RenewalBatch, RenewalSubmission, WorkLevel,
+};
 use xad::wallet::{
     SaleBound, Wallet, sale_bound,
     swap::{Leg, Offer},
@@ -116,6 +118,8 @@ pub const HELP: &str = "XAD isolated development console
   merge try NAME NONCE               Try one decimal u32 nonce for the open wallet
   import NAME                        Verify a block in .xad-expiry/blocks/
   wallet new NAME | wallet open NAME | wallet close NAME
+  work NAME [LEVEL]                  Show or set sender work for new transactions (0 through 10)
+                                     Each level doubles expected work. Reopening resets to level 0.
   address NAME                       Print a public payment address as hex
   balance NAME STRAND | coins NAME STRAND
   scan-for-scammers NAME STRAND      Review confirmed spending and check payment backing
@@ -125,11 +129,11 @@ pub const HELP: &str = "XAD isolated development console
                                      Add bodies to use retained per-payment records
   funding [off|relay|miner]          Show capabilities or opt in on this node
   invoice NAME                       Print a private single-use funding invoice
-  pay-funded FROM NAME|HEX STRAND AMOUNT FEE  Submit a payment with a separate proof
+  pay-funded FROM NAME|HEX STRAND AMOUNT [FEE]  Submit a payment with a separate proof
   funded NAME STRAND                 List checked unspent receipts only
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
-  pay FROM TO STRAND AMOUNT FEE      Pay an open wallet name or a public address in hex
-  pay-offline FROM TO STRAND AMOUNT FEE  Alias for pay. The recipient can be offline
+  pay FROM TO STRAND AMOUNT [FEE]    Pay an open wallet name or a public address in hex
+  pay-offline FROM TO STRAND AMOUNT [FEE]  Alias for pay. The recipient can be offline
   renew-share NAME STRAND HEIGHT INDEX [TO]
                                      Print one signed submission for the full value less one atom
                                      TO is an open wallet name or address hex. Omit for self.
@@ -139,10 +143,11 @@ pub const HELP: &str = "XAD isolated development console
   offer FROM TO SEND_STRAND AMOUNT DEADLINE RECEIVE_STRAND AMOUNT DEADLINE
   accept NAME FROM OFFER_ID          Accept a local swap offer
   offers NAME | swap NAME OFFER_ID   List offers or refresh settlement state
-  fund NAME OFFER_ID FEE | claim NAME OFFER_ID FEE | refund NAME OFFER_ID FEE
+  fund NAME OFFER_ID [FEE] | claim NAME OFFER_ID [FEE] | refund NAME OFFER_ID [FEE]
   help | quit
 
-Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts and fees.
+Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts.
+The fixed fee is one atom. Omit FEE or supply 1 or 0.0001XAD.
 Block numbers run from 1 through 691200 and repeat. Swap deadlines stay in the current period.
 Slave indices start at zero. Shortening a window discards older local bodies.
 Use XAD_WALLET_PASSWORD through the process environment. No mining starts.";
@@ -173,6 +178,14 @@ fn money(s: &str) -> Result<u128> {
         .checked_mul(u128::from(ATOMS_PER_XAD))
         .and_then(|n| n.checked_add(fraction))
         .ok_or(Error("XAD amount overflow"))
+}
+
+fn payment_fee(args: &[&str]) -> Result<u64> {
+    match args {
+        [] => Ok(PAYMENT_FEE),
+        [fee] if money(fee)? == u128::from(PAYMENT_FEE) => Ok(PAYMENT_FEE),
+        _ => Err(Error("the fee is fixed at one atom")),
+    }
 }
 
 fn strand(s: &str) -> Result<Strand> {
@@ -691,6 +704,24 @@ impl Console {
                     .remove(*name)
                     .ok_or(Error("wallet is not open"))?;
             }
+            ["work", name] | ["work", name, _] => {
+                let wallet = &mut self
+                    .wallets
+                    .get_mut(*name)
+                    .ok_or(Error("wallet is not open"))?
+                    .wallet;
+                if let Some(level) = words.get(2) {
+                    let level = level
+                        .parse()
+                        .map_err(|_| Error("expected a work level from 0 to 10"))?;
+                    wallet.set_work_level(WorkLevel::new(level)?);
+                }
+                let level = wallet.work_level().level();
+                println!(
+                    "Wallet {name}   work level {level}   {}x expected base work   resets to 0 on reopen",
+                    1u32 << level
+                );
+            }
             ["address", name] => println!("{}", mining::hex(&self.wallet(name)?.address().bytes())),
             ["scan-for-scammers", name, s] => {
                 scan_wallet(self.wallet(name)?, node.ledger(strand(s)?), None)?;
@@ -766,12 +797,12 @@ impl Console {
                     );
                 }
             }
-            ["pay-funded", from, invoice, s, value, fee] => {
+            ["pay-funded", from, invoice, s, value, fee @ ..] => {
                 let strand = strand(s)?;
                 let chain = node.ledger(strand);
                 let scale = chain.next_scale();
                 let value = scale.exact_units(money(value)?)?;
-                let fee = scale.exact_units(money(fee)?)?;
+                let fee = payment_fee(fee)?;
                 let payer = self.wallet(from)?;
                 let (tx, proof) = if let Some(receiver) = self.wallets.get(*invoice) {
                     payer.send_with_proof(chain, receiver.wallet.address(), value, fee)?
@@ -785,13 +816,13 @@ impl Console {
                 self.network.submit_funded(self.selected, tx, proof)?;
                 println!("Submitted {id}   payment {bytes} bytes   detached proof {extra} bytes");
             }
-            ["pay" | "pay-offline", from, to, s, value, fee] => {
+            ["pay" | "pay-offline", from, to, s, value, fee @ ..] => {
                 let recipient = self.recipient(to)?;
                 let tx = self.wallet(from)?.send_atoms(
                     node.ledger(strand(s)?),
                     recipient,
                     money(value)?,
-                    money(fee)?,
+                    payment_fee(fee)?.into(),
                 )?;
                 self.network.submit(self.selected, tx)?;
             }
@@ -920,7 +951,7 @@ impl Console {
                     );
                 }
             }
-            ["swap", name, id] | ["fund" | "claim" | "refund", name, id, _] => {
+            ["swap", name, id] | ["fund" | "claim" | "refund", name, id, ..] => {
                 let item = self
                     .wallets
                     .get_mut(*name)
@@ -937,13 +968,7 @@ impl Console {
                         status.first, status.second
                     );
                 } else {
-                    let own_first = offer.initiated_by(item.wallet.address());
-                    let spending = if own_first == (words[0] == "claim") {
-                        b
-                    } else {
-                        a
-                    };
-                    let fee = spending.next_scale().exact_units(money(words[3])?)?;
+                    let fee = payment_fee(&words[3..])?;
                     let tx = match words[0] {
                         "fund" => item.wallet.fund_swap(id, a, b, fee)?,
                         "claim" => item.wallet.claim_swap(id, a, b, fee)?,
@@ -1030,7 +1055,7 @@ impl Console {
             ["merge", rest @ ..] => self.mining(rest),
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
             [
-                "wallet" | "address" | "balance" | "coins" | "scan-for-scammers" | "pay"
+                "wallet" | "work" | "address" | "balance" | "coins" | "scan-for-scammers" | "pay"
                 | "pay-offline" | "renew-share" | "renew-add" | "renew-submit" | "renew-drop"
                 | "invoice" | "funded" | "pay-funded",
                 ..,

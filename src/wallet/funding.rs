@@ -70,7 +70,7 @@ impl Wallet {
         if change > 0 {
             targets.push((Target::Address(self.address()), change));
         }
-        funding::pay(chain, &spends, targets, fee, &mut OsRng)
+        funding::pay(chain, &spends, targets, fee, self.work_level, &mut OsRng)
     }
 }
 
@@ -114,6 +114,7 @@ impl Wallet {
                 opening,
             },
             recipient,
+            self.work_level,
         )
     }
 }

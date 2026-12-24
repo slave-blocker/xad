@@ -245,6 +245,35 @@ impl Unlocked {
 }
 
 #[test]
+fn sender_work_belongs_to_the_open_wallet() -> Result<()> {
+    let mut console = super::Console::new()?;
+    for name in ["sender", "other"] {
+        console.wallets.insert(
+            name.into(),
+            Unlocked {
+                wallet: Wallet::new(),
+                location: PathBuf::new(),
+                expected: None,
+            },
+        );
+    }
+    console.command(&["work", "sender"])?;
+    assert_eq!(console.wallet("sender")?.work_level().level(), 0);
+    console.command(&["work", "sender", "10"])?;
+    assert_eq!(console.wallet("other")?.work_level().level(), 0);
+    for level in ["11", "256", "-1"] {
+        assert!(console.command(&["work", "sender", level]).is_err());
+    }
+    let sender = console.wallet("sender")?;
+    assert_eq!(sender.work_level().level(), 10);
+    let bytes = sender.encrypt(b"test")?;
+    let reopened = Wallet::decrypt(&bytes, b"test")?;
+    assert!(reopened.address() == sender.address());
+    assert_eq!(reopened.work_level().level(), 0);
+    Ok(())
+}
+
+#[test]
 fn both_payment_commands_accept_an_address_without_opening_the_receiver() -> Result<()> {
     let mut console = super::Console::new()?;
     let sender = Unlocked {
@@ -254,6 +283,20 @@ fn both_payment_commands_accept_an_address_without_opening_the_receiver() -> Res
     };
     console.wallets.insert("sender".into(), sender);
     let recipient = super::mining::hex(&Wallet::new().address().bytes());
+    for command in ["pay", "pay-offline", "pay-funded"] {
+        for fee in ["0", "2"] {
+            assert_eq!(
+                console.command(&[command, "sender", "sender", "2", "100", fee]),
+                Err(Error("the fee is fixed at one atom"))
+            );
+        }
+        assert_eq!(
+            console.command(&[command, "sender", "sender", "2", "100"]),
+            Err(Error(
+                "insufficient mature current-period funds in one transaction"
+            ))
+        );
+    }
     for command in ["pay", "pay-offline"] {
         // Both forms reach the sender's balance check on an empty ledger.
         for destination in [recipient.as_str(), "sender"] {

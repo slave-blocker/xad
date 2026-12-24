@@ -39,9 +39,9 @@ no network sockets.
 - 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
 
 > **Development use only.** The protocol and wallet are experimental and
-> unaudited. Use disposable data. Version 8 changes the genesis IDs, block
-> and transaction encoding, snapshots, swap offers and saved swap sessions.
-> Start a fresh local chain. Earlier balances are not converted.
+> unaudited. Use disposable data. Transaction version 9 requires a fresh
+> local chain and newly signed payments. Pre-v9 pruned validation pins
+> are incompatible. Earlier balances are not converted.
 > Only complete batches can cross the
 > horizon. They reveal the total and the set of old outputs spent.
 
@@ -211,18 +211,42 @@ See [confirmations and maturity](src/node/MATURITY.md),
 ### Paying an offline recipient
 
 Bob can give Alice the hex printed by `address bob` and disconnect.
-Alice can use `pay alice ADDRESS_HEX 2 1.0000XAD 0.0001XAD` or the
+Alice can use `pay alice ADDRESS_HEX 2 1.0000XAD` or the
 `pay-offline` alias. Both commands also accept an open wallet name.
 The sender needs a local ledger to construct the payment. The commands
 submit to the selected node, and confirmation still requires mining.
 Bob can scan later without taking part in signing or relay.
+
+### Sender work and fees
+
+Each payment, swap funding transaction, claim, refund and individual renewal
+costs **one atom (0.0001 XAD)**. The console accepts an omitted fee, `1`
+or `0.0001XAD` wherever a fee argument is available. There is no fee bidding.
+
+`work NAME` shows the open wallet's work level. `work NAME LEVEL` sets it
+for new transactions, including offline payments and renewals. Levels run
+from 0 to 10 and reset to 0 when the wallet reopens. For example,
+`work alice 2` asks Alice's wallet to do four times the expected base work.
+
+The sender finds a SHAKE256 digest with at least `12 + LEVEL` leading
+zero bits before signing with CLSAG. The four-bit level and 28-bit counter
+occupy the upper half of the 64-bit period boundary field. A miner cannot
+increase the signed level. RandomX master tickets are unchanged.
+
+The baseline is the greater of 300,000 bytes and the median full block
+weight over the previous 100 masters on that strand. Each level doubles
+expected sender work and qualifies the payment for another 10% of the
+baseline. Level 10 reaches twice the baseline, subject to a 32 MiB cap.
+These rules provide no guarantee of inclusion or proven resistance to
+spam. See [sender work](src/transaction/WORK.md) for the validation rules.
 
 ### Payment selection and storage
 
 Every five seconds, direct peers compare signed lists of public payments.
 A payment reported by at least four of five selected peers can earn priority.
 The miner reserves up to a quarter of the payment space for the oldest
-qualifying payments and fills the remainder by fee per byte.
+qualifying payments. It then considers the remaining public payments
+by their advertised round, oldest first, with ties broken by transaction ID.
 
 The node packs payments into slave blocks of up to 64 KiB including the
 header. A larger payment must fit alone in its slave. A master containing
@@ -323,9 +347,10 @@ if a required output has already been spent or a submission is missing.
 A one-atom balance cannot cover the fee and leave a positive receipt.
 
 **Anyone with all 64 messages can learn the total immediately**, even if
-they never find or publish a block. Each wallet stamps its message with
-work and each collector builds a separate chain of work. The RandomX master
-ticket remains independent. See the [implementation and test notes](src/transaction/RENEWALS.md).
+they never find or publish a block. All 64 senders sign their own work
+stamps. The lowest level determines the group's eligibility for extra space.
+The collector hashes the ordered member IDs from a fresh seed without
+searching for a nonce. See the [implementation and test notes](src/transaction/RENEWALS.md).
 
 ### Wallets and swaps
 
@@ -338,13 +363,15 @@ The wallet saves encrypted data to an exclusive `.pending` file before
 replacing `.current`, with one `.previous` backup. An interrupted update
 can leave a staging file that blocks another save. Preserve these files
 for recovery. An older wallet can lack recent swap state. Legacy numbered
-files are left in place. A key-only vault can still be opened, but v7 swap
-sessions are incompatible. A vault holds up to 4,096 swap sessions subject
+files are left in place. Key-only vaults remain readable. A vault containing
+v7 swap sessions or a saved pre-v9 funding transaction needs the earlier
+software to open it. A vault holds up to 4,096 swap sessions subject
 to its 16 MiB size limit. Reaching the session limit blocks new offers
 and acceptances. The wallet keeps existing sessions for recovery.
 
 Two funded wallets can use `offer`, `accept`, `fund` and `claim` to exchange
-funds across strands. Each leg has its own refund height. Claims and refunds
+funds across strands. Each leg needs at least two atoms to cover settlement
+and leave a positive receipt. Each leg has its own refund height. Claims and refunds
 must confirm within the same 16-month period as the lock. The wallet checks
 both calendars and reserves a 20-block margin before each rollover. An
 unsettled lock becomes unusable at rollover. Monitor both strands through
@@ -381,7 +408,7 @@ all but one amount reveals the last one by subtraction.
 
 ### Payment proofs
 
-Version 8 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
+Version 9 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
 including change. A completed batch occupies a single group in the block
 and contains 64 independently verified 1 → 1 renewals.
 
@@ -421,8 +448,11 @@ receipts whose extra proof was checked locally.
 
 ### Optional proof benchmarks
 
-**Historical version 6 results.** The following numbers predate four-place
-amounts and mandatory embedded proofs. They do not describe version 8.
+Version 8 benchmarks predate the current sender work rules. Treat them
+as historical measurements.
+
+**Historical version 6 results.** The following numbers also predate
+four-place amounts and mandatory embedded proofs.
 
 The creator’s machine runs an **Intel Xeon E3-1270 v3 @ 3.50 GHz**
 (4 cores, 8 hardware threads). The [benchmark](src/transaction/fail_stop/funding/benchmark.rs)
@@ -454,7 +484,8 @@ mining and network latency.
 
 The test retains every slave body. It measures individual candidate
 payments at heights 61 and 71 on strand 0, before any history cut.
-Single-output transfers pay zero fees. Two-output payments pay one atom.
+In that test single-output transfers paid zero fees and two-output
+payments paid one atom.
 The historical version 6 test used the 16 mature rewards for 16 separate
 payments at height 61. It measured the two-input case separately. It
 confirmed the payments without attachments and used their mature outputs
@@ -502,13 +533,10 @@ of exactly 25 atoms is impossible. The [polynomial checks](src/ledger/trail/supp
 find gaps like this using existing transaction fields.
 
 The [matching check](src/ledger/trail/network.rs) also accounts for the
-minimum contribution an input must make toward fees and migration. Suppose
-two single-input payments each owe 10 atoms in fees. Both rings include
-the same 12-atom output and every other candidate holds at most 9 atoms.
-Only one payment can use the 12-atom output. The node rejects the pair,
-even if the total across all candidates exceeds 20 atoms. This stricter
-validation rule changes which histories a node accepts. It adds no bytes
-to payments and requires no new disclosures.
+minimum contribution an input must make toward fees and migration. If two
+payments each require the same single eligible output, the node rejects
+the pair even when the total across all candidates could cover both.
+This check adds no bytes to payments and requires no new disclosures.
 
 The [wallet scanner](src/wallet/scan.rs) also checks its own receipts.
 Suppose two buyers each see 19.8 XAD and the only possible source holds

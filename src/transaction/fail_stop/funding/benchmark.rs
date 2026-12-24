@@ -45,7 +45,7 @@ fn sample(chain: &Ledger, inputs: &[Spend], split: bool) -> Result<Sample> {
     let ids = inputs.iter().map(|s| s.id).collect::<Vec<_>>();
     let rings = select::rings(&chain.decoys(), &ids, chain.next_height(), &mut rng)?;
     let total = inputs.iter().map(|s| s.opening.amount).sum::<u64>();
-    let fee = u64::from(split);
+    let fee = PAYMENT_FEE;
     let mut amounts = vec![total - fee];
     if split {
         amounts[0] -= 100;
@@ -76,7 +76,7 @@ fn sample(chain: &Ledger, inputs: &[Spend], split: bool) -> Result<Sample> {
         outputs,
         openings,
         Mode::Payment(nonce),
-        fee,
+        WorkLevel::default(),
         &mut rng,
     )?;
     let bytes = tx.bytes();
@@ -162,13 +162,16 @@ fn benchmark_optional_funding() -> Result<()> {
             // Confirm real ordinary transfers without any previous proofs.
             let index = chain.decoys();
             for source in rewards {
-                let mut payments = [Payment::ordinary(owner.address(), source.opening.amount)];
+                let mut payments = [Payment::ordinary(
+                    owner.address(),
+                    source.opening.amount - PAYMENT_FEE,
+                )];
                 let tx = build(
                     node.ledger(strand),
                     &index,
                     &[source],
                     &mut payments,
-                    0,
+                    PAYMENT_FEE,
                     &mut OsRng,
                 )?;
                 node.submit(tx, 0)?;

@@ -279,6 +279,10 @@ impl Master {
             .iter()
             .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
         let fees = self.pool.fees();
+        require(
+            fees == count as u64 * crate::transaction::PAYMENT_FEE,
+            "incorrect fixed master fees",
+        )?;
         if self.height <= BOOTSTRAP_HEIGHTS {
             require(
                 count == 0

@@ -1,0 +1,120 @@
+//! Sender work is part of the CLSAG message. The nonce search runs once
+//! before authorization. The miner cannot change the declared level.
+use super::{Core, Projection, Transaction};
+use crate::codec::Encode;
+use crate::crypto::hash;
+use crate::{Error, Hash, Result, require};
+
+pub(crate) const MAX_LEVEL: u8 = 10;
+const BASE_BITS: u32 = 12;
+const COUNTER_BITS: u32 = 28;
+const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < COUNTER_BITS);
+
+/// Level zero covers the normal block budget. Each step doubles expected
+/// sender work and permits another tenth of the baseline.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct WorkLevel(u8);
+
+impl WorkLevel {
+    pub fn new(level: u8) -> Result<Self> {
+        require(level <= MAX_LEVEL, "work level must be between 0 and 10")?;
+        Ok(Self(level))
+    }
+
+    pub fn level(self) -> u8 {
+        self.0
+    }
+
+    fn accepts(self, digest: Hash) -> bool {
+        let prefix = u32::from_be_bytes(digest[..4].try_into().expect("four hash bytes"));
+        prefix.leading_zeros() >= BASE_BITS + u32::from(self.0)
+    }
+}
+
+/// Packed into the previously unused high half of the period word.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stamp(u32);
+
+impl Stamp {
+    pub(super) fn from_bits(bits: u32) -> Result<Self> {
+        WorkLevel::new((bits >> COUNTER_BITS) as u8)?;
+        Ok(Self(bits))
+    }
+
+    pub(super) fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub(super) fn level(self) -> WorkLevel {
+        WorkLevel((self.0 >> COUNTER_BITS) as u8)
+    }
+
+    fn valid(self, seed: &Hash) -> bool {
+        let digest = hash(b"sender/work/v9", &[seed, &self.0.to_le_bytes()]);
+        self.level().accepts(digest)
+    }
+
+    pub(super) fn solve(core: &Core, projection: &Projection, level: WorkLevel) -> Result<Self> {
+        let seed = challenge(core, projection);
+        let tag = u32::from(level.0) << COUNTER_BITS;
+        for nonce in 0..(1 << COUNTER_BITS) {
+            let stamp = Self(tag | nonce);
+            if stamp.valid(&seed) {
+                return Ok(stamp);
+            }
+        }
+        Err(Error("sender work nonce space exhausted"))
+    }
+}
+
+// Hash the entire unsigned statement once, excluding only the work field.
+// This preserves the full attachment digest or masked-share commitment.
+fn challenge(core: &Core, projection: &Projection) -> Hash {
+    let mut statement = Vec::new();
+    core.write_with_stamp(&mut statement, Stamp::default());
+    projection.encode(&mut statement);
+    hash(b"sender/statement/v9", &[&statement])
+}
+
+impl Transaction {
+    /// An indivisible batch can only use space all its senders authorized.
+    pub fn work_level(&self) -> WorkLevel {
+        match &self.projection {
+            Projection::Batch(seal) => seal.level(),
+            _ => self.core.stamp.level(),
+        }
+    }
+
+    pub(crate) fn check_sender_work(&self) -> Result<()> {
+        require(
+            !matches!(self.projection, Projection::Batch(_)),
+            "expected individual payment",
+        )?;
+        require(
+            self.fee() == super::PAYMENT_FEE,
+            "payment fee must be one atom",
+        )?;
+        let seed = challenge(&self.core, &self.projection);
+        require(self.core.stamp.valid(&seed), "invalid sender work")
+    }
+}
+
+#[test]
+fn sender_work_level_and_digest_boundaries() -> Result<()> {
+    for level in 0..=MAX_LEVEL {
+        let expected = WorkLevel::new(level)?;
+        let stamp =
+            Stamp::from_bits((u32::from(level) << COUNTER_BITS) | ((1 << COUNTER_BITS) - 1))?;
+        assert_eq!(stamp.level(), expected);
+        let mut digest = [0xff; 32];
+        let limit = u32::MAX >> (BASE_BITS + u32::from(level));
+        digest[..4].copy_from_slice(&limit.to_be_bytes());
+        assert!(expected.accepts(digest));
+        digest[..4].copy_from_slice(&(limit + 1).to_be_bytes());
+        assert!(!expected.accepts(digest));
+    }
+    for level in MAX_LEVEL + 1..16 {
+        assert!(Stamp::from_bits(u32::from(level) << COUNTER_BITS).is_err());
+    }
+    Ok(())
+}

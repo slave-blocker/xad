@@ -101,7 +101,11 @@ impl Wallet {
             )?;
         }
         require(input.remaining() == 0, "trailing wallet data")?;
-        Ok(Self { account, sessions })
+        Ok(Self {
+            account,
+            sessions,
+            work_level: Default::default(),
+        })
     }
 
     pub fn save_new(&self, path: &Path, password: &[u8]) -> Result<()> {

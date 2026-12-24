@@ -18,6 +18,9 @@ use rand_core::CryptoRngCore;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
+/// Fixed monetary charge for each signed payment, including a renewal member.
+pub const PAYMENT_FEE: u64 = 1;
+
 /// Limit per payment. Every renewal member is a separate 1 → 1 payment.
 pub const PAYMENT_LIMIT: usize = 2;
 pub const MAX_INPUTS: usize = PAYMENT_LIMIT;
@@ -33,14 +36,18 @@ pub(crate) use renewal::RENEWAL_FEE;
 pub use renewal::{BATCH_SIZE, RenewalBatch, RenewalSubmission};
 mod references;
 mod wire;
+mod work;
 use expiry::Projection;
 use fail_stop::funding::compact::{self, Credit};
 use fail_stop::funding::serial::{Possession, Serial};
+pub(crate) use work::MAX_LEVEL;
+use work::Stamp;
+pub use work::WorkLevel;
 
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 8;
+const VERSION: u8 = 9;
 
 pub(crate) trait View {
     fn strand(&self) -> Strand;
@@ -203,6 +210,7 @@ struct Core {
     inputs: Vec<Input>,
     outputs: Vec<Output>,
     boundary: u64,
+    stamp: Stamp,
     anchor: Hash,
     // One joint proof for a payment, independent proofs for batch members.
     proofs: Vec<PaymentProof>,
@@ -381,6 +389,7 @@ impl Transaction {
                 matches!(self.projection, Projection::Current),
                 "incomplete renewal",
             )?;
+            self.check_sender_work()?;
             self.verify_payment(view)?;
         }
         Ok(effects)
@@ -510,7 +519,8 @@ impl Spend {
     }
 }
 
-pub(crate) fn build(
+#[cfg(test)]
+fn build(
     view: &impl View,
     index: &[OutputId],
     spends: &[Spend],
@@ -518,6 +528,27 @@ pub(crate) fn build(
     fee: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
+    build_with_work(
+        view,
+        index,
+        spends,
+        payments,
+        fee,
+        WorkLevel::default(),
+        rng,
+    )
+}
+
+pub(crate) fn build_with_work(
+    view: &impl View,
+    index: &[OutputId],
+    spends: &[Spend],
+    payments: &mut [Payment],
+    fee: u64,
+    level: WorkLevel,
+    rng: &mut impl CryptoRngCore,
+) -> Result<Transaction> {
+    require(fee == PAYMENT_FEE, "payment fee must be one atom")?;
     let mut nonce = [0; 32];
     rng.fill_bytes(&mut nonce);
     require(
@@ -568,7 +599,7 @@ pub(crate) fn build(
         outputs,
         openings,
         Mode::Payment(nonce),
-        fee,
+        level,
         rng,
     )
 }
@@ -586,9 +617,10 @@ fn finish(
     mut outputs: Vec<Output>,
     mut openings: Zeroizing<Vec<(u64, Scalar)>>,
     mode: Mode,
-    fee: u64,
+    level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
+    let fee = PAYMENT_FEE;
     require(spends.len() == rings.len(), "wrong ring count")?;
     crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages())?;
     let scale = view.next_scale();
@@ -623,13 +655,14 @@ fn finish(
         "oversized embedded proof",
     )?;
     let range = RangeProof::prove(&openings, rng)?;
-    let core = Core {
+    let mut core = Core {
         strand: view.strand(),
         scale,
         fee,
         inputs,
         outputs,
         boundary: previous_period(view.next_height()),
+        stamp: Stamp::default(),
         anchor: view.period_anchor(),
         proofs: vec![PaymentProof {
             range,
@@ -642,6 +675,7 @@ fn finish(
     } else {
         Projection::Current
     };
+    core.stamp = Stamp::solve(&core, &projection, level)?;
     let mut tx = Transaction {
         core,
         projection,

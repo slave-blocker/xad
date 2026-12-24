@@ -9,7 +9,7 @@ use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, RETAIN};
 use bls12_381::Scalar as Fr;
 use rand_core::{OsRng, RngCore};
 use std::collections::BTreeMap;
-pub(crate) const RENEWAL_FEE: u64 = 1;
+pub(crate) const RENEWAL_FEE: u64 = PAYMENT_FEE;
 mod masks;
 use masks::Share;
 
@@ -144,37 +144,22 @@ impl Directory {
     }
 }
 
-// Small independent local work targets. The master still needs its own
-// verified RandomX ticket. The stamp commits to a signed one-shot message.
-fn work(domain: &[u8], start: Hash, row: Hash, nonce: u32) -> Hash {
-    hash(domain, &[&start, &row, &nonce.to_le_bytes()])
+// The collector orders already signed, stamped submissions. No collector
+// nonce search contributes to admission or expansion.
+fn link(tip: Hash, row: Hash) -> Hash {
+    hash(b"renewal/link/v9", &[&tip, &row])
 }
-
-fn solve(domain: &[u8], start: Hash, row: Hash) -> Result<(u32, Hash)> {
-    for n in 0..65536 {
-        let digest = work(domain, start, row, n);
-        if digest[0] == 0 {
-            return Ok((n, digest));
-        }
-    }
-    Err(Error("renewal work exhausted"))
-}
-
-const STAMP: &[u8] = b"renewal/stamp/v7";
-const LINK: &[u8] = b"renewal/link/v7";
 
 #[derive(Clone)]
 pub struct RenewalSubmission {
     member: Transaction,
     share: Share,
-    stamp: u32,
 }
 
 impl Encode for RenewalSubmission {
     fn encode(&self, out: &mut Vec<u8>) {
         self.member.encode(out);
         self.share.encode(out);
-        self.stamp.encode(out);
     }
 }
 
@@ -185,7 +170,6 @@ impl Decode for RenewalSubmission {
         let sub = Self {
             member,
             share: Share::decode(r)?,
-            stamp: u32::decode(r)?,
         };
         sub.check_share()?;
         Ok(sub)
@@ -193,12 +177,23 @@ impl Decode for RenewalSubmission {
 }
 
 impl RenewalSubmission {
-    pub(crate) fn for_coin(chain: &Ledger, spend: Spend, to: Address) -> Result<Self> {
+    pub(crate) fn for_coin(
+        chain: &Ledger,
+        spend: Spend,
+        to: Address,
+        level: WorkLevel,
+    ) -> Result<Self> {
         let directory = Directory::for_coin(chain, spend.id)?;
-        Self::make(chain, &directory, spend, to)
+        Self::make(chain, &directory, spend, to, level)
     }
 
-    fn make(view: &impl View, directory: &Directory, spend: Spend, to: Address) -> Result<Self> {
+    fn make(
+        view: &impl View,
+        directory: &Directory,
+        spend: Spend,
+        to: Address,
+        level: WorkLevel,
+    ) -> Result<Self> {
         let slot = directory
             .rings
             .iter()
@@ -222,15 +217,10 @@ impl RenewalSubmission {
             vec![output],
             Zeroizing::new(vec![(amount, mask)]),
             mode,
-            RENEWAL_FEE,
+            level,
             &mut OsRng,
         )?;
-        let (stamp, _) = solve(STAMP, directory.id, member.id())?;
-        Ok(Self {
-            member,
-            share,
-            stamp,
-        })
+        Ok(Self { member, share })
     }
 
     pub fn directory(&self) -> Hash {
@@ -242,19 +232,14 @@ impl RenewalSubmission {
     }
 
     fn check_share(&self) -> Result<Hash> {
-        let id = self.member.member_directory()?;
+        self.member.member_directory()?;
         require(
             self.member.core.proofs[0].nonce == self.share.commitment(),
             "wrong renewal contribution",
         )?;
-        stamp(id, &self.member, self.stamp)
+        self.member.check_sender_work()?;
+        Ok(self.member.id())
     }
-}
-
-fn stamp(directory: Hash, member: &Transaction, nonce: u32) -> Result<Hash> {
-    let digest = work(STAMP, directory, member.id(), nonce);
-    require(digest[0] == 0, "invalid renewal stamp")?;
-    Ok(digest)
 }
 
 impl Transaction {
@@ -274,13 +259,14 @@ impl Transaction {
         Ok(id)
     }
 
-    fn member(&self, i: usize, directory: Hash) -> Self {
+    fn member(&self, i: usize, directory: Hash, stamp: Stamp) -> Self {
         Self {
             core: Core {
                 strand: self.strand(),
                 scale: self.scale(),
                 fee: RENEWAL_FEE,
                 boundary: self.expiry_boundary(),
+                stamp,
                 anchor: self.core.anchor,
                 inputs: vec![self.core.inputs[i].clone()],
                 outputs: vec![self.outputs()[i].clone()],
@@ -299,7 +285,6 @@ pub struct RenewalBatch {
     seed: Hash,
     tip: Hash,
     members: Vec<RenewalSubmission>,
-    links: Vec<u32>,
     effects: Effects,
     counts: BTreeMap<References, usize>,
 }
@@ -313,7 +298,6 @@ impl RenewalBatch {
             seed,
             tip: seed,
             members: Vec::new(),
-            links: Vec::new(),
             effects: Effects::default(),
             counts: BTreeMap::new(),
         }
@@ -343,11 +327,9 @@ impl RenewalBatch {
         let mut effects = self.effects.clone();
         effects.merge(tx.effects(view)?)?;
         tx.verify_payment(view)?;
-        let (nonce, tip) = solve(LINK, self.tip, row)?;
         self.effects = effects;
         self.counts.insert(ring, count + 1);
-        self.tip = tip;
-        self.links.push(nonce);
+        self.tip = link(self.tip, row);
         self.members.push(submission);
         Ok(())
     }
@@ -372,6 +354,7 @@ impl RenewalBatch {
             strand: view.strand(),
             scale: view.next_scale(),
             boundary: previous_period(view.next_height()),
+            stamp: Stamp::default(),
             anchor: view.period_anchor(),
             fee: RENEWAL_FEE * BATCH_SIZE as u64,
             inputs: vec![],
@@ -379,7 +362,7 @@ impl RenewalBatch {
             proofs: vec![],
         };
         let mut auth = Vec::new();
-        let mut stamps = [0; BATCH_SIZE];
+        let mut stamps = [Stamp::default(); BATCH_SIZE];
         for (i, s) in self.members.iter().enumerate() {
             total.add(&s.share);
             let tx = &s.member;
@@ -387,7 +370,7 @@ impl RenewalBatch {
             core.outputs.push(tx.core.outputs[0].clone());
             core.proofs.push(tx.core.proofs[0].clone());
             auth.push(tx.auth[0].clone());
-            stamps[i] = s.stamp;
+            stamps[i] = tx.core.stamp;
         }
         let moved = total.value;
         compact::check_aggregate(&core.outputs, core.fee, moved, total.audit)?;
@@ -399,11 +382,7 @@ impl RenewalBatch {
             audit: total.audit,
             seed: self.seed,
             stamps,
-            links: self
-                .links
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error("missing renewal links"))?,
+            tip: self.tip,
         };
         Ok(Transaction {
             core,
@@ -419,8 +398,8 @@ pub(super) struct Seal {
     proof: Proof,
     audit: Fr,
     seed: Hash,
-    stamps: [u32; BATCH_SIZE],
-    links: [u32; BATCH_SIZE],
+    stamps: [Stamp; BATCH_SIZE],
+    tip: Hash,
 }
 
 impl Encode for Seal {
@@ -429,9 +408,10 @@ impl Encode for Seal {
         self.proof.encode(out);
         self.audit.encode(out);
         self.seed.encode(out);
-        for n in self.stamps.iter().chain(&self.links) {
-            n.encode(out);
+        for stamp in self.stamps {
+            stamp.bits().encode(out);
         }
+        self.tip.encode(out);
     }
 }
 
@@ -441,23 +421,31 @@ impl Decode for Seal {
         let proof = Proof::decode(r)?;
         let audit = Fr::decode(r)?;
         let seed = r.array()?;
-        let mut stamps = [0; BATCH_SIZE];
-        let mut links = [0; BATCH_SIZE];
-        for n in stamps.iter_mut().chain(&mut links) {
-            *n = u32::decode(r)?;
+        let mut stamps = [Stamp::default(); BATCH_SIZE];
+        for stamp in &mut stamps {
+            *stamp = Stamp::from_bits(u32::decode(r)?)?;
         }
+        let tip = r.array()?;
         Ok(Self {
             moved,
             proof,
             audit,
             seed,
             stamps,
-            links,
+            tip,
         })
     }
 }
 
 impl Seal {
+    pub(super) fn level(&self) -> WorkLevel {
+        self.stamps
+            .iter()
+            .map(|s| s.level())
+            .min()
+            .expect("fixed batch")
+    }
+
     pub(super) fn verify(&self, tx: &Transaction, view: &impl View) -> Result<()> {
         require(
             tx.core.proofs.len() == BATCH_SIZE
@@ -475,15 +463,21 @@ impl Seal {
             "incomplete renewal ring",
         )?;
         let directory = Directory::checked(view, counts.into_keys().collect())?;
+        // Reject even a bad final stamp or link before checking the
+        // aggregate opening and the 64 individual payment proofs.
+        let mut members = Vec::with_capacity(BATCH_SIZE);
+        let mut tip = self.seed;
+        for (i, &stamp) in self.stamps.iter().enumerate() {
+            let member = tx.member(i, directory.id, stamp);
+            member.member_directory()?;
+            member.check_sender_work()?;
+            tip = link(tip, member.id());
+            members.push(member);
+        }
+        require(tip == self.tip, "invalid renewal work chain")?;
         tx.core.verify_debit(self.moved, self.proof)?;
         compact::check_aggregate(tx.outputs(), tx.fee(), self.moved, self.audit)?;
-        let mut tip = self.seed;
-        for i in 0..BATCH_SIZE {
-            let member = tx.member(i, directory.id);
-            member.member_directory()?;
-            let row = stamp(directory.id, &member, self.stamps[i])?;
-            tip = work(LINK, tip, row, self.links[i]);
-            require(tip[0] == 0, "invalid renewal work link")?;
+        for member in members {
             member.verify_payment(view)?;
         }
         Ok(())

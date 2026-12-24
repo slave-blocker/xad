@@ -303,25 +303,22 @@ impl Context {
     }
 }
 
-// One output inherits its range from a single bounded input if no fee is
-// deducted. Equal bootstrap rewards also fix the amount left for change.
+// Equal bootstrap rewards fix the amount left for change. A private
+// input still needs a bound on the output after deducting the fee.
 fn limits(rings: &[References], count: usize, fee: u64) -> Result<[Option<u64>; 2]> {
     require(
         (1..=2).contains(&count),
         "expected one or two funded outputs",
     )?;
-    if rings.len() == 1 {
-        if rings[0].iter().all(|id| {
+    if rings.len() == 1
+        && rings[0].iter().all(|id| {
             id.height <= crate::protocol::BOOTSTRAP_HEIGHTS && id.index < FIRST_PAYMENT_INDEX
-        }) {
-            let budget = MINER_SHARE
-                .checked_sub(fee)
-                .ok_or(Error("fee exceeds reward"))?;
-            return Ok([(count == 2).then_some(budget), None]);
-        }
-        if count == 1 && fee == 0 {
-            return Ok([None, None]);
-        }
+        })
+    {
+        let budget = MINER_SHARE
+            .checked_sub(fee)
+            .ok_or(Error("fee exceeds reward"))?;
+        return Ok([(count == 2).then_some(budget), None]);
     }
     Ok([Some(u64::MAX); 2])
 }
@@ -443,6 +440,7 @@ pub(crate) fn pay(
     spends: &[Spend],
     mut targets: Vec<(Target, u64)>,
     fee: u64,
+    level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<(Transaction, FundingProof)> {
     require(
@@ -500,7 +498,7 @@ pub(crate) fn pay(
         outputs,
         openings,
         Mode::Payment(extra.nonce()),
-        fee,
+        level,
         rng,
     )?;
     Ok((tx, extra))
@@ -518,11 +516,14 @@ pub(crate) fn check_exact_transfer(chain: &Ledger, tx: &Transaction, proof: &Fun
     *credit = *credit + Binding::public(1);
     assert_eq!(
         proof.verify(chain, &changed),
-        Err(Error("funding amount mismatch"))
+        Err(Error("wrong bound output"))
     );
     let mut changed = tx.clone();
     changed.core.fee += 1;
-    assert!(proof.verify(chain, &changed).is_err());
+    assert_eq!(
+        proof.verify(chain, &changed),
+        Err(Error("funding amount mismatch"))
+    );
 }
 
 #[cfg(test)]

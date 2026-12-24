@@ -1,7 +1,7 @@
 //! Two-party, two-strand swaps. Private offers travel out of band.
 //! Pool deductions, conditions, deadlines and settlement witnesses are
 //! public. The recipient checks the amount by decrypting the opening.
-use super::Wallet;
+use super::{Wallet, check_fee};
 use crate::amount::DecimalScale;
 use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::hash;
@@ -168,6 +168,10 @@ impl Offer {
         self.funding_deadlines(first.next_height(), second.next_height())?;
         for (leg, chain) in [(self.first, first), (self.second, second)] {
             require(leg.scale == chain.next_scale(), "wrong swap funding scale")?;
+            require(
+                leg.amount > transaction::PAYMENT_FEE,
+                "swap leg must cover settlement and leave a positive receipt",
+            )?;
         }
         Ok(())
     }
@@ -472,6 +476,7 @@ impl Wallet {
         second: &Ledger,
         fee: u64,
     ) -> Result<Transaction> {
+        check_fee(fee)?;
         let session = self.session(&id)?;
         let offer = session.offer;
         offer.funding_windows(first, second)?;
@@ -512,6 +517,7 @@ impl Wallet {
         second: &Ledger,
         fee: u64,
     ) -> Result<Transaction> {
+        check_fee(fee)?;
         let status = self.swap_status(id, first, second)?;
         let session = self.session(&id)?;
         let offer = session.offer;
@@ -549,6 +555,7 @@ impl Wallet {
         second: &Ledger,
         fee: u64,
     ) -> Result<Transaction> {
+        check_fee(fee)?;
         let session = self.session(&id)?;
         let offer = session.offer;
         offer.pair(first, second)?;
@@ -580,7 +587,7 @@ impl Wallet {
             .value_at(opening.amount, chain.next_scale())?;
         require(amount > fee, "settlement fee too large")?;
         let mut payments = [Payment::ordinary(self.address(), amount - fee)];
-        transaction::build(
+        transaction::build_with_work(
             chain,
             &chain.decoys(),
             &[Spend {
@@ -590,6 +597,7 @@ impl Wallet {
             }],
             &mut payments,
             fee,
+            self.work_level,
             &mut OsRng,
         )
     }
@@ -632,7 +640,19 @@ mod tests {
             refund_at: Leg::refund_height(&b, 60)?,
             ..give
         };
+        let dust = Leg {
+            amount: transaction::PAYMENT_FEE,
+            ..give
+        };
+        assert!(
+            alice
+                .offer_swap(bob.address(), dust, receive, &a, &b)
+                .is_err()
+        );
         let offer = alice.offer_swap(bob.address(), give, receive, &a, &b)?;
+        let mut too_small = offer;
+        too_small.second.amount = transaction::PAYMENT_FEE;
+        assert!(bob.accept_swap(too_small, &a, &b).is_err());
         let wire = offer.bytes();
         let decoded = Offer::from_bytes(&wire)?;
         assert_eq!(decoded.id(), offer.id());

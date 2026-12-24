@@ -156,6 +156,7 @@ impl Node {
                 < MAX_PENDING,
             "pending funding proof limit",
         )?;
+        tx.check_sender_work()?;
         proof.verify(self.ledger(strand), tx)?;
         Ok(Checked {
             proof,

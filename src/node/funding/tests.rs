@@ -67,11 +67,11 @@ fn full_history_optional_attachment_and_respend() {
     assert_eq!(owner.funded_coins(node, s).unwrap().len(), 0);
     assert!(
         owner
-            .send_funded(node, s, invoice.clone(), 16 * MINER_SHARE + 1, 0)
+            .send_funded(node, s, invoice.clone(), 16 * MINER_SHARE + 1, 1)
             .is_err()
     );
     let (multi, extra) = owner
-        .send_with_proof(node.ledger(s), buyer.address(), MINER_SHARE + 1, 3)
+        .send_with_proof(node.ledger(s), buyer.address(), MINER_SHARE + 1, 1)
         .unwrap();
     assert_eq!(multi.images().count(), 2);
     node.check_funding(&multi, &extra).unwrap();
@@ -162,7 +162,7 @@ fn full_history_optional_attachment_and_respend() {
     // The embedded proof remains mandatory with the optional cache off.
     node.set_funding_mode(FundingMode::Off);
     let alice = Wallet::new();
-    let plain = owner.send(node.ledger(s), alice.address(), 500, 0).unwrap();
+    let plain = owner.send(node.ledger(s), alice.address(), 500, 1).unwrap();
     let ordinary_id = plain.id();
     let original = plain.bytes();
     node.submit(plain, 0).unwrap();
@@ -184,7 +184,7 @@ fn full_history_optional_attachment_and_respend() {
     assert!(node.confirmed_funding(s, &ordinary_id).is_none());
     assert_eq!(alice.balance(node.ledger(s)).unwrap().spendable, 500);
     let (tx, extra) = alice
-        .send_with_proof(node.ledger(s), owner.address(), 500, 0)
+        .send_with_proof(node.ledger(s), owner.address(), 499, 1)
         .unwrap();
     assert!(tx.outputs()[0].bounds.is_some());
     crate::transaction::fail_stop::funding::check_exact_transfer(node.ledger(s), &tx, &extra);
@@ -270,7 +270,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     const FEE: u64 = 1;
     let s = Strand::new(0)?;
     let mut node = Node::new();
-    let owner = Wallet::new();
+    let mut owner = Wallet::new();
     let buyer = Wallet::new();
     let second = Wallet::new();
     let third = Wallet::new();
@@ -285,6 +285,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     }
     let chain = node.ledger(s);
     assert!(owner.send(chain, buyer.address(), 0, FEE).is_err());
+    owner.set_work_level(crate::transaction::WorkLevel::new(1)?);
     let mut first = None;
     for (n, m, amount) in [
         (1, 1, MINER_SHARE - FEE),
@@ -306,12 +307,21 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         }
     }
     let tx = first.unwrap();
+    assert_eq!(tx.work_level().level(), 1);
+    owner.set_work_level(crate::transaction::WorkLevel::default());
     let id = tx.id();
     assert_eq!(node.funding_mode(), FundingMode::Off);
     node.submit(tx, 0)?;
     node.tick(u64::MAX / 2);
     let block = node.assemble(test_solution(node.tips()), 61 * 120, &owner)?;
     assert_eq!(block.coinbase().outputs().len(), 14);
+    let weight = block.bytes().len();
+    block.check_sender_budget(weight, weight - 1)?;
+    assert!(
+        block
+            .check_sender_budget(weight, weight * 10 / 11 - 1)
+            .is_err()
+    );
     assert!(
         block
             .transactions()
@@ -337,6 +347,9 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     assert_eq!(block.outputs().count(), 16);
     assert_eq!(block.coinbase().outputs().len(), 11);
     assert_eq!(block.reward(), 264_003);
+    let weight = block.bytes().len();
+    block.check_sender_budget(weight, weight)?;
+    assert!(block.check_sender_budget(weight, weight - 1).is_err());
     assert!(block.master().check_output_count(4).is_err());
     assert!(block.master().check_output_count(6).is_err());
     for slot in 0..11 {

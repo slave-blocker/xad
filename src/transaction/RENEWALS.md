@@ -1,4 +1,4 @@
-# Version 8 renewal batches
+# Version 9 renewal batches
 
 A wallet spends current funds with one or two inputs and one or two
 outputs. **Only a complete renewal batch may move value from the older
@@ -9,8 +9,9 @@ swap, invoice or wallet command has a separate renewal path.
 
 The wallet identifies an unlocked old receipt locally. It needs a positive
 amount after conversion and the one-atom fee. A detached submission
-contains one signed 1 → 1 payment, a masked contribution and a work nonce.
-The CLSAG statement includes the directory ID and a digest of the share.
+contains one signed 1 → 1 payment and a masked contribution.
+The CLSAG statement includes the directory ID, a digest of the share
+and the sender's [work stamp](WORK.md).
 It can be copied to competing collectors without another wallet message.
 Neither the source index nor private opening should accompany it.
 
@@ -47,9 +48,19 @@ the remaining value. The full spent set is visible. Anonymity of the mapping
 from sources to renewals and the privacy of the combined proofs are unproved.
 Do not treat another submission for the same source as an independent trial.
 
-Each wallet stamp and each link in the collector's ordering requires a hash
-with a zero first byte. The collector chooses a fresh starting seed. These
-are small local work checks. The RandomX master ticket is independent.
+Before signing, each wallet finds a SHAKE256 digest with at least
+`12 + LEVEL` leading zero bits. The four-bit level and 28-bit counter
+occupy the upper half of the 64-bit period boundary field. The console's
+`work NAME [LEVEL]` setting applies to new submissions. It defaults to
+0 on open and accepts levels through 10. Each step doubles expected work.
+
+The collector chooses a fresh seed and hashes each stamped member ID
+into the previous digest in order. The seed and ordered IDs determine
+the final digest. The collector performs no nonce search. All 64 signed
+stamps remain verifiable in the block. The lowest member level applies
+to the entire group and a miner cannot raise it. The RandomX master
+ticket is independent.
+
 Anyone holding the messages can compute the total on completion, including
 a collector who withholds the batch or never wins a ticket. Reorganization
 cannot reverse disclosure.

@@ -102,6 +102,55 @@ impl Chain {
 }
 
 #[test]
+fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
+    let owner = Account::generate(&mut OsRng);
+    let chain = Chain::new(61, 0, &owner);
+    let index: Vec<_> = chain.outputs.keys().copied().collect();
+    let spend = chain.spend(&owner, index[0], Action::Ordinary, Role::Ordinary);
+    let level = WorkLevel::new(2)?;
+    let tx = build_with_work(
+        &chain,
+        &index,
+        &[spend],
+        &mut [Payment::ordinary(owner.address(), 999)],
+        PAYMENT_FEE,
+        level,
+        &mut OsRng,
+    )?;
+    let tx = Transaction::from_bytes(&tx.bytes())?;
+    assert_eq!(tx.work_level(), level);
+    tx.verify(&chain)?;
+
+    let mut legacy = tx.bytes();
+    legacy[0] = 8;
+    assert!(Transaction::from_bytes(&legacy).is_err());
+    for fee in [0, 2] {
+        let mut wrong = tx.clone();
+        wrong.core.fee = fee;
+        assert!(Transaction::from_bytes(&wrong.bytes()).is_err());
+        assert!(wrong.verify(&chain).is_err());
+    }
+    let mut invalid = tx.clone();
+    for counter in 0..=u8::MAX {
+        invalid.core.stamp = Stamp::from_bits(u32::from(counter))?;
+        if invalid.check_sender_work().is_err() {
+            break;
+        }
+    }
+    assert_eq!(
+        invalid.verify(&chain).err(),
+        Some(Error("invalid sender work"))
+    );
+
+    // Even a freshly solved, valid higher level changes the CLSAG message.
+    let mut upgraded = tx.clone();
+    upgraded.core.stamp = Stamp::solve(&tx.core, &tx.projection, WorkLevel::new(3)?)?;
+    upgraded.check_sender_work()?;
+    assert!(upgraded.verify(&chain).is_err());
+    Ok(())
+}
+
+#[test]
 fn payment_and_swap_settlement() {
     let owner = Account::generate(&mut OsRng);
     let buyer = Account::generate(&mut OsRng);
@@ -233,7 +282,7 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
             directory: [7; 32],
             commitment: [3; 32],
         },
-        1,
+        WorkLevel::default(),
         &mut OsRng,
     )?;
     let tx = Transaction::from_bytes(&tx.bytes())?;
