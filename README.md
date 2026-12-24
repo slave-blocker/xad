@@ -249,18 +249,27 @@ Use `coins alice 2` to see the deadlines. To survive the first cut, a renewal
 must confirm between heights 345,601 and 691,200 inclusive. Allow time for
 inclusion and reorganizations. An unconfirmed submission cannot extend expiry.
 
-**Renewals are batch-only.** Each wallet sends one signed 1 → 1 renewal.
-A complete batch moves 64 old outputs into 64 new ones. Each renewal pays
-one atom (0.0001 XAD). The batch publishes the combined value before fees.
-A wallet that owns several outputs submits each one separately.
+**Renewals are batch-only.** Each signed 1 → 1 renewal sends the entire
+converted value of one old output, less one atom (0.0001 XAD), to one
+address on the same strand. Omit the destination to renew to yourself.
+There is no amount argument or change output. A complete batch moves 64
+old outputs into 64 new ones and publishes the combined value before fees.
 
 | Console command | What happens |
 | --- | --- |
 | `coins alice 2` | Find a potential batch input and its height and index. |
-| `renew-share alice 2 HEIGHT INDEX` | Print one signed submission as hex. Give the collector only the hex. |
+| `address bob` | Print Bob's public address as hex. Bob can then go offline. |
+| `renew-share alice 2 HEIGHT INDEX` | Renew the selected output to Alice. |
+| `renew-share alice 2 HEIGHT INDEX bob` | Send the net value to the open wallet named Bob (`bob`). |
+| `renew-share alice 2 HEIGHT INDEX ADDRESS_HEX` | Send the net value to the supplied public address. |
 | `renew-add HEX` | Verify one submission and display the directory ID and count. |
 | `renew-submit 2 DIRECTORY` | Recheck and relay a complete group on strand 2. |
 | `renew-drop 2 DIRECTORY` | Discard local work on the group. |
+
+Give the collector only the signed hex printed by `renew-share`. Check the
+destination before signing. An output worth 1.0000 XAD after conversion
+delivers 0.9999 XAD after the fee. The recipient can spend it under the
+usual maturity and ring rules once the batch confirms.
 
 Collection is in memory. Rewards, first outputs of two-output payments and
 other unlocked receipts use separate groups. Each group needs four complete

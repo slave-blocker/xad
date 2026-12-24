@@ -346,6 +346,11 @@ impl SignedMaster {
         self.master.slaves.iter().filter(|s| s.is_batch()).count()
     }
 
+    /// Count each signed payment even when a batch occupies a single group.
+    pub(crate) fn signed_payment_count(&self) -> usize {
+        self.payment_count() + self.renewal_batches() * (BATCH_SIZE - 1)
+    }
+
     pub fn slave_hash(&self, index: usize) -> Option<Hash> {
         self.master.slaves.get(index).map(|s| s.hash)
     }

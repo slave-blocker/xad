@@ -14,6 +14,13 @@ The CLSAG statement includes the directory ID and a digest of the share.
 It can be copied to competing collectors without another wallet message.
 Neither the source index nor private opening should accompany it.
 
+`Wallet::renewal_submission_to` takes the recipient's public address.
+`Wallet::renewal_submission` uses the sender's own address. Both send the
+converted amount minus one atom to a single new output on the same strand.
+The sender chooses the destination before signing. The recipient needs no
+online session or follow-up message. The wire format and proofs are identical
+for both cases.
+
 The wallet ranks old outputs by height and index within each month. Public
 rewards, the first output of each unlocked two-output split, and other
 unlocked credits have separate rankings. This keeps both sides of one
@@ -140,7 +147,9 @@ Use the local toolchain and dependency cache. The signed tests cover the
 first renewal period and the [phase wrap](../ledger/LIVE_SUPPLY.md)
 with a sparse parent view and a simulated ticket digest. They sign and
 check real batches and masters, including the slave body, fees, debit,
-pruned record and malformed submissions. The wrap test serializes and
+pruned record and malformed submissions. One member pays an independent
+wallet and 63 renew to themselves. The wrap test checks the recipient's
+net receipt before and after pruning the payment slave. It serializes and
 reloads a synthetic boundary with the 64 old records, then submits the
 first master to the normal replay path. It checks the resulting balances
 and requires the partial segment to remain ineligible for adoption. It

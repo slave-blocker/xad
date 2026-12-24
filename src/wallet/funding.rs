@@ -82,6 +82,17 @@ impl Wallet {
         chain: &Ledger,
         id: OutputId,
     ) -> Result<transaction::RenewalSubmission> {
+        self.renewal_submission_to(chain, id, self.address())
+    }
+
+    /// Send the entire converted receipt, less the one-atom fee, to one
+    /// address. The recipient can be offline. There is no change output.
+    pub fn renewal_submission_to(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        recipient: Address,
+    ) -> Result<transaction::RenewalSubmission> {
         require(
             older_period(chain.first_height(), chain.next_height())
                 == Some(previous_period(id.height)),
@@ -102,7 +113,7 @@ impl Wallet {
                 action: Action::Ordinary,
                 opening,
             },
-            self.address(),
+            recipient,
         )
     }
 }

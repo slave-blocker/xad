@@ -121,7 +121,7 @@ impl Period {
             .ok_or(Error("missing payment outputs"))?;
         let activity = Activity {
             inputs: master.images().count(),
-            payments: master.payment_count(),
+            payments: master.signed_payment_count(),
             outputs,
             moved: migration(master),
             fees: u128::from(master.pool().fees()),

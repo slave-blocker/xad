@@ -101,6 +101,11 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let mut batch = RenewalBatch::new(dir.id);
     people.shuffle(&mut OsRng);
     assert_eq!(people.len(), BATCH_SIZE);
+    // One owner sends the whole net receipt to an independent offline
+    // wallet. The other 63 keep their original self-renewals.
+    let receiver = crate::wallet::Wallet::new();
+    let net = people[0].0.units(chain.next_scale())? - RENEWAL_FEE;
+    people[0].1 = Address::from_bytes(&receiver.address().bytes())?;
     for (spend, to) in people {
         let sub = RenewalSubmission::make(&chain, &dir, spend, to)?;
         let bytes = sub.bytes();
@@ -188,6 +193,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
     );
     crate::ledger::check_pruned_batch(&block)?;
     assert_eq!(block.master().images().count(), BATCH_SIZE);
+    assert_eq!(block.master().signed_payment_count(), BATCH_SIZE);
     assert_eq!(block.master().renewal_batches(), 1);
     assert_eq!(block.slave(0).unwrap().transactions()[0].id(), tx.id());
     let pool = block.master().pool();
@@ -247,6 +253,20 @@ fn check_signed_batch(start: u64) -> Result<()> {
         assert_eq!(selected.transactions().next().unwrap().id(), tx.id());
         let before = replay.supply().remaining;
         replay.append(block, &mut Work, height * 120)?;
+        for window in [RETAIN, 0] {
+            replay.set_slave_window(window)?;
+            let coins = receiver.coins(&replay)?;
+            assert_eq!(coins.len(), 1);
+            assert_eq!(
+                coins[0].id,
+                OutputId {
+                    height,
+                    index: FIRST_PAYMENT_INDEX
+                }
+            );
+            assert_eq!(coins[0].amount, net);
+            assert!(!coins[0].spendable);
+        }
         assert_eq!(replay.period_anchor(), chain.anchor);
         assert_eq!(replay.rank(MAX_HEIGHT), Some(0));
         assert_eq!(replay.rank(height), Some(1));
@@ -269,12 +289,20 @@ fn check_signed_batch(start: u64) -> Result<()> {
 #[test]
 fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result<()> {
     let (chain, dir, mut people) = parents(RETAIN, true)?;
-    let (spend, to) = people.pop().unwrap();
+    let (spend, _) = people.pop().unwrap();
+    let receiver = Account::generate(&mut OsRng);
     let amount = spend.units(chain.next_scale())?;
     assert_eq!(amount + 1, spend.opening.amount);
-    let sub = RenewalSubmission::make(&chain, &dir, spend, to)?;
+    let sub = RenewalSubmission::make(&chain, &dir, spend, receiver.address())?;
     let tx = RenewalSubmission::from_bytes(&sub.bytes())?.member;
     tx.verify_payment(&chain)?;
+    let [output] = tx.outputs() else {
+        panic!("expected exactly one renewal output")
+    };
+    let received = output
+        .open(&receiver, chain.strand(), Role::Ordinary)
+        .unwrap();
+    assert_eq!(received.amount, amount - RENEWAL_FEE);
     assert!(tx.verify(&chain).is_err());
     let proof = &tx.core.proofs[0].funding;
     let mut bytes = proof.as_bytes().to_vec();

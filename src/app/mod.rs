@@ -9,6 +9,7 @@ use xad::codec::{Decode, Encode};
 use xad::ledger::Ledger;
 use xad::network::Network;
 use xad::node::{FundingMode, Node};
+use xad::output::Address;
 use xad::protocol::{
     ATOMS_PER_XAD, BLOCKS_PER_MONTH, DECIMAL_PLACES, HISTORY_LIMIT, RETAIN, Strand, block_number,
 };
@@ -115,6 +116,7 @@ pub const HELP: &str = "XAD isolated development console
   merge try NAME NONCE               Try one decimal u32 nonce for the open wallet
   import NAME                        Verify a block in .xad-expiry/blocks/
   wallet new NAME | wallet open NAME | wallet close NAME
+  address NAME                       Print a public payment address as hex
   balance NAME STRAND | coins NAME STRAND
   scan-for-scammers NAME STRAND      Review confirmed spending and check payment backing
   prove-exclusion NAME STRAND        Print proof of a spent image outside its source ring
@@ -128,7 +130,9 @@ pub const HELP: &str = "XAD isolated development console
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
   pay FROM TO STRAND AMOUNT FEE      Send a compact payment with the conservation proof
   pay-offline FROM TO STRAND AMOUNT FEE  Alias for pay. All payments support offline assembly
-  renew-share NAME STRAND HEIGHT INDEX  Print one masked renewal submission
+  renew-share NAME STRAND HEIGHT INDEX [TO]
+                                     Print one signed submission for the full value less one atom
+                                     TO is an open wallet name or address hex. Omit for self.
   renew-add HEX                      Check and add one submission to a local batch
   renew-submit STRAND DIRECTORY      Verify and relay a complete batch
   renew-drop STRAND DIRECTORY        Discard an unfinished local batch
@@ -237,6 +241,15 @@ impl Console {
             .get(name)
             .map(|item| &item.wallet)
             .ok_or(Error("open the named wallet first"))
+    }
+
+    fn recipient(&self, to: &str) -> Result<Address> {
+        if let Some(item) = self.wallets.get(to) {
+            return Ok(item.wallet.address());
+        }
+        mining::decode(to, 152)
+            .and_then(|bytes| Address::from_bytes(&bytes))
+            .map_err(|_| Error("expected an open wallet name or a valid payment address"))
     }
 
     fn status(&self) -> Result<()> {
@@ -671,6 +684,7 @@ impl Console {
                     .remove(*name)
                     .ok_or(Error("wallet is not open"))?;
             }
+            ["address", name] => println!("{}", mining::hex(&self.wallet(name)?.address().bytes())),
             ["scan-for-scammers", name, s] => {
                 scan_wallet(self.wallet(name)?, node.ledger(strand(s)?), None)?;
             }
@@ -774,7 +788,7 @@ impl Console {
                 )?;
                 self.network.submit(self.selected, tx)?;
             }
-            ["renew-share", name, s, height, index] => {
+            ["renew-share", name, s, height, index, destination @ ..] => {
                 let chain = node.ledger(strand(s)?);
                 let id = xad::protocol::OutputId {
                     height: retained(chain, height)?,
@@ -782,7 +796,12 @@ impl Console {
                         .try_into()
                         .map_err(|_| Error("invalid output index"))?,
                 };
-                let submission = self.wallet(name)?.renewal_submission(chain, id)?;
+                let wallet = self.wallet(name)?;
+                let submission = match destination {
+                    [] => wallet.renewal_submission(chain, id)?,
+                    [to] => wallet.renewal_submission_to(chain, id, self.recipient(to)?)?,
+                    _ => return Err(Error("a renewal accepts one destination and no amount")),
+                };
                 println!("{}", mining::hex(&submission.bytes()));
             }
             ["renew-add", hex] => {
@@ -1004,9 +1023,9 @@ impl Console {
             ["merge", rest @ ..] => self.mining(rest),
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
             [
-                "wallet" | "balance" | "coins" | "scan-for-scammers" | "pay" | "pay-offline"
-                | "renew-share" | "renew-add" | "renew-submit" | "renew-drop" | "invoice"
-                | "funded" | "pay-funded",
+                "wallet" | "address" | "balance" | "coins" | "scan-for-scammers" | "pay"
+                | "pay-offline" | "renew-share" | "renew-add" | "renew-submit" | "renew-drop"
+                | "invoice" | "funded" | "pay-funded",
                 ..,
             ] => self.payments(words),
             [
@@ -1021,6 +1040,25 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_accepts_an_offline_address_and_rejects_bad_destinations() -> Result<()> {
+        let console = Console::new()?;
+        let address = Wallet::new().address();
+        let hex = mining::hex(&address.bytes());
+        assert!(console.recipient(&hex)? == address);
+        for invalid in [
+            "missing-wallet",
+            "00",
+            &hex[2..],
+            &format!("{hex}00"),
+            &"00".repeat(152),
+        ] {
+            assert!(console.recipient(invalid).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn schedule_previews_the_first_reset_without_mining() {
         let ledger = Ledger::new(Strand::new(0).unwrap());

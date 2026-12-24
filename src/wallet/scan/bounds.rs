@@ -1,4 +1,4 @@
-//! Public ceilings on quiet sales. One confirmed transaction pays one
+//! Public ceilings on quiet sales. One signed payment pays one
 //! buyer, and all buyers scan each height. No wallet openings are needed.
 use super::{Observations, Period, maturity::Limits, ranked::Sources};
 use crate::ledger::{FundingPayment, Ledger};
@@ -44,6 +44,17 @@ impl Prefix {
 struct BodyCaps {
     possible: u128,
     gross: u128,
+}
+
+impl BodyCaps {
+    fn include(&mut self, cap: u128, minimum: u64, payments: usize) {
+        if cap >= u128::from(minimum) {
+            // Each batch member can pay a different buyer. In isolation
+            // each buyer can observe up to the entire group ceiling.
+            self.possible += payments as u128;
+            self.gross += cap * payments as u128;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,10 +106,12 @@ impl Limits {
             .ok_or(Error("missing retained payment records"))?
         {
             let cap = self.payment_cap(chain, tx, ceilings);
-            if cap >= u128::from(minimum) {
-                caps.possible += 1;
-                caps.gross += cap;
-            }
+            let payments = if tx.migration() > 0 {
+                tx.sources().len()
+            } else {
+                1
+            };
+            caps.include(cap, minimum, payments);
         }
         Ok(caps)
     }
@@ -228,4 +241,34 @@ fn compute_bound(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transaction::BATCH_SIZE;
+    use crate::wallet::scan::maturity::Activity;
+
+    #[test]
+    fn a_renewal_batch_can_pay_64_buyers() -> Result<()> {
+        let net = BATCH_SIZE as u64 * 99;
+        let moved = net + BATCH_SIZE as u64;
+        let activity = Activity {
+            inputs: BATCH_SIZE,
+            payments: BATCH_SIZE,
+            outputs: BATCH_SIZE,
+            moved: moved.into(),
+            fees: BATCH_SIZE as u128,
+        };
+        for buyers in [1, BATCH_SIZE as u64] {
+            let limits = Period::default().payment_limits(RETAIN + 1, moved, activity)?;
+            let mut caps = BodyCaps::default();
+            caps.include(net.into(), 99, BATCH_SIZE);
+            let mut history = History::default();
+            history.advance(limits, buyers, 99, Some(caps));
+            assert_eq!(history.sales.total(), BATCH_SIZE as u128);
+            assert_eq!(history.gross.total(), u128::from(net * buyers));
+        }
+        Ok(())
+    }
 }
