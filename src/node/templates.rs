@@ -163,9 +163,15 @@ fn supported(ballots: &[&Ballot]) -> Vec<Hash> {
 
 impl Pool {
     /// Both local packing and live block review use this exact byte budget.
-    pub(super) fn reserved(&self, chain: &Ledger, proof_bytes: usize) -> (Packing, BTreeSet<Hash>) {
+    pub(super) fn reserved(
+        &self,
+        chain: &Ledger,
+        proof_bytes: usize,
+        payment_age: u64,
+    ) -> (Packing, BTreeSet<Hash>) {
         let mut selected =
             Packing::for_chain(chain, chain.weight_limit().saturating_sub(proof_bytes));
+        selected.payment_age = payment_age;
         let mut ids = BTreeSet::new();
         for id in &self.agreement.ordered {
             if let Some(p) = self.entries.get(id)
@@ -222,7 +228,11 @@ impl Node {
     /// Latest window, qualifying peers and reserved payments for native work.
     pub fn template_status(&self, strand: Strand) -> (u64, usize, usize) {
         let pool = &self.pools[strand.index()];
-        let (_, ids) = pool.reserved(self.ledger(strand), 0);
+        let (_, ids) = pool.reserved(
+            self.ledger(strand),
+            0,
+            self.ledger(strand).next_payment_age(),
+        );
         (pool.agreement.round, pool.agreement.voters, ids.len())
     }
 
@@ -236,7 +246,11 @@ impl Node {
         {
             return None;
         }
-        let (_, mut required) = pool.reserved(chain, block.master().extra_bytes());
+        let (_, mut required) = pool.reserved(
+            chain,
+            block.master().extra_bytes(),
+            block.master().payment_age(),
+        );
         for tx in block.transactions() {
             required.remove(&tx.id());
         }

@@ -45,6 +45,9 @@ const VERSION: u8 = 8;
 pub(crate) trait View {
     fn strand(&self) -> Strand;
     fn next_height(&self) -> u64;
+    fn payment_age(&self) -> u64 {
+        crate::protocol::SPEND_AGE
+    }
     fn period_anchor(&self) -> Hash;
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
@@ -327,7 +330,7 @@ impl Transaction {
             self.auth.len() == self.core.inputs.len(),
             "wrong signature count",
         )?;
-        validate_transaction_rings(self.rings(), view.next_height())?;
+        crate::protocol::validate_rings_with(self.rings(), view.next_height(), view.payment_age())?;
         require(
             self.expiry_boundary() == previous_period(view.next_height())
                 && self.core.anchor == view.period_anchor(),
@@ -549,7 +552,13 @@ pub(crate) fn build(
     } else {
         index
     };
-    let rings = select::rings(available, &real, view.next_height(), rng)?;
+    let rings = select::rings_with(
+        available,
+        &real,
+        view.next_height(),
+        view.payment_age(),
+        rng,
+    )?;
     payments.shuffle(rng);
     let mut openings = Zeroizing::new(Vec::with_capacity(payments.len() + 3 * spends.len()));
     let mut outputs = Vec::new();
@@ -587,7 +596,7 @@ fn finish(
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
     require(spends.len() == rings.len(), "wrong ring count")?;
-    validate_transaction_rings(rings, view.next_height())?;
+    crate::protocol::validate_rings_with(rings, view.next_height(), view.payment_age())?;
     let scale = view.next_scale();
     let nonce = match mode {
         Mode::Payment(nonce) => nonce,

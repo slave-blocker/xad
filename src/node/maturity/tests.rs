@@ -1,0 +1,263 @@
+use crate::block::{Block, Packing};
+use crate::codec::{Decode, Encode};
+use crate::ledger::Ledger;
+use crate::node::Node;
+use crate::protocol::{SPEND_AGE, Strand};
+use crate::ticket::{Tips, VerifyWork, test_solution_for};
+use crate::wallet::Wallet;
+use crate::{Error, Hash, Result};
+use rand_core::OsRng;
+
+// The test ticket nonce names a strand. Real master signatures, payment
+// proofs and computed per-strand difficulties are still checked.
+struct Work;
+impl VerifyWork for Work {
+    fn digest(&mut self, _: Option<Hash>, ticket: &[u8]) -> Hash {
+        let mut digest = [0; 32];
+        digest[31] = ticket[ticket.len() - 8] & 7;
+        digest
+    }
+}
+
+fn mine(node: &mut Node, strand: Strand, tips: Tips, time: u64, wallet: &Wallet) -> Result<Block> {
+    let block = node.assemble(test_solution_for(tips, strand), time, wallet.address())?;
+    node.accept_with(Block::from_bytes(&block.bytes())?, &mut Work, time)?;
+    Ok(block)
+}
+
+// Called by the signed 64-wallet test with a pruned first master.
+pub(crate) fn respend_renewal(ledger: Ledger, receiver: &Wallet, net: u64) -> Result<()> {
+    let mut node = Node::new();
+    let local = ledger.strand();
+    let side = Strand::new(1)?;
+    let other = Strand::new(2)?;
+    let miner = Wallet::new();
+    let h = ledger.height();
+    *node.history.ledger_mut(local) = ledger;
+    node.history.index = super::ConfirmationIndex::build(&node.history)?;
+    let stale = node.tips();
+    // Only the first side block directly references the funding master.
+    mine(&mut node, side, stale, 120, &miner)?;
+    for i in 1..=8 {
+        let mut tips = node.tips();
+        tips[local.index()] = Ledger::genesis(local);
+        mine(&mut node, other, tips, 120 * i, &miner)?;
+        if i < 8 {
+            assert_eq!(receiver.balance(node.ledger(local))?.spendable, 0);
+        }
+    }
+    let chain = node.ledger(local);
+    assert_eq!(chain.next_payment_age(), 1);
+    let status = node.side_confirmations(local, h)?;
+    assert_eq!(status.total(), 10);
+    assert_eq!(status.local, 1);
+    assert_eq!(status.by_strand[side.index()], 1);
+    assert_eq!(status.by_strand[other.index()], 8);
+    assert_eq!(receiver.balance(chain)?.spendable, u128::from(net));
+    let buyer = Wallet::new();
+    let tx = receiver.send(chain, buyer.address(), net - 1, 1)?;
+    assert!(tx.references().all(|id| id.height == h));
+    node.submit(tx, 0)?;
+    let time = (h + 1) * 120;
+    let old = node.assemble(test_solution_for(stale, local), time, &miner)?;
+    assert_eq!(old.master().payment_age(), SPEND_AGE);
+    assert_eq!(old.transactions().count(), 0);
+    let tips = node.tips();
+    let paid = mine(&mut node, local, tips, time, &miner)?;
+    assert_eq!(paid.master().payment_age(), 1);
+    assert_eq!(paid.transactions().count(), 1);
+    assert_eq!(
+        buyer.balance(node.ledger(local))?.total,
+        u128::from(net - 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn ten_equal_confirmations_release_payments_and_recheck_after_side_forks() -> Result<()> {
+    let mut node = Node::new();
+    let s = Strand::new(0)?;
+    let side = Strand::new(1)?;
+    let miner = Wallet::new();
+    let buyer = Wallet::new();
+    for h in 1..=60 {
+        let tips = node.tips();
+        mine(&mut node, s, tips, h * 120, &miner)?;
+    }
+    // This side prefix has no dependency on the upcoming payment. Its
+    // short interval raises the next difficulty to 12. It still counts once.
+    for time in [120, 130] {
+        let tips = node.tips();
+        mine(&mut node, side, tips, time, &miner)?;
+    }
+    assert_eq!(node.ledger(side).difficulty()?, 12);
+    let mut rival = Node::with_history(node.history.clone());
+    let first = miner.send(node.ledger(s), buyer.address(), 500, 1)?;
+    node.submit(first, 0)?;
+    let tips = node.tips();
+    mine(&mut node, s, tips, 60 * 120 + 1, &miner)?;
+    assert_eq!(node.side_confirmations(s, 61)?.total(), 1);
+    assert_eq!(node.ledger(s).next_payment_age(), SPEND_AGE);
+    assert!(buyer.send(node.ledger(s), miner.address(), 499, 1).is_err());
+
+    // A higher difficulty on the funding strand cannot shorten the lock.
+    let mut local = Node::with_history(node.history.clone());
+    assert!(local.ledger(s).difficulty()? > 1);
+    for h in 62..=70 {
+        let tips = local.tips();
+        mine(&mut local, s, tips, h * 120, &miner)?;
+        let status = local.side_confirmations(s, 61)?;
+        assert_eq!(status.local, h - 60);
+        assert_eq!(status.total(), status.local);
+        assert_eq!(local.ledger(s).next_payment_age(), SPEND_AGE);
+        if h == 69 {
+            assert_eq!(buyer.balance(local.ledger(s))?.spendable, 0);
+        }
+    }
+    assert_eq!(buyer.balance(local.ledger(s))?.spendable, 500);
+
+    for i in 1..=8 {
+        let tips = node.tips();
+        mine(&mut node, side, tips, 130 + i * 120, &miner)?;
+        assert_eq!(node.side_confirmations(s, 61)?.total(), 1 + i);
+        assert_eq!(node.ledger(s).next_payment_age(), SPEND_AGE);
+    }
+    assert_eq!(buyer.balance(node.ledger(s))?.spendable, 0);
+    let stale = node.tips();
+
+    // Either strand can supply the tenth confirmation.
+    let mut mixed = Node::with_history(node.history.clone());
+    mine(&mut mixed, s, stale, 62 * 120, &miner)?;
+    let counts = mixed.side_confirmations(s, 61)?;
+    assert_eq!(counts.local, 2);
+    assert_eq!(counts.by_strand[side.index()], 8);
+    assert_eq!(counts.total(), 10);
+    assert_eq!(mixed.ledger(s).next_payment_age(), 2);
+    assert_eq!(buyer.balance(mixed.ledger(s))?.spendable, 500);
+
+    mine(&mut node, side, stale, 130 + 9 * 120, &miner)?;
+    assert_eq!(node.ledger(s).next_payment_age(), 1);
+    assert_eq!(node.side_confirmations(s, 61)?.total(), 10);
+    assert_eq!(buyer.balance(node.ledger(s))?.spendable, 500);
+    let tx = buyer.send(node.ledger(s), miner.address(), 499, 1)?;
+    let id = tx.id();
+    node.submit(tx, 0)?;
+    let mut adversary = Packing::for_chain(node.ledger(s), node.ledger(s).weight_limit());
+    adversary.payment_age = 1;
+    let forged = Block::assemble(
+        test_solution_for(stale, s),
+        62 * 120,
+        miner.address(),
+        adversary,
+        &mut OsRng,
+    )?;
+    assert_eq!(
+        node.accept_with(forged, &mut Work, 62 * 120),
+        Err(super::TOO_FEW_CONFIRMATIONS)
+    );
+    assert_eq!(node.tips()[s.index()], stale[s.index()]);
+
+    // Replace all nine confirming masters with an unrelated heavier branch.
+    // Preview maturity and the pending pool must both roll back.
+    let mut branch = Vec::new();
+    for i in 1..=10 {
+        let time = 130 + i * 120;
+        let tips = rival.tips();
+        branch.push(mine(&mut rival, side, tips, time, &miner)?);
+    }
+    let mut rolled = Node::with_history(node.history.clone());
+    rolled.submit(node.public_transaction(s, &id).unwrap().clone(), 0)?;
+    rolled.reorganize_with(side, 2, branch.clone(), &mut Work, 8000)?;
+    assert_eq!(rolled.side_confirmations(s, 61)?.total(), 1);
+    assert_eq!(rolled.ledger(s).next_payment_age(), SPEND_AGE);
+    assert_eq!(buyer.balance(rolled.ledger(s))?.spendable, 0);
+    assert!(rolled.public_transaction(s, &id).is_none());
+
+    let tips = node.tips();
+    let block = mine(&mut node, s, tips, 62 * 120, &miner)?;
+    assert_eq!(block.master().payment_age(), 1);
+    assert_eq!(block.transactions().count(), 1);
+    assert!(
+        node.reorganize_with(side, 2, branch, &mut Work, 8000)
+            .is_err()
+    );
+    let ledger = node.ledger(s);
+    assert!(buyer.scan_report(ledger)?.warning.is_none());
+    assert!(miner.scan_report(ledger)?.warning.is_none());
+    let replay = ledger.replay()?;
+    let anchor = ledger.replay_anchor();
+    assert_eq!(
+        replay.verify_with(anchor, 8000, &mut Work).err(),
+        Some(Error("early release requires verified side history"))
+    );
+    let verified = replay.verify_context(anchor, 8000, &mut Work, Some(&node.history))?;
+    assert_eq!(verified.tip(), ledger.tip());
+    node.set_slave_window(s, 0)?;
+    let mut snapshot = vec![];
+    let pins = node.snapshot(&mut snapshot)?;
+    let mut restored = Node::restore_with(&mut snapshot.as_slice(), &pins, &mut Work, 8000)?;
+    assert_eq!(restored.tips(), node.tips());
+    assert_eq!(restored.ledger(s).next_payment_age(), 2);
+    assert!(buyer.scan_report(restored.ledger(s))?.warning.is_none());
+    restored.ledger(s).audit_trail()?;
+    restored.ledger(s).audit_supply()?;
+
+    // A higher funding difficulty cannot lengthen the wait either.
+    let other = Strand::new(2)?;
+    assert_eq!(restored.ledger(s).block_work(62), Some(2));
+    for i in 1..=9 {
+        let tips = restored.tips();
+        assert_eq!(restored.ledger(other).difficulty()?, 1);
+        mine(&mut restored, other, tips, 120 * i, &miner)?;
+        assert_eq!(restored.side_confirmations(s, 62)?.total(), i + 1);
+        let age = if i < 9 { 2 } else { 1 };
+        assert_eq!(restored.ledger(s).next_payment_age(), age);
+    }
+    Ok(())
+}
+
+#[test]
+fn long_indirect_paths_and_overlapping_dependencies_count_once() -> Result<()> {
+    let mut node = Node::new();
+    let local = Strand::new(0)?;
+    let a = Strand::new(1)?;
+    let b = Strand::new(2)?;
+    let miner = Wallet::new();
+    let genesis = node.tips();
+    mine(&mut node, local, genesis, 120, &miner)?;
+    let first = node.tips();
+    mine(&mut node, a, first, 120, &miner)?;
+    let bridge = node.tips();
+    // Only the first block on b points to a. Later tickets deliberately
+    // use old side tips. Their own parents still carry the dependency.
+    for i in 1..=12 {
+        let mut tips = genesis;
+        tips[b.index()] = node.ledger(b).tip();
+        if i == 1 {
+            tips[a.index()] = bridge[a.index()];
+        }
+        mine(&mut node, b, tips, 120 * i, &miner)?;
+    }
+    let before = node.tips();
+    let partial = node.side_confirmations(local, 1)?;
+    assert_eq!(partial.total(), 14);
+    assert_eq!(partial.by_strand[b.index()], 12);
+    // One new ticket now has several paths to the same payment.
+    mine(&mut node, a, before, 240, &miner)?;
+    let status = node.side_confirmations(local, 1)?;
+    assert_eq!(status.total(), 15);
+    assert_eq!(status.by_strand.iter().sum::<u64>(), 14);
+    // A ticket with a stale direct entry can still commit to b through a.
+    let mut tips = genesis;
+    tips[local.index()] = first[local.index()];
+    tips[a.index()] = node.ledger(a).tip();
+    let index = super::ConfirmationIndex::build(&node.history)?;
+    for (ticket, expected) in [(first, 1), (bridge, 2), (before, 14), (tips, 15)] {
+        let reached = index.ancestors(&node.history, &ticket).unwrap();
+        assert_eq!(
+            index.counts(reached, local, 1).iter().sum::<u64>(),
+            expected
+        );
+    }
+    Ok(())
+}

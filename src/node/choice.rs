@@ -1,6 +1,6 @@
 //! Pick the most work that can coexist across two peers' eight histories.
 //! Only a strand with two competing suffixes needs a binary choice.
-use super::{Fork, History, Node, history::Heights};
+use super::{Fork, History, history::Heights};
 use crate::ledger::Ledger;
 use crate::protocol::{STRANDS, Strand, next_height};
 use crate::{Error, Result, require};
@@ -110,49 +110,6 @@ fn prefix(runs: &[Run], excluded: u8) -> Run {
         .expect("common ancestor")
 }
 
-/// Retained masters on other strands depending directly or transitively
-/// on the requested master, with shared dependencies counted once.
-pub struct SideConfirmations {
-    pub by_strand: [u64; STRANDS],
-    pub locked_by_discarded_ticket: bool,
-}
-
-impl Node {
-    pub fn side_confirmations(&self, strand: Strand, height: u64) -> Result<SideConfirmations> {
-        require(
-            self.ledger(strand).master(height).is_some(),
-            "master outside retained history",
-        )?;
-        // Mark only the selected suffix. The same propagation used for
-        // comparing forks marks every other master that would have to go.
-        let mut start = Strand::all().map(|s| self.ledger(s).floor());
-        let parent = self
-            .ledger(strand)
-            .master(height)
-            .expect("retained master")
-            .parent();
-        start[strand.index()] = self
-            .ledger(strand)
-            .position(&parent)
-            .unwrap_or(start[strand.index()]);
-        let marked = runs(&self.history, start, 1 << strand.index())?;
-        let mut result = SideConfirmations {
-            by_strand: [0; STRANDS],
-            locked_by_discarded_ticket: false,
-        };
-        for s in Strand::all() {
-            let end = prefix(&marked[s.index()], u8::MAX).end;
-            result.locked_by_discarded_ticket |= self.history.locked_above(s, end);
-            if s != strand {
-                result.by_strand[s.index()] =
-                    crate::protocol::distance(end, self.ledger(s).height())
-                        .ok_or(Error("invalid suffix"))?;
-            }
-        }
-        Ok(result)
-    }
-}
-
 pub(crate) fn best(local: &History, remote: &History) -> Result<Option<Fork>> {
     let mut common = [0; STRANDS];
     let mut conflicts = 0u8;
@@ -220,6 +177,7 @@ mod tests {
     use crate::{
         Hash,
         network::Network,
+        node::Node,
         ticket::{VerifyWork, test_solution},
         wallet::Wallet,
     };

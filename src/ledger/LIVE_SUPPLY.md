@@ -109,9 +109,15 @@ payments, including their expiry period.
 The first opening at height 345,600 is exactly one period of initial
 subsidies. Later openings are capped at `L` and must cover at least the
 preceding period's subsidies. A quiet period can have zero imports, since
-its coinbases supply all 16 outputs. During the first ten heights the
-only possible fees are from complete [batches](../transaction/renewal.rs).
-Each batch still pays 64 one-atom fees and must move more than those fees.
+its coinbases supply all 16 outputs. At offset `t` with signed payment
+age `a`, if `t ≤ a` then only complete [batches](../transaction/renewal.rs)
+can pay fees. Each batch pays 64 one-atom fees and must move more than those
+fees. The public verifier releases payment holds according to the signed
+age and keeps all 60 reward holds independent. Use
+`PoolLedger::apply_amounts_with_age` to replay the explicit ages.
+[Confirmation counting](../node/MATURITY.md) separately checks that the
+ticket commits to ten distinct confirmations for each newly released
+payment height. Local and side confirmations count equally.
 
 The verifier also checks every import prefix. At offset `t` in the new
 period, at least `max(0, 60 − t)` old rewards remain locked. For a reduction

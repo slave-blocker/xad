@@ -3,6 +3,7 @@
 pub(crate) mod choice;
 mod funding;
 mod history;
+pub(crate) mod maturity;
 pub use funding::FundingMode;
 use funding::{Checked, FundingCache};
 pub(crate) mod templates;
@@ -17,8 +18,8 @@ use crate::relay::{
 use crate::ticket::{Difficulties, RandomX, Solution, Tips, VerifyWork};
 use crate::transaction::{Effects, Transaction};
 use crate::{Error, Hash, Result, require};
-pub use choice::SideConfirmations;
 pub(crate) use history::{Fork, History};
+pub use maturity::SideConfirmations;
 use rand_core::OsRng;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,8 +101,8 @@ impl Pool {
         }
     }
 
-    fn select(&self, chain: &Ledger, proof_bytes: usize) -> Packing {
-        let (mut selected, reserved) = self.reserved(chain, proof_bytes);
+    fn select(&self, chain: &Ledger, proof_bytes: usize, payment_age: u64) -> Packing {
+        let (mut selected, reserved) = self.reserved(chain, proof_bytes, payment_age);
         let mut available: Vec<_> = self
             .entries
             .iter()
@@ -351,9 +352,11 @@ impl Node {
                 .all(|s| self.history.knows(s, &solution.ticket().parent(s))),
             "unknown ticket side reference",
         )?;
-        let packing = self.pools[strand.index()].select(chain, solution.extra_bytes());
+        let tips = Strand::all().map(|s| solution.ticket().parent(s));
+        let age = self.history.ticket_age(strand, chain.next_height(), tips);
+        let packing = self.pools[strand.index()].select(chain, solution.extra_bytes(), age);
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
-        chain.check_payment_trail(block.transactions())?;
+        chain.check_trail_with_age(block.transactions(), age)?;
         require(
             block.bytes().len() <= block.master().weight_limit(chain.weight_limit()),
             "assembled block exceeds weight",
@@ -380,7 +383,13 @@ impl Node {
         }
         let positions = self.pending_positions(&block);
         let ancestor = self.ledger(strand).height();
+        let before = Strand::all().map(|s| self.ledger(s).next_payment_age());
         self.history.append(block, engine, now)?;
+        for side in Strand::all() {
+            if side != strand && self.ledger(side).next_payment_age() > before[side.index()] {
+                self.recheck(side, self.ledger(side).height(), false);
+            }
+        }
         self.confirm_positions(strand, positions);
         self.recheck(strand, ancestor, false);
         Ok(())
@@ -486,6 +495,9 @@ impl Node {
         for strand in Strand::all() {
             let old = previous.ledger(strand);
             if old.tip() == self.ledger(strand).tip() {
+                if self.ledger(strand).next_payment_age() > old.next_payment_age() {
+                    self.recheck(strand, old.height(), false);
+                }
                 continue;
             }
             let ancestor = fork.ancestors[strand.index()];

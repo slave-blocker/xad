@@ -190,6 +190,7 @@ fn retained_frames_follow_chain_order_across_wrap() {
 // each share so the aggregate budget and feasible assignments differ.
 fn reward(height: u64, share: u64) -> Frame {
     Frame {
+        payment_age: crate::protocol::SPEND_AGE,
         height,
         reward: share * coinbase_outputs(0) as u64,
         bodies: Bodies::Local(Arc::new([])),
@@ -239,7 +240,7 @@ fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
     assert_eq!(frame.reward_outputs(), 11);
     let mut trail = Trail::default();
     trail.frames.push_back(Arc::new(frame));
-    let pool = trail.spend_pool(LOOP_START + 1, &pools)?;
+    let pool = trail.spend_pool(LOOP_START + 1, crate::protocol::SPEND_AGE, &pools)?;
     assert_eq!(pool.locked_rewards, TAIL_SUBSIDY + 3 - 11);
     assert_eq!(pool.previous_ceiling, RETAINED_LIMIT - pool.locked_rewards);
     assert_eq!(pool.current_ceiling, 0);

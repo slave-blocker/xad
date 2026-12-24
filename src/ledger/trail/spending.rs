@@ -84,7 +84,12 @@ fn reduced_hold(frame: &Frame, ratio: Ratio) -> u64 {
 }
 
 impl Trail {
-    pub(super) fn spend_pool(&self, next_height: u64, pools: &PoolLedger) -> Result<SpendPool> {
+    pub(super) fn spend_pool(
+        &self,
+        next_height: u64,
+        payment_age: u64,
+        pools: &PoolLedger,
+    ) -> Result<SpendPool> {
         let boundary = previous_period(next_height);
         let backing = pools.supply().remaining;
         let previous_ceiling = pools.pool_balance(boundary).unwrap_or(0);
@@ -98,6 +103,10 @@ impl Trail {
             ..SpendPool::default()
         };
         let scale = pools.scale(next_height);
+        // Old-period payments already released before the boundary may
+        // have been spent. Do not count those same obligations again.
+        let mut release_age = payment_age;
+        let mut period = boundary;
         for frame in self.frames.iter().rev() {
             let age = crate::protocol::distance(frame.height, next_height)
                 .ok_or(Error("spend pool order"))?;
@@ -110,11 +119,16 @@ impl Trail {
                 frame.reward_outputs(),
                 scale,
             )?;
-            let held = if age < SPEND_AGE {
+            if previous_period(frame.height) != period {
+                period = previous_period(frame.height);
+                release_age = SPEND_AGE;
+            }
+            let held = if age < release_age {
                 payment_hold(frame, scale)
             } else {
                 0
             };
+            release_age = release_age.min(age + frame.payment_age).min(SPEND_AGE);
             let remaining = if previous_period(frame.height) != boundary {
                 &mut pool.previous_ceiling
             } else {
@@ -133,7 +147,8 @@ impl Trail {
 
 impl Ledger {
     pub fn spend_pool(&self) -> Result<SpendPool> {
-        self.trail.spend_pool(self.next_height(), &self.pools)
+        self.trail
+            .spend_pool(self.next_height(), self.next_payment_age(), &self.pools)
     }
 
     pub fn spend_debit(&self, height: u64) -> Option<Spend> {

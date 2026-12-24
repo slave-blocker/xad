@@ -76,7 +76,10 @@ Each new 345,600-master period starts with no mature current-period funds.
 A miner can still extend the strand with one public coinbase split into
 16 outputs. This works every block, even if nobody renews. The first such
 reward can fund a payment at offset 61. A renewal confirmed at offset 1
-can fund a payment at offset 11. The maturity and ring rules still apply.
+already has its first confirmation. Nine [side confirmations](../node/MATURITY.md)
+can qualify the receipt for a payment at offset 2. With only local
+confirmations it qualifies at offset 11. A complete eligible ring is
+required in either case.
 
 One complete group occupies one payment slave. Its 64 new outputs already
 cover the [16-output minimum](../../README.md#rewards-and-payments), so
@@ -101,7 +104,9 @@ with a sparse parent view and a simulated ticket digest. They sign and
 check real batches and masters, including the slave body, fees, debit,
 pruned record and malformed submissions. One member pays an independent
 wallet and 63 renew to themselves. The wrap test checks the recipient's
-net receipt before and after pruning the payment slave. It serializes and
+net receipt before and after pruning the payment slave. It checks that
+eight side confirmations leave the receipt locked and a ninth allows
+the recipient to spend it in the next local master. It serializes and
 reloads a synthetic boundary with the 64 old records, then submits the
 first master to the normal replay path. It checks the resulting balances
 and requires the partial segment to remain ineligible for adoption. It

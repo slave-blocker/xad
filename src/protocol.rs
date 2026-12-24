@@ -98,6 +98,8 @@ pub(crate) fn advance(from: u64, count: u64) -> Option<u64> {
     let end = from + count;
     Some(if end > MAX_HEIGHT { end - CYCLE } else { end })
 }
+/// Payment confirmations, including the funding master. Each qualifying
+/// local or side master counts once regardless of mining difficulty.
 pub const SPEND_AGE: u64 = 10;
 /// Blocks reserved for each of the claim and refund windows on a strand.
 pub(crate) const SWAP_MARGIN: u64 = 2 * SPEND_AGE;
@@ -107,8 +109,8 @@ pub const MIN_BLOCK_OUTPUTS: usize = 16;
 pub const BOOTSTRAP_HEIGHTS: u64 = REWARD_AGE;
 pub const BOOTSTRAP_OUTPUTS: usize = MIN_BLOCK_OUTPUTS;
 const _: () = assert!(TAIL_SUBSIDY >= MIN_BLOCK_OUTPUTS as u64);
-/// Reserve one byte of slot numbers for miner outputs. The index alone
-/// determines maturity, even for references across a history cutoff.
+/// Reserve one byte of slot numbers for miner outputs. The index selects
+/// the reward or payment lock even across a history cutoff.
 pub const FIRST_PAYMENT_INDEX: u32 = 256;
 pub const MINER_SHARE: u64 = INITIAL_SUBSIDY / BOOTSTRAP_OUTPUTS as u64;
 const _: () = assert!(INITIAL_SUBSIDY == MINER_SHARE * BOOTSTRAP_OUTPUTS as u64);
@@ -283,8 +285,17 @@ impl OutputId {
     }
 
     pub fn eligible(self, at: u64) -> bool {
+        self.eligible_with(at, SPEND_AGE)
+    }
+
+    pub(crate) fn eligible_with(self, at: u64, payment_age: u64) -> bool {
+        if !(1..=SPEND_AGE).contains(&payment_age) {
+            return false;
+        }
         let age = if self.index < FIRST_PAYMENT_INDEX {
             REWARD_AGE
+        } else if previous_period(self.height) == previous_period(at) {
+            payment_age
         } else {
             SPEND_AGE
         };
@@ -323,8 +334,12 @@ pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
 /// A ring belongs to its source period. At rollover old rings keep their
 /// monthly rule while the new period starts its own decoy population.
 pub fn validate_references(ids: &References, at: u64) -> Result<()> {
+    validate_references_with(ids, at, SPEND_AGE)
+}
+
+pub(crate) fn validate_references_with(ids: &References, at: u64, payment_age: u64) -> Result<()> {
     require(
-        ids.iter().all(|id| id.eligible(at)),
+        ids.iter().all(|id| id.eligible_with(at, payment_age)),
         "expired or immature ring member",
     )?;
     let start = previous_period(ids[0].height);
@@ -351,12 +366,20 @@ pub(crate) fn validate_transaction_rings<'a>(
     rings: impl IntoIterator<Item = &'a References>,
     at: u64,
 ) -> Result<()> {
+    validate_rings_with(rings, at, SPEND_AGE)
+}
+
+pub(crate) fn validate_rings_with<'a>(
+    rings: impl IntoIterator<Item = &'a References>,
+    at: u64,
+    payment_age: u64,
+) -> Result<()> {
     let mut rings = rings.into_iter();
     let first = rings.next().ok_or(Error("missing input ring"))?;
-    validate_references(first, at)?;
+    validate_references_with(first, at, payment_age)?;
     let start = previous_period(first[0].height);
     for ring in rings {
-        validate_references(ring, at)?;
+        validate_references_with(ring, at, payment_age)?;
         require(
             previous_period(ring[0].height) == start,
             "transaction crosses expiry periods",

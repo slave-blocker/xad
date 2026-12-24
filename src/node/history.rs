@@ -1,5 +1,6 @@
 //! All eight tips form one candidate. A side reference is an edge to an
 //! exact master, even if its strand has advanced since ticket creation.
+use super::maturity::{ConfirmationIndex, TOO_FEW_CONFIRMATIONS};
 use crate::block::{Block, SignedMaster};
 use crate::crypto::hash;
 use crate::ledger::Ledger;
@@ -15,6 +16,7 @@ pub(crate) type Heights = [u64; STRANDS];
 pub(crate) struct History {
     // Share unchanged ledgers while validating a private replacement.
     chains: [Arc<Ledger>; STRANDS],
+    pub(super) index: ConfirmationIndex,
     // A discarded source can never be detached. Record its highest
     // surviving dependency on each strand, even when cuts are far apart.
     floors: Heights,
@@ -31,6 +33,7 @@ impl History {
     pub fn new() -> Self {
         Self {
             chains: Strand::all().map(|s| Arc::new(Ledger::new(s))),
+            index: ConfirmationIndex::default(),
             floors: [0; STRANDS],
             older: Arc::default(),
         }
@@ -46,9 +49,11 @@ impl History {
         )?;
         let mut history = Self {
             chains: ledgers.map(Arc::new),
+            index: ConfirmationIndex::default(),
             floors: [0; STRANDS],
             older: Arc::default(),
         };
+        history.index = ConfirmationIndex::build(&history)?;
         if let Some((floors, digest)) = pins {
             history.floors = floors;
             history.refresh_older();
@@ -72,8 +77,19 @@ impl History {
         for chain in &history.chains {
             for master in chain.masters() {
                 require(history.ready(master), "unknown ticket side reference")?;
+                if let Err(error) = history.check_payment_age(master) {
+                    // The separate, locally produced side digest also binds
+                    // past releases whose confirmations have been discarded.
+                    if error != TOO_FEW_CONFIRMATIONS
+                        || pins.is_none()
+                        || !history.chains.iter().any(|c| c.needs_side_pins())
+                    {
+                        return Err(error);
+                    }
+                }
             }
         }
+        history.refresh_ages();
         Ok(history)
     }
 
@@ -85,10 +101,13 @@ impl History {
         Arc::make_mut(&mut self.chains[strand.index()])
     }
 
-    pub fn locked_above(&self, strand: Strand, height: u64) -> bool {
+    pub(super) fn locked_rank(&self, strand: Strand) -> u64 {
         let floor = self.floors[strand.index()];
-        let chain = self.ledger(strand);
-        floor != 0 && chain.rank(floor) > chain.rank(height)
+        self.ledger(strand).rank(floor).unwrap_or(0)
+    }
+
+    pub fn locked_above(&self, strand: Strand, height: u64) -> bool {
+        self.locked_rank(strand) > self.ledger(strand).rank(height).unwrap_or(0)
     }
 
     pub fn tips(&self) -> Tips {
@@ -111,6 +130,11 @@ impl History {
         chain.position(id).is_some()
             || chain.recognizes_past(id)
             || self.older[strand.index()].contains(id)
+    }
+
+    pub(crate) fn check_ticket_confirmations(&self, master: &SignedMaster) -> Result<()> {
+        require(self.ready(master), "unknown ticket side reference")?;
+        self.check_payment_age(master)
     }
 
     fn ready(&self, master: &SignedMaster) -> bool {
@@ -141,7 +165,23 @@ impl History {
                 bytes.extend_from_slice(id);
             }
         }
-        hash(b"snapshot/side-links", &[&bytes])
+        // When confirming history is missing, a pin from the previous
+        // difficulty-weighted rule cannot vouch for a ten-confirmation release.
+        let original_len = bytes.len();
+        for chain in &self.chains {
+            for master in chain.masters() {
+                if master.payment_age() < crate::protocol::SPEND_AGE
+                    && self.check_payment_age(master) == Err(TOO_FEW_CONFIRMATIONS)
+                {
+                    bytes.extend_from_slice(&master.raw_id());
+                }
+            }
+        }
+        if bytes.len() == original_len {
+            hash(b"snapshot/side-links", &[&bytes])
+        } else {
+            hash(b"snapshot/count-confirmations", &[&bytes])
+        }
     }
 
     pub fn side_pins(&self) -> Option<(Heights, Hash)> {
@@ -180,7 +220,13 @@ impl History {
             && height.is_multiple_of(RETAIN)
             && self.ledger(strand).masters().len() >= RETAIN as usize;
         let floors = cut.then(|| self.floors_after_cut(strand));
-        self.ledger_mut(strand).append(block, engine, now)?;
+        self.check_payment_age(block.master())?;
+        let prefix = self
+            .index
+            .next(self, block.master())
+            .ok_or(Error("unresolved ticket ancestors"))?;
+        self.ledger_mut(strand)
+            .append_confirmed(block, engine, now)?;
         if let Some(floors) = floors {
             self.floors = floors;
             if self
@@ -191,7 +237,13 @@ impl History {
                 self.floors[strand.index()] = 0;
             }
             self.refresh_older();
+            // The input was already a verified DAG. Deleting its oldest
+            // vertices cannot create a cycle or add a new dependency.
+            self.index = ConfirmationIndex::build(self).expect("retained dependency order");
+        } else {
+            self.index.push(strand, prefix);
         }
+        self.refresh_ages();
         Ok(())
     }
 
@@ -242,6 +294,8 @@ impl History {
             {
                 next.ledger_mut(s)
                     .begin_branch(fork.ancestors[i], fork.heights[i])?;
+                let kept = next.ledger(s).masters().len();
+                next.index.truncate(s, kept);
             }
         }
 
@@ -303,6 +357,7 @@ impl History {
         if next.older.iter().any(|ids| !ids.is_empty()) {
             next.refresh_older();
         }
+        next.refresh_ages();
         Ok(next)
     }
 }

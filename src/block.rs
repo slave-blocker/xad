@@ -12,7 +12,7 @@ use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::{Address, Output};
 use crate::pool::MasterPool;
 use crate::protocol::{
-    BOOTSTRAP_HEIGHTS, MIN_BLOCK_OUTPUTS, Strand, coinbase_outputs, reward_share,
+    BOOTSTRAP_HEIGHTS, MIN_BLOCK_OUTPUTS, SPEND_AGE, Strand, coinbase_outputs, reward_share,
 };
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
 use crate::transaction::{
@@ -62,6 +62,7 @@ impl Slave {
         Ok(Summary {
             hash: hash(b"slave", &[&bytes]),
             payments: self.transactions.len() as u8,
+            advance: 0,
             extra_rewards: match self.coinbase() {
                 Some(tx) if self.height > BOOTSTRAP_HEIGHTS => {
                     tx.outputs().len().saturating_sub(1) as u8
@@ -139,6 +140,9 @@ struct Summary {
     // 60 rewards still have 16 implicit slots. All earlier valid summaries
     // therefore keep their exact bytes and signatures.
     extra_rewards: u8,
+    // High nibble of the allocation byte in the final summary. Zero
+    // preserves the original ten-confirmation rule and its signed bytes.
+    advance: u8,
     images: Vec<Compressed>,
 }
 
@@ -150,7 +154,10 @@ impl Summary {
     }
 
     fn signed_payments(&self) -> Result<usize> {
-        require(self.extra_rewards == 0, "reward count outside coinbase")?;
+        require(
+            self.extra_rewards == 0 && self.advance == 0,
+            "reward count outside coinbase",
+        )?;
         let groups = usize::from(self.payments);
         if self.is_batch() {
             return Ok(BATCH_SIZE);
@@ -168,7 +175,7 @@ impl Encode for Summary {
     fn encode(&self, out: &mut Vec<u8>) {
         self.hash.encode(out);
         self.payments.encode(out);
-        self.extra_rewards.encode(out);
+        (self.extra_rewards | self.advance << 4).encode(out);
         put_list(&self.images, out);
     }
 }
@@ -177,12 +184,13 @@ impl Decode for Summary {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let hash = input.array()?;
         let payments = u8::decode(input)?;
-        let extra_rewards = u8::decode(input)?;
+        let allocation = u8::decode(input)?;
         let images = input.list(MAX_SLAVE_IMAGES)?;
         Ok(Self {
             hash,
             payments,
-            extra_rewards,
+            extra_rewards: allocation & 15,
+            advance: allocation >> 4,
             images,
         })
     }
@@ -237,7 +245,7 @@ impl Master {
             .split_last()
             .ok_or(Error("missing coinbase slave"))?;
         require(
-            last.images.is_empty() && last.payments == 0,
+            last.images.is_empty() && last.payments == 0 && u64::from(last.advance) < SPEND_AGE,
             "wrong coinbase position",
         )?;
         require(
@@ -254,7 +262,7 @@ impl Master {
         let fees = self.pool.fees();
         if self.height <= BOOTSTRAP_HEIGHTS {
             require(
-                count == 0 && last.extra_rewards == 0 && fees == 0,
+                count == 0 && last.extra_rewards == 0 && last.advance == 0 && fees == 0,
                 "invalid initial allocation",
             )?;
         }
@@ -419,6 +427,12 @@ impl SignedMaster {
         self.master.reward
     }
 
+    /// Minimum age of current-period payment outputs for this master.
+    /// The ticket's dependencies must justify any new early releases.
+    pub fn payment_age(&self) -> u64 {
+        SPEND_AGE - u64::from(self.master.slaves.last().expect("checked coinbase").advance)
+    }
+
     pub fn reward_outputs(&self) -> usize {
         self.master.reward_outputs()
     }
@@ -478,10 +492,10 @@ impl SignedMaster {
                 .all(|tx| tx.strand() == self.strand()),
             "wrong slave strand",
         )?;
-        require(
-            &body.summary()? == expected,
-            "slave hash or key images mismatch",
-        )
+        let mut actual = body.summary()?;
+        // The master commits to the payment age.
+        actual.advance = expected.advance;
+        require(&actual == expected, "slave hash or key images mismatch")
     }
 
     /// Authenticate a peer response against this local master and slot.
@@ -624,6 +638,16 @@ impl Block {
             packing.scale,
             rng,
         )?);
+        require(
+            (1..=SPEND_AGE).contains(&packing.payment_age),
+            "invalid payment age",
+        )?;
+        let mut summaries = bodies
+            .iter()
+            .map(Slave::summary)
+            .collect::<Result<Vec<_>>>()?;
+        summaries.last_mut().expect("just added coinbase").advance =
+            (SPEND_AGE - packing.payment_age) as u8;
         let master = Master {
             strand,
             height: packing.height,
@@ -632,7 +656,7 @@ impl Block {
             merged: solution.merged.clone(),
             reward,
             pool,
-            slaves: bodies.iter().map(Slave::summary).collect::<Result<_>>()?,
+            slaves: summaries,
         };
         master.check_layout()?;
         let signature = solution.sign(&master.message(), rng);

@@ -115,6 +115,28 @@ impl Replay {
         now: u64,
         engine: &mut impl VerifyWork,
     ) -> Result<Ledger> {
+        self.verify_context(expected_parent, now, engine, None)
+    }
+
+    /// Check a segment with the other strands supplied by a validated
+    /// node. The same parent is still required independently of the sender.
+    pub fn verify_against(
+        &self,
+        expected_parent: Hash,
+        now: u64,
+        engine: &mut RandomX,
+        node: &crate::node::Node,
+    ) -> Result<Ledger> {
+        self.verify_context(expected_parent, now, engine, Some(&node.history))
+    }
+
+    pub(crate) fn verify_context(
+        &self,
+        expected_parent: Hash,
+        now: u64,
+        engine: &mut impl VerifyWork,
+        history: Option<&crate::node::History>,
+    ) -> Result<Ledger> {
         let mut ledger = Ledger::start_replay(
             self.strand,
             self.boundary.clone(),
@@ -122,6 +144,15 @@ impl Replay {
             self.blocks.len(),
         )?;
         for block in &self.blocks {
+            if block.master().payment_age() != ledger.inherited_age(ledger.next_height()) {
+                let history =
+                    history.ok_or(Error("early release requires verified side history"))?;
+                require(
+                    history.ledger(self.strand).block_id(ledger.height()) == Some(ledger.tip()),
+                    "confirmations belong to a different parent",
+                )?;
+                history.check_ticket_confirmations(block.master())?;
+            }
             ledger.append_stored(Stored::Full(block.clone()), engine, now)?;
         }
         require(!ledger.replaying, "incomplete replay")?;

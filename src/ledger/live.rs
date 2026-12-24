@@ -6,8 +6,8 @@ use crate::amount::{CAPACITY, RESERVE, RETAINED_LIMIT, Ratio};
 use crate::block::SignedMaster;
 use crate::pool::MasterPool;
 use crate::protocol::{
-    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, REWARD_AGE, SPEND_AGE,
-    Strand, first_retained, linear_height, next_height, previous_period, subsidy,
+    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, REWARD_AGE, Strand,
+    first_retained, linear_height, next_height, previous_period, subsidy,
 };
 use crate::transaction::{BATCH_SIZE, RENEWAL_FEE};
 use crate::{Error, Result, require};
@@ -68,7 +68,8 @@ pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64) -> u6
 
 impl LiveSupply {
     /// Integer audit of the specified complete window. The caller separately
-    /// verifies signatures, the parent chain and the origin of old credits.
+    /// verifies signatures, confirmations for each signed payment age, the
+    /// parent chain and the origin of old credits.
     pub fn from_masters<'a>(
         strand: Strand,
         tip: u64,
@@ -82,6 +83,7 @@ impl LiveSupply {
                 master.reward(),
                 master.pool(),
                 master.renewal_batches(),
+                master.payment_age(),
             )?;
         }
         window.finish()
@@ -178,7 +180,14 @@ impl Window {
         Ok(())
     }
 
-    fn push(&mut self, height: u64, reward: u64, pool: &MasterPool, batches: usize) -> Result<()> {
+    fn push(
+        &mut self,
+        height: u64,
+        reward: u64,
+        pool: &MasterPool,
+        batches: usize,
+        payment_age: u64,
+    ) -> Result<()> {
         require(
             self.seen < self.length && (1..=MAX_HEIGHT).contains(&height),
             "unexpected supply height",
@@ -212,7 +221,14 @@ impl Window {
             }
         }
         require(carry == self.live.current, "incorrect live carry")?;
-        check_batches(height, boundary, moved, pool.fees(), batches as u64)?;
+        check_batches(
+            height,
+            boundary,
+            moved,
+            pool.fees(),
+            batches as u64,
+            payment_age,
+        )?;
         if moved != 0 {
             self.renew(boundary, height, moved)?;
         }
@@ -226,9 +242,9 @@ impl Window {
         live.subsidies = add(live.subsidies, issued)?;
         live.current = add(withdrawn, issued)?;
         require(pool.created() == live.current, "incorrect live credit")?;
-        self.immature = self
-            .immature
-            .advance(height, live.current, moved, pool.fees())?;
+        self.immature =
+            self.immature
+                .advance(height, live.current, moved, pool.fees(), payment_age)?;
         if height.is_multiple_of(RETAIN) {
             // Only the newly completed period survives. At N there has
             // been no cut yet, and the first period fits without reduction.
@@ -263,15 +279,23 @@ fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b).ok_or(Error("live supply overflow"))
 }
 
-fn check_batches(height: u64, boundary: u64, moved: u64, fees: u64, batches: u64) -> Result<()> {
+fn check_batches(
+    height: u64,
+    boundary: u64,
+    moved: u64,
+    fees: u64,
+    batches: u64,
+    payment_age: u64,
+) -> Result<()> {
     // The seal requires a positive total after the fixed fee of each batch.
     let batch_fees = batches * BATCH_FEES;
     require(
         (moved == 0) == (batches == 0) && moved >= batch_fees + batches && fees >= batch_fees,
         "inconsistent renewal batches",
     )?;
-    // At rollover there is no mature current-period input yet.
-    if boundary != 0 && height - boundary <= SPEND_AGE {
+    // Until the first current-period output can mature, only the fixed
+    // batch fees are possible. Even age one excludes same-master spending.
+    if boundary != 0 && height - boundary <= payment_age {
         require(fees == batch_fees, "unfunded rollover fees")?;
     }
     Ok(())

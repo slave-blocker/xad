@@ -266,6 +266,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
         assert_eq!(replay.work(), 1);
         // The sparse fixture deliberately supplies only the first master.
         assert!(replay.finish_branch(height).is_err());
+        crate::node::maturity::tests::respend_renewal(replay, &receiver, net)?;
     }
     chain.height = 2 * RETAIN + 1;
     assert!(tx.verify(&chain).is_err());

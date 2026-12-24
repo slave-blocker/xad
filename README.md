@@ -167,17 +167,38 @@ before fees. With no payments, the miner receives 16 × 1.6500 XAD during
 the initial schedule or 16 × 0.0375 XAD thereafter. The public block
 number alone cannot identify an archived block.
 
-Rewards mature after 60 blocks and payment outputs after ten. A strand
-can continue through a [period change](src/transaction/RENEWALS.md#rollover-and-availability)
+Rewards always mature after 60 local masters. A strand can continue
+through a [period change](src/transaction/RENEWALS.md#rollover-and-availability)
 with an empty mempool. The miner needs only a payout address. Expiring
 funds still need a confirmed renewal before their deadline.
 
-**Consensus change.** The new validator reads previously valid version 8
-blocks. The signed summary uses a previously zero byte for extra reward
-slots after bootstrap. Upgrade all nodes together. Older validators can
-reject blocks with fewer than 16 signed payments after height 60.
+### When a payment becomes spendable
 
-See [protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
+Current-period payments need **ten confirmations**. The master that
+creates the payment counts as one. Any nine later masters that depend
+on it can supply the rest, on the same strand or across other strands.
+Each counts once regardless of difficulty or how many paths link it
+to the payment. The spending ticket must commit to these confirmations.
+The spending master itself contributes zero.
+
+For a renewal confirmed in the first master of a new period, nine side
+confirmations can make the receipt spendable in **master 2**. With only
+local confirmations, masters 1 through 10 qualify it for master 11.
+All 16 members of a ring must qualify. The first miner reward still
+waits until master 61.
+
+Use `sides STRAND HEIGHT` to see the total including local confirmations,
+the required ten and the minimum payment age for a ticket built on the
+current tips. The wallet preview can change after a fork. A miner using
+an earlier ticket can include only payments that qualify under that ticket.
+
+**Consensus change.** Upgrade nodes together. The final signed summary
+still records reward slots and payment age in one byte. Blocks that used
+the previous difficulty-weighted rule to release payments with fewer
+than ten confirmations are invalid under the new rule.
+
+See [confirmations and maturity](src/node/MATURITY.md),
+[protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
 
 ### Paying an offline recipient
 

@@ -5,7 +5,7 @@ use crate::block::SignedMaster;
 use crate::ledger::{FundingPayment, Ledger};
 use crate::protocol::{
     BOOTSTRAP_HEIGHTS, BOOTSTRAP_OUTPUTS, FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN,
-    REWARD_AGE, SPEND_AGE, previous_period,
+    REWARD_AGE, previous_period,
 };
 use crate::transaction::MAX_INPUTS;
 
@@ -31,12 +31,12 @@ fn early_limits(
 
 impl Period {
     // The wallet already counts its own receipts. Only reserve the rest
-    // of the mandatory payments, and release them at the exact spend age.
-    pub(super) fn reserve_unseen(&mut self, height: u64, minimum: u128) -> Option<ScanWarning> {
-        let index = (height % SPEND_AGE) as usize;
-        self.locked_payments[index] = 0;
+    // of the payments that still cannot have been spent in this master.
+    fn reserve_unseen(&mut self, height: u64, age: u64, minimum: u128) -> Option<ScanWarning> {
+        self.locked_payments
+            .truncate(age.saturating_sub(1) as usize);
         let earlier = self.locked_payments.iter().sum::<u128>();
-        self.locked_payments[index] = minimum;
+        self.locked_payments.push_front(minimum);
         let room = self.unseen.last_mut().expect("checked current credit");
         if earlier + minimum > u128::from(*room) {
             return warning(
@@ -51,6 +51,21 @@ impl Period {
     }
 }
 
+#[test]
+fn newly_mature_other_receipts_leave_the_required_reserve() {
+    let mut period = Period::default();
+    for (offset, age, room, minimum) in [
+        (1, 10, 300, 100),
+        (2, 10, 300, 200),
+        (3, 2, 200, 0),
+        (4, 1, 0, 0),
+    ] {
+        period.unseen.push(room);
+        assert_eq!(period.reserve_unseen(RETAIN + offset, age, minimum), None);
+    }
+    assert_eq!(period.unseen, [300, 200, 0, 0]);
+}
+
 impl Observations {
     pub(super) fn check_payments(
         &self,
@@ -61,10 +76,11 @@ impl Observations {
     ) -> Option<ScanWarning> {
         let height = master.height();
         let fees = master.pool().fees();
-        let early = height <= REWARD_AGE + SPEND_AGE;
+        let age = master.payment_age();
+        let early = height.saturating_sub(age) <= REWARD_AGE;
         let moved = migration(master);
         if !early && change.payment_receipts == 0 && fees == 0 && moved == 0 {
-            return period.reserve_unseen(height, 0);
+            return period.reserve_unseen(height, age, 0);
         }
         let first = OutputId {
             height,
@@ -121,7 +137,7 @@ impl Observations {
                 }
             }
         }
-        period.reserve_unseen(height, minimum)
+        period.reserve_unseen(height, age, minimum)
     }
 
     fn check_funding(

@@ -10,7 +10,7 @@ use crate::crypto::clsag::key_image;
 use crate::ledger::Ledger;
 use crate::output::{Account, Address, Opening, Payment, Role};
 use crate::protocol::{OutputId, RETAIN, expiry, linear_height, previous_period};
-use crate::select::has_ring;
+use crate::select::has_ring_with;
 use crate::transaction::fail_stop::funding::serial::Serial;
 use crate::transaction::{self, Action, Spend, Transaction};
 use crate::{Error, Hash, Result, require};
@@ -61,6 +61,7 @@ pub struct Balance {
 // suffice for a legal ring. Prior outputs never fill a new period's ring.
 struct AvailableRings {
     at: u64,
+    payment_age: u64,
     current: Option<u64>,
     previous: Option<u64>,
 }
@@ -74,27 +75,32 @@ fn older_period(first: u64, at: u64) -> Option<u64> {
 
 impl AvailableRings {
     fn new(chain: &Ledger) -> Self {
-        Self::from_index(chain.first_height(), chain.next_height(), || {
-            chain.ordinary_outputs()
-        })
+        Self::from_index(
+            chain.first_height(),
+            chain.next_height(),
+            chain.next_payment_age(),
+            || chain.ordinary_outputs(),
+        )
     }
 
     fn from_index<I: Iterator<Item = OutputId>>(
         first: u64,
         at: u64,
+        payment_age: u64,
         index: impl Fn() -> I,
     ) -> Self {
         let boundary = previous_period(at);
-        let available = |start| has_ring(index(), start, at);
+        let available = |start| has_ring_with(index(), start, at, payment_age);
         Self {
             at,
+            payment_age,
             current: available(boundary).then_some(boundary),
             previous: older_period(first, at).filter(|&start| available(start)),
         }
     }
 
     fn coin(&self, id: OutputId, amount: u64) -> Result<Coin> {
-        let mature = amount > 0 && id.eligible(self.at);
+        let mature = amount > 0 && id.eligible_with(self.at, self.payment_age);
         let period = Some(previous_period(id.height));
         Ok(Coin {
             id,
@@ -218,7 +224,11 @@ impl Wallet {
         let current = previous_period(chain.next_height());
         for coin in self.unspent(chain, Some(current)) {
             let amount = coin.units(chain.next_scale())?;
-            if !coin.id.eligible(chain.next_height()) || amount == 0 {
+            if !coin
+                .id
+                .eligible_with(chain.next_height(), chain.next_payment_age())
+                || amount == 0
+            {
                 continue;
             }
             total += u128::from(include_coin(&mut inputs, coin, amount));
@@ -303,17 +313,17 @@ mod tests {
         let old_coin = prior.clone().next().unwrap();
         let new_coin = new.clone().next().unwrap();
         let index = || prior.clone().chain(new.clone());
-        let initial = AvailableRings::from_index(1, RETAIN + 1, || prior.clone());
+        let initial = AvailableRings::from_index(1, RETAIN + 1, SPEND_AGE, || prior.clone());
         let old = initial.coin(old_coin, 10).unwrap();
         assert!(old.renewable && !old.spendable);
         assert!(initial.current.is_none());
 
-        let waiting = AvailableRings::from_index(1, RETAIN + SPEND_AGE, index);
+        let waiting = AvailableRings::from_index(1, RETAIN + SPEND_AGE, SPEND_AGE, index);
         let immature = waiting.coin(new_coin, 10).unwrap();
         assert!(!immature.spendable && !immature.renewable);
         assert!(waiting.current.is_none());
 
-        let ready = AvailableRings::from_index(1, RETAIN + SPEND_AGE + 1, index);
+        let ready = AvailableRings::from_index(1, RETAIN + SPEND_AGE + 1, SPEND_AGE, index);
         let mature = ready.coin(new_coin, 10).unwrap();
         assert!(mature.spendable && !mature.renewable);
         assert!(ready.coin(old_coin, 10).unwrap().renewable);
@@ -333,7 +343,7 @@ mod tests {
                     index: 0,
                 })
             };
-            let available = AvailableRings::from_index(first, at, index);
+            let available = AvailableRings::from_index(first, at, SPEND_AGE, index);
             let real = index().next().unwrap();
             let alias = OutputId {
                 height: other - RETAIN + 1,

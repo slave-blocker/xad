@@ -347,8 +347,13 @@ impl Network {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<SegmentReport> {
-        self.node(local)?
-            .ledger(strand)
+        let node = self.node(local)?;
+        for master in node.ledger(strand).masters() {
+            if master.payment_age() < crate::protocol::SPEND_AGE {
+                node.history.check_ticket_confirmations(master)?;
+            }
+        }
+        node.ledger(strand)
             .audit_stream(|m| self.complete(local, m), engine, now)
     }
 

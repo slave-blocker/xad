@@ -30,8 +30,9 @@ impl Prefix {
         self.totals[WINDOW - 1]
     }
 
-    fn advance(&mut self, single: u128, window: u128) {
-        let next = (self.total() + single).min(self.totals[0] + window);
+    fn advance(&mut self, single: u128, window: u128, length: usize) {
+        let before = self.totals[WINDOW - length];
+        let next = (self.total() + single).min(before + window);
         self.totals.rotate_left(1);
         for value in &mut self.totals {
             *value = (*value).min(next);
@@ -71,7 +72,8 @@ impl History {
         self.payments[WINDOW - 1] = payments;
         // Only buyers with at least one sale can contribute. Even 'any'
         // is capped by the number of transactions in the window.
-        let active = buyers.min(self.payments.iter().sum());
+        let length = limits.window.length;
+        let active = buyers.min(self.payments[WINDOW - length..].iter().sum());
         let (window_count, window) = limits.window.bounds(active as usize, minimum);
         let mut count = limits.possible_sales(minimum);
         let mut single = limits.outputs as u128 * u128::from(limits.output);
@@ -86,9 +88,9 @@ impl History {
         single = single.min(count.min(active) * batch);
         let gross = if count == 0 { 0 } else { single };
         let minimum = u128::from(minimum);
-        self.gross.advance(gross, window);
+        self.gross.advance(gross, window, length);
         self.sales
-            .advance(count.min(single / minimum), window_count);
+            .advance(count.min(single / minimum), window_count, length);
     }
 }
 
@@ -246,8 +248,52 @@ fn compute_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId};
     use crate::transaction::BATCH_SIZE;
     use crate::wallet::scan::maturity::Activity;
+
+    #[test]
+    fn early_respends_count_once_each_in_distinct_spending_windows() -> Result<()> {
+        let mut period = Period::default();
+        let mut seen = Observations::default();
+        let mut history = History::default();
+        let first = RETAIN + 1;
+        // Isolate the integer ceilings. Move 100 atoms, pay one in fees,
+        // then let the same 99 atoms pass through successive receipts.
+        for i in 0..=2 * SPEND_AGE {
+            let age = if i == 0 { SPEND_AGE } else { 1 };
+            let activity = Activity {
+                inputs: 1,
+                payments: 1,
+                outputs: 1,
+                moved: if i == 0 { 100 } else { 0 },
+                fees: u128::from(i == 0),
+            };
+            let limits = period.payment_limits(age, 99, activity)?;
+            assert_eq!(limits.output, 99);
+            assert_eq!(limits.window.length, 1);
+            let height = first + i;
+            seen.receipts.insert(
+                OutputId {
+                    height,
+                    index: FIRST_PAYMENT_INDEX,
+                },
+                99,
+            );
+            assert!(seen.check_window(height, &limits.window).is_none());
+            history.advance(limits, 1, 99, None);
+            assert_eq!(history.sales.total(), u128::from(i + 1));
+            assert_eq!(history.gross.total(), u128::from(i + 1) * 99);
+        }
+        // No more releases. A growing window must leave earlier sales intact.
+        for age in 2..=SPEND_AGE {
+            let limits = period.payment_limits(age, 99, Activity::default())?;
+            assert_eq!(limits.window.length, age as usize);
+            history.advance(limits, 1, 99, None);
+            assert_eq!(history.sales.total(), u128::from(2 * SPEND_AGE + 1));
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_renewal_batch_can_pay_64_buyers() -> Result<()> {
@@ -261,7 +307,7 @@ mod tests {
             fees: BATCH_SIZE as u128,
         };
         for buyers in [1, BATCH_SIZE as u64] {
-            let limits = Period::default().payment_limits(RETAIN + 1, moved, activity)?;
+            let limits = Period::default().payment_limits(SPEND_AGE, moved, activity)?;
             let mut caps = BodyCaps::default();
             caps.include(net.into(), 99, BATCH_SIZE);
             let mut history = History::default();

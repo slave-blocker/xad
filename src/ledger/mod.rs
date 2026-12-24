@@ -16,7 +16,7 @@ use crate::crypto::curve::Compressed;
 use crate::difficulty::{History, Sample};
 use crate::output::{Output, RingRecord};
 use crate::protocol::{
-    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, STRANDS, Strand,
+    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, SPEND_AGE, STRANDS, Strand,
 };
 use crate::ticket::VerifyWork;
 use crate::transaction::{Effects, Transaction, View};
@@ -46,6 +46,9 @@ pub struct Ledger {
     height: u64,
     tip: Hash,
     work: u128,
+    // Wallet/relay preview from the current eight tips. Block validation
+    // always supplies its own independently checked ticket context.
+    next_payment_age: u64,
     history: History,
     entries: VecDeque<Entry>,
     // Canonical IDs, including sealed boundary IDs, survive slave pruning.
@@ -79,6 +82,7 @@ impl Ledger {
             height: 0,
             tip: Self::genesis(strand),
             work: 0,
+            next_payment_age: SPEND_AGE,
             history: History::default(),
             entries: VecDeque::new(),
             positions: HashMap::new(),
@@ -183,6 +187,25 @@ impl Ledger {
                 .front()
                 .map_or(self.tip, |e| e.block.master().parent()),
             Some(b) => self.block_id(b.height).expect("pending seal is retained"),
+        }
+    }
+
+    /// Minimum payment age for a ticket built on this node's current tips.
+    /// A standalone ledger has only the prior local releases as evidence.
+    pub fn next_payment_age(&self) -> u64 {
+        self.next_payment_age
+    }
+
+    pub(crate) fn set_payment_age(&mut self, age: u64) {
+        self.next_payment_age = age;
+    }
+
+    pub(crate) fn inherited_age(&self, at: u64) -> u64 {
+        if at - 1 == crate::protocol::previous_period(at) {
+            SPEND_AGE
+        } else {
+            self.master(at - 1)
+                .map_or(SPEND_AGE, |m| (m.payment_age() + 1).min(SPEND_AGE))
         }
     }
 
@@ -329,7 +352,22 @@ impl Ledger {
         self.check_payment_trail([tx])
     }
 
+    #[cfg(test)]
     pub(crate) fn append(
+        &mut self,
+        block: Block,
+        verifier: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<()> {
+        require(
+            block.master().payment_age() == self.inherited_age(self.next_height()),
+            "missing side confirmations",
+        )?;
+        self.append_confirmed(block, verifier, now)
+    }
+
+    // Only History can authorize new releases against the other strands.
+    pub(crate) fn append_confirmed(
         &mut self,
         block: Block,
         verifier: &mut impl VerifyWork,
@@ -360,7 +398,15 @@ impl Ledger {
             .checked_add(u128::from(difficulty))
             .ok_or(Error("work overflow"))?;
         block.verify(self.tip, difficulty, verifier)?;
-        let effects = stored.effects(self)?;
+        let age = block.payment_age();
+        require(
+            age <= self.inherited_age(block.height()),
+            "relocked payment",
+        )?;
+        let preview = std::mem::replace(&mut self.next_payment_age, age);
+        let checked = stored.effects(self);
+        self.next_payment_age = preview;
+        let effects = checked?;
         let trail = self.trail.prepare(&stored, &self.pools)?;
         self.apply_pools(&stored)?;
         self.trail.commit(trail);
@@ -370,6 +416,7 @@ impl Ledger {
             bytes,
         };
         self.commit(stored, sample, next_work, effects);
+        self.next_payment_age = self.inherited_age(self.next_height());
         Ok(())
     }
 
@@ -455,6 +502,9 @@ impl Ledger {
 }
 
 impl View for Ledger {
+    fn payment_age(&self) -> u64 {
+        self.next_payment_age
+    }
     fn next_scale(&self) -> DecimalScale {
         self.next_scale()
     }

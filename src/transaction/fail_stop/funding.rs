@@ -458,7 +458,13 @@ pub(crate) fn pay(
         "unbalanced funded payment",
     )?;
     let real: Vec<_> = spends.iter().map(|s| s.id).collect();
-    let rings = select::rings(&chain.decoys(), &real, chain.next_height(), rng)?;
+    let rings = select::rings_with(
+        &chain.decoys(),
+        &real,
+        chain.next_height(),
+        chain.next_payment_age(),
+        rng,
+    )?;
     let mut outputs = Vec::new();
     let mut openings = Zeroizing::new(Vec::new());
     targets.shuffle(rng);

@@ -104,7 +104,7 @@ pub const HELP: &str = "XAD isolated development console
   template STRAND                    Show round, peers and reserved payments
   tick MILLISECONDS                  Advance relay and five-second template rounds
   sync ID [STRAND]                   Compare linked histories across all strands
-  sides STRAND HEIGHT                Show direct and indirect side confirmations
+  sides STRAND HEIGHT                Show local, side and total confirmations
   window STRAND|all HEIGHTS|full     Keep slaves for the newest N masters
   storage STRAND                     Show local records and pruned slaves
   fetch STRAND HEIGHT INDEX          Verify one slave without caching it
@@ -539,6 +539,14 @@ impl Console {
                     "{} retained side confirmations   locked by discarded ticket {}",
                     sides.by_strand.iter().sum::<u64>(),
                     sides.locked_by_discarded_ticket
+                );
+                let chain = self.network.node(self.selected)?.ledger(strand);
+                println!(
+                    "{} confirmations including {} local   required {}   next payment age {}",
+                    sides.total(),
+                    sides.local,
+                    xad::protocol::SPEND_AGE,
+                    chain.next_payment_age()
                 );
                 for other in Strand::all().into_iter().filter(|s| *s != strand) {
                     println!(

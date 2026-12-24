@@ -14,7 +14,7 @@ use crate::block::SignedMaster;
 use crate::ledger::Ledger;
 use crate::output::{Output, Role};
 use crate::protocol::{
-    FIRST_PAYMENT_INDEX, OutputId, RETAIN, REWARD_AGE, SPEND_AGE, linear_height, previous_period,
+    FIRST_PAYMENT_INDEX, OutputId, RETAIN, REWARD_AGE, linear_height, previous_period,
     reward_share, subsidy,
 };
 use crate::{Error, Result};
@@ -172,7 +172,8 @@ impl Observations {
             change.deviations.received += denominations::distance(height, amount);
         }
         if let Some(at) = spent {
-            if !id.eligible(at) {
+            let spending = chain.master(at).ok_or(Error("missing spending master"))?;
+            if !id.eligible_with(at, spending.payment_age()) {
                 return Ok(warning(
                     at,
                     "wallet output spent outside its eligible heights",
@@ -337,7 +338,7 @@ struct Period {
     // Upper bounds for unopened outputs in the preceding retained period.
     previous_unseen: Vec<u64>,
     // Minimum value in other people's payment outputs that cannot mature yet.
-    locked_payments: [u128; SPEND_AGE as usize],
+    locked_payments: VecDeque<u128>,
     // Two independent necessary conditions for the same payments.
     funding: matching::Funding,
     ranked: matching::Funding,
@@ -405,7 +406,9 @@ impl Period {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, TAIL_SUBSIDY, coinbase_outputs};
+    use crate::protocol::{
+        HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, SPEND_AGE, TAIL_SUBSIDY, coinbase_outputs,
+    };
 
     #[test]
     fn wrapped_receipts_stay_in_their_physical_pool() {
@@ -414,6 +417,30 @@ mod tests {
         assert_eq!(receipt_pool(LOOP_START - 30, tip), LOOP_START);
         assert_eq!(receipt_pool(LOOP_START + 1, tip), tip);
         assert_eq!(receipt_pool(MAX_HEIGHT - 1, MAX_HEIGHT), MAX_HEIGHT);
+    }
+
+    #[test]
+    fn confirmations_release_multiple_payment_ceilings_once() -> Result<()> {
+        let mut period = Period::default();
+        let moved = |value| maturity::Activity {
+            inputs: 1,
+            payments: 1,
+            outputs: 1,
+            moved: value,
+            fees: 0,
+        };
+        period.payment_limits(SPEND_AGE, 100, moved(100))?;
+        period.payment_limits(SPEND_AGE, 300, moved(200))?;
+        let third = period.payment_limits(2, 350, moved(50))?;
+        assert_eq!(third.window.length, 2);
+        assert_eq!(third.window.mature_total(2), 100);
+        let fourth = period.payment_limits(1, 350, maturity::Activity::default())?;
+        assert_eq!(fourth.window.mature_total(2), 300);
+        for age in 2..=SPEND_AGE {
+            let limits = period.payment_limits(age, 350, maturity::Activity::default())?;
+            assert_eq!(limits.window.mature_total(2), 300);
+        }
+        Ok(())
     }
 
     #[test]
@@ -436,7 +463,7 @@ mod tests {
             let reward = TAIL_SUBSIDY + activity.fees as u64;
             period.advance_rewards(height, reward, coinbase_outputs(activity.outputs), 0);
             let credit = (offset + 1) * TAIL_SUBSIDY;
-            let limits = period.payment_limits(height, credit, activity)?;
+            let limits = period.payment_limits(SPEND_AGE, credit, activity)?;
             if offset == REWARD_AGE {
                 assert_eq!(limits.batch, 3 * 375 - 7);
                 assert_eq!(limits.output, 375);

@@ -3,15 +3,16 @@
 use super::{Observations, Period, ScanWarning, migration, warning};
 use crate::block::SignedMaster;
 use crate::ledger::Ledger;
-use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, SPEND_AGE, previous_period};
+use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, SPEND_AGE};
 use crate::transaction::MAX_INPUTS;
-use crate::{Error, Result};
+use crate::{Error, Result, require};
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct Maturity {
     largest: [u64; MAX_INPUTS],
-    pending: [(u64, usize); SPEND_AGE as usize],
-    recent: [Activity; SPEND_AGE as usize],
+    // Each pending master contributes an output ceiling and its public counts.
+    pending: VecDeque<(u64, Activity)>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -34,6 +35,7 @@ pub(super) struct Limits {
 /// No output born in these consecutive masters can already have been
 /// spent within them. Grouping and ring membership may both be unknown.
 pub(super) struct Window {
+    pub length: usize,
     pub payments: usize,
     extra_inputs: usize,
     extra_outputs: usize,
@@ -62,7 +64,7 @@ impl Maturity {
     fn window(&self, room: u64) -> Result<Window> {
         let mut totals = Activity::default();
         let mut older_slots = 0;
-        for item in self.recent {
+        for (_, item) in &self.pending {
             totals.inputs += item.inputs;
             totals.payments += item.payments;
             totals.outputs += item.outputs;
@@ -75,6 +77,7 @@ impl Maturity {
             .checked_sub(totals.fees)
             .ok_or(Error("fees exceed mature funding in the spending window"))?;
         Ok(Window {
+            length: self.pending.len(),
             payments: totals.payments,
             extra_inputs: totals.inputs - totals.payments,
             extra_outputs: totals.outputs - totals.payments,
@@ -126,12 +129,12 @@ impl Period {
             moved: migration(master),
             fees: u128::from(master.pool().fees()),
         };
-        self.payment_limits(height, master.pool().created(), activity)
+        self.payment_limits(master.payment_age(), master.pool().created(), activity)
     }
 
     pub(super) fn payment_limits(
         &mut self,
-        height: u64,
+        age: u64,
         credit: u64,
         activity: Activity,
     ) -> Result<Limits> {
@@ -148,14 +151,21 @@ impl Period {
         let room = u128::from(credit)
             .checked_sub(self.locked)
             .ok_or(Error("immature rewards exceed pool credit"))? as u64;
-        let index = (height % SPEND_AGE) as usize;
-        let (amount, copies) = self.maturity.pending[index];
-        self.maturity.add(amount, copies);
+        require((1..=SPEND_AGE).contains(&age), "invalid payment age")?;
+        // A single signed payment age can release several earlier masters.
+        // Once released, none belongs in the no-respend window again.
+        while self.maturity.pending.len() >= age as usize {
+            let (amount, prior) = self
+                .maturity
+                .pending
+                .pop_front()
+                .expect("nonempty pending window");
+            self.maturity.add(amount, prior.outputs);
+        }
         let (output, batch) = self
             .maturity
             .ceilings(inputs, payments, moved, fees, room)?;
-        self.maturity.pending[index] = (output, outputs);
-        self.maturity.recent[index] = activity;
+        self.maturity.pending.push_back((output, activity));
         Ok(Limits {
             payments,
             outputs,
@@ -218,7 +228,7 @@ impl Window {
 impl Observations {
     pub(super) fn check_window(&self, height: u64, window: &Window) -> Option<ScanWarning> {
         let first = OutputId {
-            height: (previous_period(height) + 1).max(height.saturating_sub(SPEND_AGE - 1)),
+            height: height + 1 - window.length as u64,
             index: FIRST_PAYMENT_INDEX,
         };
         let last = OutputId {

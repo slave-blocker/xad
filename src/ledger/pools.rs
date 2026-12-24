@@ -97,21 +97,25 @@ pub struct PoolLedger {
     immature: Immature,
 }
 
-// One slot per possible maturity height. The total is a lower bound on
-// the current pool's obligations, never an additional source of value.
-const SLOTS: usize = REWARD_AGE as usize;
+// Keep reward and payment holds separate. Ten confirmations can release
+// several payment heights together, while each reward waits 60 heights.
+// The total is a lower bound on obligations within the current pool.
 const _: () = assert!(SPEND_AGE > 0 && SPEND_AGE < REWARD_AGE);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Immature {
-    release: [u64; SLOTS],
+    rewards: [u64; REWARD_AGE as usize],
+    payments: [u64; SPEND_AGE as usize],
+    payment_age: u64,
     total: u64,
 }
 
 impl Default for Immature {
     fn default() -> Self {
         Self {
-            release: [0; SLOTS],
+            rewards: [0; REWARD_AGE as usize],
+            payments: [0; SPEND_AGE as usize],
+            payment_age: SPEND_AGE,
             total: 0,
         }
     }
@@ -124,9 +128,22 @@ impl Immature {
         credit: u64,
         moved: u64,
         fees: u64,
+        payment_age: u64,
     ) -> Result<Self> {
+        require(
+            (1..=SPEND_AGE).contains(&payment_age)
+                && payment_age <= self.payment_age + 1
+                && (height != previous_period(height) + 1 || payment_age == SPEND_AGE),
+            "invalid payment maturity transition",
+        )?;
         let now = (height % REWARD_AGE) as usize;
-        self.total -= self.release[now];
+        self.total -= self.rewards[now];
+        // Previously locked payments now have ages 1 through the previous
+        // threshold. Release each newly eligible height once.
+        for age in payment_age..=self.payment_age {
+            let slot = ((height + SPEND_AGE - age) % SPEND_AGE) as usize;
+            self.total -= std::mem::take(&mut self.payments[slot]);
+        }
         // Even if all fees came from migration, at least this much
         // must be in payment outputs. The reward also locks the fees.
         let payments = moved.saturating_sub(fees);
@@ -142,9 +159,9 @@ impl Immature {
             return Ok(Self::default());
         }
         self.total = required as u64;
-        self.release[now] = reward as u64;
-        // Each slot is a subset of the checked total.
-        self.release[(now + SPEND_AGE as usize) % SLOTS] += payments;
+        self.rewards[now] = reward as u64;
+        self.payments[(height % SPEND_AGE) as usize] = payments;
+        self.payment_age = payment_age;
         Ok(self)
     }
 }
@@ -262,23 +279,39 @@ impl PoolLedger {
     pub(super) fn apply(&mut self, stored: &Stored) -> Result<()> {
         let master = stored.master();
         let pool = master.pool();
-        self.apply_amounts(
+        self.apply_amounts_with_age(
             master.height(),
             pool.created(),
             pool.fees(),
             pool.deductions(),
+            master.payment_age(),
         )
     }
 
     /// All amounts are atoms. Supply nonzero deductions in strictly
     /// ascending source height order. Fees are part of the withdrawn amount.
-    /// A rejected transition leaves every balance unchanged.
+    /// Use the standard ten-height payment lock.
     pub fn apply_amounts(
         &mut self,
         height: u64,
         credit: u64,
         fees: u64,
         deductions: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Result<()> {
+        self.apply_amounts_with_age(height, credit, fees, deductions, SPEND_AGE)
+    }
+
+    /// Replay the payment age committed by the master. The integer audit
+    /// checks the release schedule and pool backing. The caller separately
+    /// verifies the confirmations authorizing an early release. A rejected transition
+    /// leaves every balance unchanged.
+    pub fn apply_amounts_with_age(
+        &mut self,
+        height: u64,
+        credit: u64,
+        fees: u64,
+        deductions: impl IntoIterator<Item = (u64, u64)>,
+        payment_age: u64,
     ) -> Result<()> {
         require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
         let first = first_retained(height - 1);
@@ -331,7 +364,9 @@ impl PoolLedger {
             withdrawn.checked_add(subsidy(height)) == Some(credit),
             "incorrect master pool balance",
         )?;
-        let immature = self.immature.advance(height, credit, moved, fees)?;
+        let immature = self
+            .immature
+            .advance(height, credit, moved, fees, payment_age)?;
         supply.remaining = supply
             .remaining
             .checked_add(credit)

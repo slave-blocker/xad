@@ -189,12 +189,12 @@ pub enum State {
     Expired,
 }
 
-fn unspent_state(id: OutputId, at: u64, refund_at: u64) -> State {
+fn unspent_state(id: OutputId, at: u64, refund_at: u64, payment_age: u64) -> State {
     if previous_period(at) != previous_period(id.height)
         || check_swap_window(id.height, refund_at).is_err()
     {
         State::Expired
-    } else if !id.eligible(at) {
+    } else if !id.eligible_with(at, payment_age) {
         State::Immature
     } else if at < refund_at {
         State::Claimable
@@ -344,7 +344,12 @@ impl Session {
             });
         };
         let mut revealed = None;
-        let mut state = unspent_state(id, chain.next_height(), leg.refund_at);
+        let mut state = unspent_state(
+            id,
+            chain.next_height(),
+            leg.refund_at,
+            chain.next_payment_age(),
+        );
         if chain.consumed(id) {
             for action in chain.settlements() {
                 match action {
@@ -729,14 +734,17 @@ mod tests {
             height: start,
             index: FIRST_PAYMENT_INDEX,
         };
-        let status = |at| unspent_state(id, at, refund);
+        let status = |at| unspent_state(id, at, refund, SPEND_AGE);
         assert_eq!(status(start + SPEND_AGE - 1), State::Immature);
         assert_eq!(status(start + SPEND_AGE), State::Claimable);
         assert_eq!(status(refund - 1), State::Claimable);
         assert_eq!(status(refund), State::Refundable);
         assert!(id.eligible(RETAIN + 1) && expiry(start)? > RETAIN + 1);
         assert_eq!(status(RETAIN + 1), State::Expired);
-        assert_eq!(unspent_state(id, RETAIN + 1, RETAIN + 50), State::Expired);
+        assert_eq!(
+            unspent_state(id, RETAIN + 1, RETAIN + 50, SPEND_AGE),
+            State::Expired
+        );
         // A reorg back into the funding period restores the refund path.
         assert_eq!(status(RETAIN), State::Refundable);
         Ok(())

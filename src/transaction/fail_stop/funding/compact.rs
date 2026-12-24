@@ -124,7 +124,7 @@ impl Plan {
             (1..=2).contains(&rings.len()) && (1..=2).contains(&count),
             "unsupported compact dimensions",
         )?;
-        validate_transaction_rings(rings, view.next_height())?;
+        crate::protocol::validate_rings_with(rings, view.next_height(), view.payment_age())?;
         let mut rows = Vec::new();
         let mut low = 0;
         let mut high = 0;

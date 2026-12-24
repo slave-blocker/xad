@@ -31,6 +31,7 @@ pub(super) fn check_size(count: usize, bytes: usize) -> Result<()> {
 
 pub(crate) struct Packing {
     pub(super) height: u64,
+    pub(crate) payment_age: u64,
     pub(super) scale: DecimalScale,
     pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
@@ -75,6 +76,7 @@ impl Packing {
         Self {
             height,
             scale,
+            payment_age: crate::protocol::SPEND_AGE,
             bodies: Vec::new(),
             has_batch: false,
             payment_outputs: 0,
@@ -115,7 +117,12 @@ impl Packing {
 
     // A failed placement never changes the remaining space.
     fn push(&mut self, tx: &Transaction, bytes: usize, limit: usize) -> bool {
-        if tx.scale() != self.scale || tx.fee() > self.fee_budget {
+        if tx.scale() != self.scale
+            || tx.fee() > self.fee_budget
+            || tx
+                .references()
+                .any(|id| !id.eligible_with(self.height, self.payment_age))
+        {
             return false;
         }
         let batch = tx.signed_payments() == BATCH_SIZE;
