@@ -5,8 +5,9 @@ use super::{Ledger, LiveSupply, Stored};
 use crate::amount::{CAPACITY, DecimalScale, RETAINED_LIMIT};
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{
-    INITIAL_SUBSIDY, LOOP_START, MAX_HEIGHT, RETAIN, REWARD_AGE, SPEND_AGE, TAIL_SUBSIDY,
-    first_retained, last_cutoff, linear_height, next_height, previous_period, subsidy,
+    INITIAL_SUBSIDY, LOOP_START, MAX_HEIGHT, RETAIN, REWARD_AGE, SPEND_AGE, SpendAges,
+    TAIL_SUBSIDY, first_retained, last_cutoff, linear_height, next_height, previous_period,
+    subsidy,
 };
 use crate::{Error, Result, require};
 use std::collections::VecDeque;
@@ -95,10 +96,13 @@ pub struct PoolLedger {
     balances: VecDeque<u64>,
     supply: Supply,
     immature: Immature,
+    // At a period seal, record how much of the 60-height reward queue
+    // was already released. The boundary authenticates this value.
+    pub(super) closing_advance: u8,
 }
 
-// Keep reward and payment holds separate. Ten confirmations can release
-// several payment heights together, while each reward waits 60 heights.
+// Keep reward and payment holds separate. One ticket can release several
+// heights from either queue, independently of the other.
 // The total is a lower bound on obligations within the current pool.
 const _: () = assert!(SPEND_AGE > 0 && SPEND_AGE < REWARD_AGE);
 
@@ -106,7 +110,7 @@ const _: () = assert!(SPEND_AGE > 0 && SPEND_AGE < REWARD_AGE);
 pub(super) struct Immature {
     rewards: [u64; REWARD_AGE as usize],
     payments: [u64; SPEND_AGE as usize],
-    payment_age: u64,
+    ages: SpendAges,
     total: u64,
 }
 
@@ -115,7 +119,7 @@ impl Default for Immature {
         Self {
             rewards: [0; REWARD_AGE as usize],
             payments: [0; SPEND_AGE as usize],
-            payment_age: SPEND_AGE,
+            ages: SpendAges::default(),
             total: 0,
         }
     }
@@ -128,21 +132,29 @@ impl Immature {
         credit: u64,
         moved: u64,
         fees: u64,
-        payment_age: u64,
+        ages: SpendAges,
     ) -> Result<Self> {
         require(
-            (1..=SPEND_AGE).contains(&payment_age)
-                && payment_age <= self.payment_age + 1
-                && (height != previous_period(height) + 1 || payment_age == SPEND_AGE),
-            "invalid payment maturity transition",
+            ages.valid()
+                && !ages.stricter_than(self.ages.later(1))
+                && (height != previous_period(height) + 1 || ages == SpendAges::default())
+                && (height > crate::protocol::BOOTSTRAP_HEIGHTS || ages.reward == REWARD_AGE),
+            "invalid maturity transition",
         )?;
-        let now = (height % REWARD_AGE) as usize;
-        self.total -= self.rewards[now];
-        // Previously locked payments now have ages 1 through the previous
-        // threshold. Release each newly eligible height once.
-        for age in payment_age..=self.payment_age {
-            let slot = ((height + SPEND_AGE - age) % SPEND_AGE) as usize;
-            self.total -= std::mem::take(&mut self.payments[slot]);
+        // Each populated slot in the newly released interval is removed once.
+        for (slots, next, prior) in [
+            (self.rewards.as_mut_slice(), ages.reward, self.ages.reward),
+            (
+                self.payments.as_mut_slice(),
+                ages.payment,
+                self.ages.payment,
+            ),
+        ] {
+            let period = slots.len() as u64;
+            for age in next..=prior {
+                let slot = ((height + period - age) % period) as usize;
+                self.total -= std::mem::take(&mut slots[slot]);
+            }
         }
         // Even if all fees came from migration, at least this much
         // must be in payment outputs. The reward also locks the fees.
@@ -159,9 +171,9 @@ impl Immature {
             return Ok(Self::default());
         }
         self.total = required as u64;
-        self.rewards[now] = reward as u64;
+        self.rewards[(height % REWARD_AGE) as usize] = reward as u64;
         self.payments[(height % SPEND_AGE) as usize] = payments;
-        self.payment_age = payment_age;
+        self.ages = ages;
         Ok(self)
     }
 }
@@ -210,6 +222,10 @@ impl Ledger {
 }
 
 impl PoolLedger {
+    pub(super) fn opening_reward_age(&self) -> u64 {
+        REWARD_AGE - u64::from(self.closing_advance)
+    }
+
     pub(super) fn check_live(&self, height: u64, live: LiveSupply) -> Result<()> {
         let first = first_retained(height);
         let previous = previous_period(height + 1);
@@ -279,12 +295,18 @@ impl PoolLedger {
     pub(super) fn apply(&mut self, stored: &Stored) -> Result<()> {
         let master = stored.master();
         let pool = master.pool();
-        self.apply_amounts_with_age(
+        if let Some(age) = master.opening_reward_age() {
+            require(
+                age == self.opening_reward_age(),
+                "wrong opening reward lock",
+            )?;
+        }
+        self.apply_amounts_with_ages(
             master.height(),
             pool.created(),
             pool.fees(),
             pool.deductions(),
-            master.payment_age(),
+            master.spend_ages(),
         )
     }
 
@@ -313,6 +335,28 @@ impl PoolLedger {
         deductions: impl IntoIterator<Item = (u64, u64)>,
         payment_age: u64,
     ) -> Result<()> {
+        self.apply_amounts_with_ages(
+            height,
+            credit,
+            fees,
+            deductions,
+            SpendAges {
+                payment: payment_age,
+                ..SpendAges::default()
+            },
+        )
+    }
+
+    /// Replay both signed ages. The node independently verifies the
+    /// confirmations before adopting a block.
+    pub fn apply_amounts_with_ages(
+        &mut self,
+        height: u64,
+        credit: u64,
+        fees: u64,
+        deductions: impl IntoIterator<Item = (u64, u64)>,
+        ages: SpendAges,
+    ) -> Result<()> {
         require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
         let first = first_retained(height - 1);
         require(
@@ -339,7 +383,12 @@ impl PoolLedger {
                 // Replay may no longer have the old payment frames. Even
                 // then the old pool must still cover its locked subsidies.
                 require(
-                    next >= locked_subsidies(boundary, height, self.supply.reduced),
+                    next >= locked_subsidies(
+                        boundary,
+                        height,
+                        self.supply.reduced,
+                        self.opening_reward_age(),
+                    ),
                     "renewal consumes immature rewards",
                 )?;
                 moved = amount;
@@ -364,9 +413,12 @@ impl PoolLedger {
             withdrawn.checked_add(subsidy(height)) == Some(credit),
             "incorrect master pool balance",
         )?;
-        let immature = self
-            .immature
-            .advance(height, credit, moved, fees, payment_age)?;
+        let immature = self.immature.advance(height, credit, moved, fees, ages)?;
+        let closing_advance = if height.is_multiple_of(RETAIN) {
+            (REWARD_AGE - ages.reward) as u8
+        } else {
+            self.closing_advance
+        };
         supply.remaining = supply
             .remaining
             .checked_add(credit)
@@ -383,6 +435,7 @@ impl PoolLedger {
             self.wrapped = wrapped;
             self.supply = supply;
             self.immature = immature;
+            self.closing_advance = closing_advance;
             return Ok(());
         }
 
@@ -396,6 +449,7 @@ impl PoolLedger {
         next.tip = height;
         next.supply = supply;
         next.immature = immature;
+        next.closing_advance = closing_advance;
         next.cut(height, discard)?;
         *self = next;
         Ok(())
@@ -464,6 +518,7 @@ impl PoolLedger {
             },
             balances: VecDeque::new(),
             immature: Immature::default(),
+            closing_advance: 0,
         };
         for _ in first_retained(height)..=height {
             result.balances.push_back(u64::decode(input)?);

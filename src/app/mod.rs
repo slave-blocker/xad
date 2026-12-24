@@ -542,11 +542,16 @@ impl Console {
                 );
                 let chain = self.network.node(self.selected)?.ledger(strand);
                 println!(
-                    "{} confirmations including {} local   required {}   next payment age {}",
+                    "{} confirmations including {} local   payment target {}   reward target {}",
                     sides.total(),
                     sides.local,
                     xad::protocol::SPEND_AGE,
-                    chain.next_payment_age()
+                    xad::protocol::REWARD_AGE
+                );
+                let ages = chain.next_spend_ages();
+                println!(
+                    "Next minimum local ages   payments {}   rewards {}",
+                    ages.payment, ages.reward
                 );
                 for other in Strand::all().into_iter().filter(|s| *s != strand) {
                     println!(

@@ -9,7 +9,7 @@ mod vault;
 use crate::crypto::clsag::key_image;
 use crate::ledger::Ledger;
 use crate::output::{Account, Address, Opening, Payment, Role};
-use crate::protocol::{OutputId, RETAIN, expiry, linear_height, previous_period};
+use crate::protocol::{OutputId, RETAIN, SpendAges, expiry, linear_height, previous_period};
 use crate::select::has_ring_with;
 use crate::transaction::fail_stop::funding::serial::Serial;
 use crate::transaction::{self, Action, Spend, Transaction};
@@ -61,7 +61,7 @@ pub struct Balance {
 // suffice for a legal ring. Prior outputs never fill a new period's ring.
 struct AvailableRings {
     at: u64,
-    payment_age: u64,
+    ages: SpendAges,
     current: Option<u64>,
     previous: Option<u64>,
 }
@@ -78,7 +78,7 @@ impl AvailableRings {
         Self::from_index(
             chain.first_height(),
             chain.next_height(),
-            chain.next_payment_age(),
+            chain.next_spend_ages(),
             || chain.ordinary_outputs(),
         )
     }
@@ -86,21 +86,21 @@ impl AvailableRings {
     fn from_index<I: Iterator<Item = OutputId>>(
         first: u64,
         at: u64,
-        payment_age: u64,
+        ages: SpendAges,
         index: impl Fn() -> I,
     ) -> Self {
         let boundary = previous_period(at);
-        let available = |start| has_ring_with(index(), start, at, payment_age);
+        let available = |start| has_ring_with(index(), start, at, ages);
         Self {
             at,
-            payment_age,
+            ages,
             current: available(boundary).then_some(boundary),
             previous: older_period(first, at).filter(|&start| available(start)),
         }
     }
 
     fn coin(&self, id: OutputId, amount: u64) -> Result<Coin> {
-        let mature = amount > 0 && id.eligible_with(self.at, self.payment_age);
+        let mature = amount > 0 && id.eligible_with(self.at, self.ages);
         let period = Some(previous_period(id.height));
         Ok(Coin {
             id,
@@ -226,7 +226,7 @@ impl Wallet {
             let amount = coin.units(chain.next_scale())?;
             if !coin
                 .id
-                .eligible_with(chain.next_height(), chain.next_payment_age())
+                .eligible_with(chain.next_height(), chain.next_spend_ages())
                 || amount == 0
             {
                 continue;
@@ -301,6 +301,40 @@ mod tests {
     };
 
     #[test]
+    fn a_confirmed_split_reward_can_supply_the_first_ring_after_rollover() -> Result<()> {
+        let old = OutputId {
+            height: RETAIN,
+            index: 0,
+        };
+        let reward = OutputId {
+            height: RETAIN + 1,
+            index: 0,
+        };
+        let index = || {
+            let prior = (0..RING_SIZE).map(|month| OutputId {
+                height: 1 + month as u64 * BLOCKS_PER_MONTH,
+                index: 0,
+            });
+            let slots = (0..RING_SIZE as u32).map(|index| OutputId { index, ..reward });
+            prior.chain([old]).chain(slots)
+        };
+        let at = reward.height + 1;
+        let waiting = AvailableRings::from_index(1, at, SpendAges::default(), index);
+        assert!(waiting.current.is_none());
+        assert!(!waiting.coin(reward, 100)?.spendable);
+
+        let ages = SpendAges {
+            reward: 1,
+            ..SpendAges::default()
+        };
+        let ready = AvailableRings::from_index(1, at, ages, index);
+        assert!(ready.coin(reward, 100)?.spendable);
+        assert!(ready.previous.is_some());
+        assert!(!ready.coin(old, 100)?.renewable);
+        Ok(())
+    }
+
+    #[test]
     fn old_balances_are_batch_only_during_rollover() {
         let prior = (0..RING_SIZE).map(|month| OutputId {
             height: 1 + month as u64 * BLOCKS_PER_MONTH,
@@ -313,17 +347,20 @@ mod tests {
         let old_coin = prior.clone().next().unwrap();
         let new_coin = new.clone().next().unwrap();
         let index = || prior.clone().chain(new.clone());
-        let initial = AvailableRings::from_index(1, RETAIN + 1, SPEND_AGE, || prior.clone());
+        let initial =
+            AvailableRings::from_index(1, RETAIN + 1, SpendAges::default(), || prior.clone());
         let old = initial.coin(old_coin, 10).unwrap();
         assert!(old.renewable && !old.spendable);
         assert!(initial.current.is_none());
 
-        let waiting = AvailableRings::from_index(1, RETAIN + SPEND_AGE, SPEND_AGE, index);
+        let waiting =
+            AvailableRings::from_index(1, RETAIN + SPEND_AGE, SpendAges::default(), index);
         let immature = waiting.coin(new_coin, 10).unwrap();
         assert!(!immature.spendable && !immature.renewable);
         assert!(waiting.current.is_none());
 
-        let ready = AvailableRings::from_index(1, RETAIN + SPEND_AGE + 1, SPEND_AGE, index);
+        let ready =
+            AvailableRings::from_index(1, RETAIN + SPEND_AGE + 1, SpendAges::default(), index);
         let mature = ready.coin(new_coin, 10).unwrap();
         assert!(mature.spendable && !mature.renewable);
         assert!(ready.coin(old_coin, 10).unwrap().renewable);
@@ -343,7 +380,7 @@ mod tests {
                     index: 0,
                 })
             };
-            let available = AvailableRings::from_index(first, at, SPEND_AGE, index);
+            let available = AvailableRings::from_index(first, at, SpendAges::default(), index);
             let real = index().next().unwrap();
             let alias = OutputId {
                 height: other - RETAIN + 1,

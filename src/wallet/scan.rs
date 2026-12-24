@@ -14,8 +14,7 @@ use crate::block::SignedMaster;
 use crate::ledger::Ledger;
 use crate::output::{Output, Role};
 use crate::protocol::{
-    FIRST_PAYMENT_INDEX, OutputId, RETAIN, REWARD_AGE, linear_height, previous_period,
-    reward_share, subsidy,
+    FIRST_PAYMENT_INDEX, OutputId, RETAIN, REWARD_AGE, previous_period, reward_share, subsidy,
 };
 use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
@@ -173,7 +172,7 @@ impl Observations {
         }
         if let Some(at) = spent {
             let spending = chain.master(at).ok_or(Error("missing spending master"))?;
-            if !id.eligible_with(at, spending.payment_age()) {
+            if !id.eligible_with(at, spending.spend_ages()) {
                 return Ok(warning(
                     at,
                     "wallet output spent outside its eligible heights",
@@ -285,6 +284,13 @@ impl Observations {
         let mut available = u128::from(balance);
         let mut required = self.live.get(&boundary).copied().unwrap_or_default();
         let mut reward_height = boundary;
+        // A reward already released before rollover may have been spent.
+        // Only the suffix still locked in the last master is guaranteed.
+        let locked_at_boundary = chain
+            .master(boundary)
+            .ok_or(Error("missing final reward"))?
+            .spend_ages()
+            .reward;
         let current = previous_period(chain.height());
         for master in chain
             .masters()
@@ -292,7 +298,8 @@ impl Observations {
             .take_while(|m| previous_period(m.height()) == current)
         {
             let height = master.height();
-            while linear_height(reward_height, height) > height.saturating_sub(REWARD_AGE) {
+            let locked = locked_at_boundary.min(REWARD_AGE.saturating_sub(height - current));
+            while reward_height > boundary - locked {
                 let reward = chain.master(reward_height).ok_or(Error("missing reward"))?;
                 let total = DecimalScale::at_height(reward_height).reward_at(
                     reward.reward(),
@@ -357,9 +364,11 @@ impl Period {
         }
     }
 
-    fn advance_rewards(&mut self, height: u64, reward: u64, outputs: usize, mined: u128) {
-        if self.rewards.len() == REWARD_AGE as usize {
-            let (total, count, own) = self.rewards.pop_front().expect("full reward window");
+    fn advance_rewards(&mut self, height: u64, age: u64, reward: u64, outputs: usize, mined: u128) {
+        // One ticket can release multiple past masters. Remove each once,
+        // including every share of a split coinbase in the funding bounds.
+        while self.rewards.len() >= age as usize {
+            let (total, count, own) = self.rewards.pop_front().expect("nonempty reward window");
             self.locked -= u128::from(total);
             self.own_locked -= own;
             for slot in 0..count as u32 {
@@ -378,6 +387,7 @@ impl Period {
         let credit = master.pool().created();
         self.advance_rewards(
             height,
+            master.spend_ages().reward,
             master.reward(),
             master.reward_outputs(),
             change.mined,
@@ -444,6 +454,54 @@ mod tests {
     }
 
     #[test]
+    fn early_reward_releases_count_each_slot_once() -> Result<()> {
+        let mut period = Period::default();
+        let first = HISTORY_LIMIT + 1;
+        let share = TAIL_SUBSIDY / coinbase_outputs(0) as u64;
+        for i in 0..2 {
+            period.advance_rewards(
+                first + i,
+                REWARD_AGE,
+                TAIL_SUBSIDY,
+                coinbase_outputs(0),
+                share.into(),
+            );
+        }
+        assert_eq!(period.locked, 2 * u128::from(TAIL_SUBSIDY));
+        assert_eq!(period.own_locked, 2 * u128::from(share));
+
+        // Both prior rewards mature. The new coinbase splits 6,007 atoms
+        // into one share of 547 and ten shares of 546.
+        let activity = maturity::Activity {
+            inputs: 3,
+            payments: 3,
+            outputs: 5,
+            moved: 0,
+            fees: 7,
+        };
+        period.advance_rewards(first + 2, 1, TAIL_SUBSIDY + 7, coinbase_outputs(5), 547);
+        assert_eq!(period.locked, 6007);
+        assert_eq!(period.own_locked, 547);
+        let limits = period.payment_limits(SPEND_AGE, 3 * TAIL_SUBSIDY, activity)?;
+        assert_eq!(limits.batch, 3 * share - 7);
+        assert_eq!(limits.output, share);
+
+        // No subsequent release can add the 547-atom share twice.
+        for age in 1..=REWARD_AGE {
+            period.advance_rewards(first + 2 + age, age, TAIL_SUBSIDY, coinbase_outputs(0), 0);
+            assert_eq!(period.locked, u128::from(age * TAIL_SUBSIDY));
+            assert_eq!(period.own_locked, 0);
+            let limits = period.payment_limits(
+                age.min(SPEND_AGE),
+                (3 + age) * TAIL_SUBSIDY,
+                maturity::Activity::default(),
+            )?;
+            assert_eq!(limits.window.mature_total(2), 547 + 546);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quiet_period_unlocks_exact_individual_reward_amounts() -> Result<()> {
         let mut period = Period::default();
         for offset in 0..=2 * REWARD_AGE {
@@ -461,7 +519,13 @@ mod tests {
                 activity.outputs = 1;
             }
             let reward = TAIL_SUBSIDY + activity.fees as u64;
-            period.advance_rewards(height, reward, coinbase_outputs(activity.outputs), 0);
+            period.advance_rewards(
+                height,
+                REWARD_AGE,
+                reward,
+                coinbase_outputs(activity.outputs),
+                0,
+            );
             let credit = (offset + 1) * TAIL_SUBSIDY;
             let limits = period.payment_limits(SPEND_AGE, credit, activity)?;
             if offset == REWARD_AGE {

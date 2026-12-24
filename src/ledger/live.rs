@@ -6,8 +6,8 @@ use crate::amount::{CAPACITY, RESERVE, RETAINED_LIMIT, Ratio};
 use crate::block::SignedMaster;
 use crate::pool::MasterPool;
 use crate::protocol::{
-    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, REWARD_AGE, Strand,
-    first_retained, linear_height, next_height, previous_period, subsidy,
+    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, REWARD_AGE, SpendAges,
+    Strand, first_retained, linear_height, next_height, previous_period, subsidy,
 };
 use crate::transaction::{BATCH_SIZE, RENEWAL_FEE};
 use crate::{Error, Result, require};
@@ -46,8 +46,17 @@ pub(super) fn maximum_reduction(height: u64) -> u64 {
 // The old headers may be gone. For any fixed split, adding fees can only
 // increase each slot's value. Minimize over all permitted zero-fee splits
 // after rounding each slot separately. The retained trail uses actual slots.
-pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64) -> u64 {
-    let count = REWARD_AGE.saturating_sub(height - boundary);
+pub(super) fn locked_subsidies(
+    boundary: u64,
+    height: u64,
+    reduction: u64,
+    closing_age: u64,
+) -> u64 {
+    // At most the suffix still locked at the seal can remain locked.
+    // Older rewards may have been spent before the boundary.
+    let count = REWARD_AGE
+        .saturating_sub(height - boundary)
+        .min(closing_age);
     if count == 0 {
         return 0;
     }
@@ -68,7 +77,7 @@ pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64) -> u6
 
 impl LiveSupply {
     /// Integer audit of the specified complete window. The caller separately
-    /// verifies signatures, confirmations for each signed payment age, the
+    /// verifies signatures, confirmations for both signed ages, the
     /// parent chain and the origin of old credits.
     pub fn from_masters<'a>(
         strand: Strand,
@@ -78,12 +87,20 @@ impl LiveSupply {
         let mut window = Window::new(tip)?;
         for master in masters {
             require(master.strand() == strand, "wrong supply strand")?;
+            if let Some(age) = master.opening_reward_age() {
+                if window.seen == 0 && master.height() > 1 {
+                    // When old headers are gone, the first signed statement
+                    // carries their last lock. Replay checks it against the seal.
+                    window.closing_age = age;
+                }
+                require(age == window.closing_age, "wrong opening reward lock")?;
+            }
             window.push(
                 master.height(),
                 master.reward(),
                 master.pool(),
                 master.renewal_batches(),
-                master.payment_age(),
+                master.spend_ages(),
             )?;
         }
         window.finish()
@@ -133,6 +150,7 @@ struct Window {
     length: u64,
     live: LiveSupply,
     immature: Immature,
+    closing_age: u64,
 }
 
 impl Window {
@@ -145,6 +163,7 @@ impl Window {
             seen: 0,
             length: tip - opening,
             immature: Immature::default(),
+            closing_age: REWARD_AGE,
             live: LiveSupply::default(),
         })
     }
@@ -158,14 +177,22 @@ impl Window {
             } else {
                 RETAINED_LIMIT
             };
-            let locked = locked_subsidies(boundary, height, maximum_reduction(boundary));
+            let locked = locked_subsidies(
+                boundary,
+                height,
+                maximum_reduction(boundary),
+                self.closing_age,
+            );
             require(
                 add(live.imported, locked)? <= limit,
                 "impossible opening balance",
             )?;
             // A smaller opening could not have undergone a reduction, so
             // it would still owe every locked subsidy at full value.
-            let full = add(live.imported, locked_subsidies(boundary, height, 0))?;
+            let full = add(
+                live.imported,
+                locked_subsidies(boundary, height, 0, self.closing_age),
+            )?;
             live.required_opening = live.required_opening.max(full.min(limit));
         } else {
             live.previous = live
@@ -173,7 +200,8 @@ impl Window {
                 .checked_sub(moved)
                 .ok_or(Error("excess internal renewal"))?;
             require(
-                live.previous >= locked_subsidies(boundary, height, live.reduction),
+                live.previous
+                    >= locked_subsidies(boundary, height, live.reduction, self.closing_age),
                 "renewal consumes immature rewards",
             )?;
         }
@@ -186,7 +214,7 @@ impl Window {
         reward: u64,
         pool: &MasterPool,
         batches: usize,
-        payment_age: u64,
+        ages: SpendAges,
     ) -> Result<()> {
         require(
             self.seen < self.length && (1..=MAX_HEIGHT).contains(&height),
@@ -227,7 +255,7 @@ impl Window {
             moved,
             pool.fees(),
             batches as u64,
-            payment_age,
+            ages.youngest(),
         )?;
         if moved != 0 {
             self.renew(boundary, height, moved)?;
@@ -242,15 +270,16 @@ impl Window {
         live.subsidies = add(live.subsidies, issued)?;
         live.current = add(withdrawn, issued)?;
         require(pool.created() == live.current, "incorrect live credit")?;
-        self.immature =
-            self.immature
-                .advance(height, live.current, moved, pool.fees(), payment_age)?;
+        self.immature = self
+            .immature
+            .advance(height, live.current, moved, pool.fees(), ages)?;
         if height.is_multiple_of(RETAIN) {
             // Only the newly completed period survives. At N there has
             // been no cut yet, and the first period fits without reduction.
             if height >= HISTORY_LIMIT {
                 live.reduction = live.current.saturating_sub(RETAINED_LIMIT);
             }
+            self.closing_age = ages.reward;
             live.previous = live.current - live.reduction;
             live.current = 0;
         }
@@ -285,7 +314,7 @@ fn check_batches(
     moved: u64,
     fees: u64,
     batches: u64,
-    payment_age: u64,
+    youngest_age: u64,
 ) -> Result<()> {
     // The seal requires a positive total after the fixed fee of each batch.
     let batch_fees = batches * BATCH_FEES;
@@ -295,7 +324,7 @@ fn check_batches(
     )?;
     // Until the first current-period output can mature, only the fixed
     // batch fees are possible. Even age one excludes same-master spending.
-    if boundary != 0 && height - boundary <= payment_age {
+    if boundary != 0 && height - boundary <= youngest_age {
         require(fees == batch_fees, "unfunded rollover fees")?;
     }
     Ok(())

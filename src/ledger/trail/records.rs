@@ -140,7 +140,7 @@ impl<'a> Payment<'a> {
 pub(super) struct Frame {
     pub height: u64,
     pub reward: u64,
-    pub payment_age: u64,
+    pub ages: crate::protocol::SpendAges,
     pub bodies: Bodies,
     pub groups: Vec<Group>,
     pub debit: super::Spend,
@@ -149,7 +149,7 @@ pub(super) struct Frame {
 impl Frame {
     pub fn pending<'a>(
         height: u64,
-        payment_age: u64,
+        ages: crate::protocol::SpendAges,
         txs: impl IntoIterator<Item = &'a Transaction>,
     ) -> Result<Self> {
         let mut end = FIRST_PAYMENT_INDEX;
@@ -171,7 +171,7 @@ impl Frame {
         }
         Ok(Self {
             height,
-            payment_age,
+            ages,
             reward,
             bodies: Bodies::Local(entries.into()),
             groups,
@@ -219,7 +219,7 @@ impl Frame {
         let frame = Self {
             height: master.height(),
             reward: master.reward(),
-            payment_age: master.payment_age(),
+            ages: master.spend_ages(),
             bodies,
             groups,
             debit: super::Spend::default(),

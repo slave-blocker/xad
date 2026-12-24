@@ -5,20 +5,20 @@ use crate::block::SignedMaster;
 use crate::ledger::{FundingPayment, Ledger};
 use crate::protocol::{
     BOOTSTRAP_HEIGHTS, BOOTSTRAP_OUTPUTS, FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN,
-    REWARD_AGE, previous_period,
+    previous_period,
 };
 use crate::transaction::MAX_INPUTS;
 
-// Until the first ordinary payment can mature, every input is a bootstrap
-// reward. Even in a compact master every other transaction needs one input.
+// While both release cutoffs are inside bootstrap, all sources are equal
+// reward shares. Every other transaction must consume at least one.
 fn early_limits(
-    height: u64,
+    mature_rewards: u64,
     inputs: usize,
     payments: usize,
     period: &mut Period,
 ) -> Option<(u128, u64)> {
     period.bootstrap_inputs += inputs;
-    let mature = height.saturating_sub(REWARD_AGE) as usize * BOOTSTRAP_OUTPUTS;
+    let mature = mature_rewards as usize * BOOTSTRAP_OUTPUTS;
     if period.bootstrap_inputs > mature {
         return None;
     }
@@ -52,6 +52,21 @@ impl Period {
 }
 
 #[test]
+fn newly_mature_bootstrap_masters_contribute_all_their_slots_once() {
+    let mut period = Period::default();
+    period.unseen.push(u64::MAX);
+    let slots = BOOTSTRAP_OUTPUTS;
+    assert!(early_limits(1, slots, slots, &mut period).is_some());
+    period.unseen.push(u64::MAX);
+    let limits = early_limits(3, 2 * slots, 2 * slots, &mut period);
+    assert_eq!(
+        limits,
+        Some(((2 * slots) as u128 * u128::from(MINER_SHARE), MINER_SHARE))
+    );
+    assert!(early_limits(3, 1, 1, &mut period).is_none());
+}
+
+#[test]
 fn newly_mature_other_receipts_leave_the_required_reserve() {
     let mut period = Period::default();
     for (offset, age, room, minimum) in [
@@ -76,8 +91,9 @@ impl Observations {
     ) -> Option<ScanWarning> {
         let height = master.height();
         let fees = master.pool().fees();
-        let age = master.payment_age();
-        let early = height.saturating_sub(age) <= REWARD_AGE;
+        let ages = master.spend_ages();
+        let age = ages.payment;
+        let early = height.saturating_sub(ages.youngest()) <= BOOTSTRAP_HEIGHTS;
         let moved = migration(master);
         if !early && change.payment_receipts == 0 && fees == 0 && moved == 0 {
             return period.reserve_unseen(height, age, 0);
@@ -93,7 +109,7 @@ impl Observations {
         let mut receipts = self.receipts.range(first..=last).peekable();
         if early {
             let Some((total, largest)) = early_limits(
-                height,
+                height.saturating_sub(ages.reward),
                 master.images().count(),
                 master.payment_count(),
                 period,

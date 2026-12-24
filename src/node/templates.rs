@@ -167,11 +167,11 @@ impl Pool {
         &self,
         chain: &Ledger,
         proof_bytes: usize,
-        payment_age: u64,
+        ages: crate::protocol::SpendAges,
     ) -> (Packing, BTreeSet<Hash>) {
         let mut selected =
             Packing::for_chain(chain, chain.weight_limit().saturating_sub(proof_bytes));
-        selected.payment_age = payment_age;
+        selected.ages = ages;
         let mut ids = BTreeSet::new();
         for id in &self.agreement.ordered {
             if let Some(p) = self.entries.get(id)
@@ -231,7 +231,7 @@ impl Node {
         let (_, ids) = pool.reserved(
             self.ledger(strand),
             0,
-            self.ledger(strand).next_payment_age(),
+            self.ledger(strand).next_spend_ages(),
         );
         (pool.agreement.round, pool.agreement.voters, ids.len())
     }
@@ -249,7 +249,7 @@ impl Node {
         let (_, mut required) = pool.reserved(
             chain,
             block.master().extra_bytes(),
-            block.master().payment_age(),
+            block.master().spend_ages(),
         );
         for tx in block.transactions() {
             required.remove(&tx.id());

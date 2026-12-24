@@ -462,7 +462,7 @@ pub(crate) fn pay(
         &chain.decoys(),
         &real,
         chain.next_height(),
-        chain.next_payment_age(),
+        chain.next_spend_ages(),
         rng,
     )?;
     let mut outputs = Vec::new();

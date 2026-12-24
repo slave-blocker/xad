@@ -103,7 +103,45 @@ pub(crate) fn advance(from: u64, count: u64) -> Option<u64> {
 pub const SPEND_AGE: u64 = 10;
 /// Blocks reserved for each of the claim and refund windows on a strand.
 pub(crate) const SWAP_MARGIN: u64 = 2 * SPEND_AGE;
+/// Each distinct confirming master contributes one, on any strand.
 pub const REWARD_AGE: u64 = 60;
+
+/// Minimum local distances permitted by a ticket's confirmed ancestry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpendAges {
+    pub payment: u64,
+    pub reward: u64,
+}
+
+impl Default for SpendAges {
+    fn default() -> Self {
+        Self {
+            payment: SPEND_AGE,
+            reward: REWARD_AGE,
+        }
+    }
+}
+
+impl SpendAges {
+    pub(crate) fn valid(self) -> bool {
+        (1..=SPEND_AGE).contains(&self.payment) && (1..=REWARD_AGE).contains(&self.reward)
+    }
+
+    pub(crate) fn later(self, distance: u64) -> Self {
+        Self {
+            payment: (self.payment + distance).min(SPEND_AGE),
+            reward: (self.reward + distance).min(REWARD_AGE),
+        }
+    }
+
+    pub(crate) fn stricter_than(self, other: Self) -> bool {
+        self.payment > other.payment || self.reward > other.reward
+    }
+
+    pub(crate) fn youngest(self) -> u64 {
+        self.payment.min(self.reward)
+    }
+}
 pub const MIN_BLOCK_OUTPUTS: usize = 16;
 // Before the first subsidy matures, the coinbase supplies all outputs.
 pub const BOOTSTRAP_HEIGHTS: u64 = REWARD_AGE;
@@ -285,19 +323,23 @@ impl OutputId {
     }
 
     pub fn eligible(self, at: u64) -> bool {
-        self.eligible_with(at, SPEND_AGE)
+        self.eligible_with(at, SpendAges::default())
     }
 
-    pub(crate) fn eligible_with(self, at: u64, payment_age: u64) -> bool {
-        if !(1..=SPEND_AGE).contains(&payment_age) {
+    pub(crate) fn eligible_with(self, at: u64, ages: SpendAges) -> bool {
+        if !ages.valid() {
             return false;
         }
-        let age = if self.index < FIRST_PAYMENT_INDEX {
-            REWARD_AGE
-        } else if previous_period(self.height) == previous_period(at) {
-            payment_age
+        // Earlier periods still require local maturity for batch inputs.
+        let ages = if previous_period(self.height) == previous_period(at) {
+            ages
         } else {
-            SPEND_AGE
+            SpendAges::default()
+        };
+        let age = if self.index < FIRST_PAYMENT_INDEX {
+            ages.reward
+        } else {
+            ages.payment
         };
         let h = linear_height(self.height, at);
         at <= MAX_HEIGHT && h >= first_retained(at.saturating_sub(1)) && at.saturating_sub(h) >= age
@@ -334,12 +376,12 @@ pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
 /// A ring belongs to its source period. At rollover old rings keep their
 /// monthly rule while the new period starts its own decoy population.
 pub fn validate_references(ids: &References, at: u64) -> Result<()> {
-    validate_references_with(ids, at, SPEND_AGE)
+    validate_references_with(ids, at, SpendAges::default())
 }
 
-pub(crate) fn validate_references_with(ids: &References, at: u64, payment_age: u64) -> Result<()> {
+pub(crate) fn validate_references_with(ids: &References, at: u64, ages: SpendAges) -> Result<()> {
     require(
-        ids.iter().all(|id| id.eligible_with(at, payment_age)),
+        ids.iter().all(|id| id.eligible_with(at, ages)),
         "expired or immature ring member",
     )?;
     let start = previous_period(ids[0].height);
@@ -366,20 +408,20 @@ pub(crate) fn validate_transaction_rings<'a>(
     rings: impl IntoIterator<Item = &'a References>,
     at: u64,
 ) -> Result<()> {
-    validate_rings_with(rings, at, SPEND_AGE)
+    validate_rings_with(rings, at, SpendAges::default())
 }
 
 pub(crate) fn validate_rings_with<'a>(
     rings: impl IntoIterator<Item = &'a References>,
     at: u64,
-    payment_age: u64,
+    ages: SpendAges,
 ) -> Result<()> {
     let mut rings = rings.into_iter();
     let first = rings.next().ok_or(Error("missing input ring"))?;
-    validate_references_with(first, at, payment_age)?;
+    validate_references_with(first, at, ages)?;
     let start = previous_period(first[0].height);
     for ring in rings {
-        validate_references_with(ring, at, payment_age)?;
+        validate_references_with(ring, at, ages)?;
         require(
             previous_period(ring[0].height) == start,
             "transaction crosses expiry periods",

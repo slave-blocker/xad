@@ -1,9 +1,10 @@
-# Payment maturity from ten confirmations
+# Payment and miner reward confirmations
 
 ## Rule
 
-For a payment created in master F, the first confirmation is F itself.
-A spending ticket needs nine more distinct masters that depend on F.
+For an output created in master F, the first confirmation is F itself.
+A spending ticket needs nine more distinct masters that depend on F for
+a payment, or 59 more for a miner reward, including all its split slots.
 Each may be a later master on F's strand or a master on any other strand
 that references F directly or through other masters. Each counts once,
 regardless of difficulty or how many paths reach it.
@@ -15,34 +16,39 @@ a different strand that has no dependency on F also contributes zero.
 
 For example, F plus four later local masters and five side confirmations
 make ten. F plus eight other masters make nine, even at high difficulty.
-With local confirmations alone, a payment in master 1 is eligible in
-master 11. The count guarantees neither a fixed time in seconds nor a
+With local confirmations alone, a payment in the first master after
+rollover is eligible in the eleventh master and the reward in the 61st.
+With 59 side confirmations both can qualify in the second master.
+The count guarantees neither a fixed time in seconds nor a
 specific probability of surviving a reorganization.
 
 ## Enforcing the rule
 
-The [signed master](../block.rs) carries a minimum payment age `a` between
-1 and 10. The high four bits of the final allocation byte encode `10 − a`.
-The low four bits continue to encode reward slots. The encoding is
-unchanged. A block that used the earlier difficulty-weighted rule to
-release a payment with fewer than ten confirmations is now invalid.
+The [signed master](../block.rs) commits to two minimum local ages.
+The high four bits of the final allocation byte encode `10 − payment age`.
+The low four bits continue to encode reward slots. The coinbase has no
+payments, so its previously zero payment count byte encodes
+`60 − reward age`. The two fields add no bytes. A zero advance preserves
+the original local lock. Difficulty cannot shorten either lock.
 
-At local height h, the newest eligible payment height is `h − a`.
-The first height in a period uses age ten. Each subsequent height inherits
-`min(10, previous age + 1)`. The newest eligible height therefore cannot
-move backwards. A miner can advance it to a younger payment height
-in the current period after checking that every newly released payment
-height has ten confirmations. Empty heights require no proof.
+At local height h, an age a allows current-period sources through `h − a`.
+For each class the first height in a period uses the full target, 10 or
+60. Subsequent heights inherit `min(target, previous age + 1)` so that
+the cutoff cannot move backwards. A miner may advance the cutoff when
+all newly released sources reach the target. The minimum age is one.
+At the first master after rollover the reward byte instead carries the
+preceding period's closing reward age for [pool accounting](../ledger/LIVE_SUPPLY.md).
+The effective new-period reward age there remains 60.
 
 All 16 input ring members follow the same eligibility check. This covers
-payments made from renewal receipts, change and swap settlements. The
-60-height reward lock, swap deadlines, expiry and the ten-height minimum
-for old-period batch inputs remain in force. A payment must also have
-sufficient eligible decoys.
+payments made from renewal receipts, change and swap settlements. Only
+the first 60 heights after genesis prohibit payments during bootstrap.
+Prior-period batch inputs require 10 local confirmations for payments
+and 60 for miner rewards. Swap deadlines and expiry remain unchanged.
 
 The wallet and relay use the local tips as a preview. The command
 `sides STRAND HEIGHT` reports the total including local confirmations,
-the required ten and the minimum payment age for the next local master.
+both targets and both minimum local ages for the next local master.
 A miner filters pending payments again against the actual ticket.
 A fork that removes confirmations before inclusion can make a pending
 payment unavailable. An accepted spend commits to its confirming ancestors.
@@ -63,7 +69,10 @@ prefix that reaches the output's master. Count the masters from there
 through the end of the prefix. The eight strands are disjoint, so adding
 these counts includes each qualifying master exactly once.
 
-At most nine younger local heights need checking. Each strand contains
+Every master has a coinbase. Binary search finds the youngest qualifying
+reward among the preceding 59 masters because confirming any master also
+confirms its predecessors. Payments can be sparse, so the node inspects
+at most nine younger local heights for them. Each strand contains
 at most 691,200 masters during a transition. The index stores eight
 32-bit ranks per master. That is 32 bytes of fields per master, up to
 168.75 MiB across eight full windows before spare vector capacity,
@@ -94,9 +103,12 @@ strand progress. It does not provide a trustless proof of discarded history.
 ## Local checks
 
 The [node tests](maturity/tests.rs) use a simulated ticket digest with
-real signed masters and transactions. They cover the ten-confirmation
-threshold, stale tickets, overlapping paths, side forks, partial and
-complete histories, pruning and local snapshot restoration. The
+real signed masters and transactions. They cover confirmation thresholds,
+stale tickets, overlapping paths, side forks, partial and complete
+histories, pruning and local snapshot restoration. The rollover test
+spends the first split reward in the second local master with 59 side
+confirmations and no renewal batch. The [wallet checks](../wallet/scan.rs)
+exercise the release of several split rewards at once. The
 [signed batch test](../transaction/renewal/tests.rs) starts at a sparse
 synthetic boundary, prunes a 64-member renewal and attempts a payment
 from that receipt in the following local master.

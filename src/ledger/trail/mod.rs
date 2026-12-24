@@ -117,7 +117,7 @@ impl Trail {
     }
 
     fn check_frame(&self, frame: Frame, pools: &super::PoolLedger) -> Result<Changes> {
-        let pool = self.spend_pool(frame.height, frame.payment_age, pools)?;
+        let pool = self.spend_pool(frame.height, frame.ages, pools)?;
         let changes = self.stage(frame, pools.scale(pool.next_height), &BTreeMap::new())?;
         pool.check(changes.frame.debit)?;
         Ok(changes)
@@ -329,15 +329,15 @@ impl Ledger {
         &self,
         txs: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
     ) -> Result<()> {
-        self.check_trail_with_age(txs, self.next_payment_age())
+        self.check_trail_with_ages(txs, self.next_spend_ages())
     }
 
-    pub(crate) fn check_trail_with_age<'a>(
+    pub(crate) fn check_trail_with_ages<'a>(
         &self,
         txs: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
-        payment_age: u64,
+        ages: crate::protocol::SpendAges,
     ) -> Result<()> {
-        let frame = Frame::pending(self.next_height(), payment_age, txs)?;
+        let frame = Frame::pending(self.next_height(), ages, txs)?;
         self.trail.check_frame(frame, &self.pools).map(|_| ())
     }
 
@@ -377,7 +377,7 @@ impl Ledger {
                 .stage_observed(frame, scale, held, receipts)
                 .map_err(|e| (height, e))?;
             trail
-                .spend_pool(height, block.master().payment_age(), &pools)
+                .spend_pool(height, block.master().spend_ages(), &pools)
                 .and_then(|pool| pool.check(changes.frame.debit))
                 .map_err(|e| (height, e))?;
             pools.apply(block).map_err(|e| (height, e))?;

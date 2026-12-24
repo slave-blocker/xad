@@ -77,7 +77,7 @@ impl History {
         for chain in &history.chains {
             for master in chain.masters() {
                 require(history.ready(master), "unknown ticket side reference")?;
-                if let Err(error) = history.check_payment_age(master) {
+                if let Err(error) = history.check_spend_ages(master) {
                     // The separate, locally produced side digest also binds
                     // past releases whose confirmations have been discarded.
                     if error != TOO_FEW_CONFIRMATIONS
@@ -134,7 +134,7 @@ impl History {
 
     pub(crate) fn check_ticket_confirmations(&self, master: &SignedMaster) -> Result<()> {
         require(self.ready(master), "unknown ticket side reference")?;
-        self.check_payment_age(master)
+        self.check_spend_ages(master)
     }
 
     fn ready(&self, master: &SignedMaster) -> bool {
@@ -170,8 +170,8 @@ impl History {
         let original_len = bytes.len();
         for chain in &self.chains {
             for master in chain.masters() {
-                if master.payment_age() < crate::protocol::SPEND_AGE
-                    && self.check_payment_age(master) == Err(TOO_FEW_CONFIRMATIONS)
+                if master.spend_ages() != crate::protocol::SpendAges::default()
+                    && self.check_spend_ages(master) == Err(TOO_FEW_CONFIRMATIONS)
                 {
                     bytes.extend_from_slice(&master.raw_id());
                 }
@@ -220,7 +220,7 @@ impl History {
             && height.is_multiple_of(RETAIN)
             && self.ledger(strand).masters().len() >= RETAIN as usize;
         let floors = cut.then(|| self.floors_after_cut(strand));
-        self.check_payment_age(block.master())?;
+        self.check_spend_ages(block.master())?;
         let prefix = self
             .index
             .next(self, block.master())

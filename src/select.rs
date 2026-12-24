@@ -1,7 +1,7 @@
 //! Wallet-only ring selection. A local node supplies the strand's ordered
 //! output index. Never disclose the real input to a remote sampler.
 use crate::protocol::{
-    OutputId, REWARD_AGE, References, SPEND_AGE, TARGET_SECONDS, linear_height, monthly_rings,
+    OutputId, REWARD_AGE, References, SpendAges, TARGET_SECONDS, linear_height, monthly_rings,
     previous_period,
 };
 use crate::{Error, RING_SIZE, Result, require};
@@ -14,19 +14,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// locks. Count only candidates in the requested period.
 #[cfg(test)]
 pub fn has_ring(index: impl Iterator<Item = OutputId>, start: u64, at: u64) -> bool {
-    has_ring_with(index, start, at, SPEND_AGE)
+    has_ring_with(index, start, at, SpendAges::default())
 }
 
 pub(crate) fn has_ring_with(
     index: impl Iterator<Item = OutputId>,
     start: u64,
     at: u64,
-    payment_age: u64,
+    locks: SpendAges,
 ) -> bool {
     let monthly = monthly_rings(start, at);
     let mut months = BTreeSet::new();
     index
-        .filter(|id| previous_period(id.height) == start && id.eligible_with(at, payment_age))
+        .filter(|id| previous_period(id.height) == start && id.eligible_with(at, locks))
         .filter(|id| !monthly || months.insert(id.month()))
         .nth(RING_SIZE - 1)
         .is_some()
@@ -38,16 +38,16 @@ struct GammaPicker {
     cumulative: Vec<usize>,
     mean_seconds: f64,
     ages: Gamma<f64>,
-    payment_age: u64,
+    locks: SpendAges,
 }
 
 impl GammaPicker {
-    fn new(index: &[OutputId], boundary: u64, at: u64, payment_age: u64) -> Result<Self> {
+    fn new(index: &[OutputId], boundary: u64, at: u64, locks: SpendAges) -> Result<Self> {
         // Use relative heights so a new period needs the same space as
         // the first one, even after many cuts. Index starts at this period.
         let age = at.saturating_sub(boundary);
         require(
-            age > payment_age && !monthly_rings(boundary, at),
+            age > locks.youngest() && !monthly_rings(boundary, at),
             "outside startup",
         )?;
         let tip = at - 1;
@@ -55,8 +55,11 @@ impl GammaPicker {
         let start = index.partition_point(|id| id.height <= tip - blocks);
         let recent = index.len() - start;
         require(recent != 0, "empty recent distribution")?;
-        let mut cumulative = vec![0; (age - payment_age) as usize];
-        for id in index.iter().take_while(|id| id.height <= at - payment_age) {
+        let mut cumulative = vec![0; (age - locks.youngest()) as usize];
+        for id in index
+            .iter()
+            .take_while(|id| id.height <= at - locks.youngest())
+        {
             cumulative[(id.height - boundary - 1) as usize] += 1;
         }
         let mut total = 0;
@@ -67,7 +70,7 @@ impl GammaPicker {
         require(total >= RING_SIZE, "not enough outputs")?;
         Ok(Self {
             cumulative,
-            payment_age,
+            locks,
             mean_seconds: (TARGET_SECONDS * blocks) as f64 / recent as f64,
             ages: Gamma::new(19.28, 1.0 / 1.61).expect("positive gamma parameters"),
         })
@@ -79,7 +82,7 @@ impl GammaPicker {
 
     fn pick(&self, rng: &mut impl CryptoRngCore) -> Option<usize> {
         let age = self.ages.sample(rng).exp();
-        let lock = (self.payment_age * TARGET_SECONDS) as f64;
+        let lock = (self.locks.youngest() * TARGET_SECONDS) as f64;
         let seconds = if age > lock {
             age - lock
         } else {
@@ -108,13 +111,13 @@ fn bootstrap(
 ) -> Result<Vec<OutputId>> {
     // wallet2 enumerates a small population. For larger sets, preserve its
     // private pick order. A local index lets us stop at the 15th usable pick.
-    let payment_age = picker.payment_age;
-    let wanted = RING_SIZE * 3 / 2 + 1 + (REWARD_AGE - payment_age) as usize;
+    let locks = picker.locks;
+    let wanted = RING_SIZE * 3 / 2 + 1 + (REWARD_AGE - locks.youngest()) as usize;
     // Count mature entries, not the many recent, locked miner outputs.
     let mut early: Vec<_> = index[..picker.count()]
         .iter()
         .copied()
-        .filter(|&id| id != real && id.eligible_with(at, payment_age))
+        .filter(|&id| id != real && id.eligible_with(at, locks))
         .take(wanted)
         .collect();
     if early.len() < wanted {
@@ -129,7 +132,7 @@ fn bootstrap(
             continue;
         };
         let id = index[position];
-        if seen.insert(id) && id.eligible_with(at, payment_age) {
+        if seen.insert(id) && id.eligible_with(at, locks) {
             available.push(id);
         }
         if available.len() == RING_SIZE - 1 {
@@ -194,20 +197,17 @@ pub fn rings(
     at: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Vec<References>> {
-    rings_with(index, inputs, at, SPEND_AGE, rng)
+    rings_with(index, inputs, at, SpendAges::default(), rng)
 }
 
 pub(crate) fn rings_with(
     index: &[OutputId],
     inputs: &[OutputId],
     at: u64,
-    payment_age: u64,
+    locks: SpendAges,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Vec<References>> {
-    require(
-        (1..=SPEND_AGE).contains(&payment_age),
-        "invalid payment age",
-    )?;
+    require(locks.valid(), "invalid spend ages")?;
     let first = *inputs.first().ok_or(Error("missing input"))?;
     let oldest = index.first().ok_or(Error("empty output index"))?;
     let old_period = previous_period(oldest.height);
@@ -242,16 +242,16 @@ pub(crate) fn rings_with(
     require(
         inputs
             .iter()
-            .all(|id| index.binary_search(id).is_ok() && id.eligible_with(at, payment_age)),
+            .all(|id| index.binary_search(id).is_ok() && id.eligible_with(at, locks)),
         "input unavailable in the selected expiry period",
     )?;
     let gamma = (!monthly_rings(boundary, at))
-        .then(|| GammaPicker::new(index, boundary, at, payment_age))
+        .then(|| GammaPicker::new(index, boundary, at, locks))
         .transpose()?;
     let mut months = BTreeMap::<u64, Vec<OutputId>>::new();
     if gamma.is_none() {
         for &id in index {
-            if id.eligible_with(at, payment_age) {
+            if id.eligible_with(at, locks) {
                 months.entry(id.month()).or_default().push(id);
             }
         }
@@ -268,7 +268,7 @@ pub(crate) fn rings_with(
             let ring = ids
                 .try_into()
                 .map_err(|_| Error("not enough eligible decoys"))?;
-            crate::protocol::validate_references_with(&ring, at, payment_age)?;
+            crate::protocol::validate_references_with(&ring, at, locks)?;
             result.push(ring);
         }
         if gamma.is_none() || sane(index, &result) {
@@ -281,6 +281,7 @@ pub(crate) fn rings_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::SPEND_AGE;
     use crate::protocol::{
         BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, RETAIN,
         advance, next_height, validate_references, validate_transaction_rings,
@@ -370,7 +371,7 @@ mod tests {
             })
             .collect();
         let at = HISTORY_LIMIT + 100;
-        let picker = GammaPicker::new(&index, HISTORY_LIMIT, at, SPEND_AGE).unwrap();
+        let picker = GammaPicker::new(&index, HISTORY_LIMIT, at, SpendAges::default()).unwrap();
         assert_eq!(picker.count(), 90);
         assert_eq!(picker.cumulative.len(), 90);
         assert_eq!(picker.mean_seconds, TARGET_SECONDS as f64);

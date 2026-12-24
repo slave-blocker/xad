@@ -95,7 +95,9 @@ fn ten_equal_confirmations_release_payments_and_recheck_after_side_forks() -> Re
     let first = miner.send(node.ledger(s), buyer.address(), 500, 1)?;
     node.submit(first, 0)?;
     let tips = node.tips();
-    mine(&mut node, s, tips, 60 * 120 + 1, &miner)?;
+    let first_paid = mine(&mut node, s, tips, 60 * 120 + 1, &miner)?;
+    // Two qualifying side masters bring the third reward to 60.
+    assert_eq!(first_paid.master().spend_ages().reward, 58);
     assert_eq!(node.side_confirmations(s, 61)?.total(), 1);
     assert_eq!(node.ledger(s).next_payment_age(), SPEND_AGE);
     assert!(buyer.send(node.ledger(s), miner.address(), 499, 1).is_err());
@@ -143,7 +145,7 @@ fn ten_equal_confirmations_release_payments_and_recheck_after_side_forks() -> Re
     let id = tx.id();
     node.submit(tx, 0)?;
     let mut adversary = Packing::for_chain(node.ledger(s), node.ledger(s).weight_limit());
-    adversary.payment_age = 1;
+    adversary.ages = node.ledger(s).next_spend_ages();
     let forged = Block::assemble(
         test_solution_for(stale, s),
         62 * 120,
@@ -259,5 +261,173 @@ fn long_indirect_paths_and_overlapping_dependencies_count_once() -> Result<()> {
             expected
         );
     }
+    Ok(())
+}
+
+#[test]
+fn reward_release_requires_sixty_and_tracks_the_spending_ticket() -> Result<()> {
+    use crate::protocol::{INITIAL_SUBSIDY, REWARD_AGE, SpendAges};
+
+    let mut node = Node::new();
+    let local = Strand::new(0)?;
+    let side = Strand::new(1)?;
+    let last = Strand::new(2)?;
+    let miner = Wallet::new();
+    let owner = Wallet::new();
+    let receiver = Wallet::new();
+    // Give the owner only the last reward of the 60-block bootstrap.
+    for h in 1..=REWARD_AGE {
+        let tips = node.tips();
+        let beneficiary = if h == REWARD_AGE { &owner } else { &miner };
+        let block = mine(&mut node, local, tips, 120 * h, beneficiary)?;
+        assert_eq!(block.master().spend_ages(), SpendAges::default());
+    }
+    for i in 1..=58 {
+        let tips = node.tips();
+        let time = if i == 1 { 120 } else { 130 + (i - 2) * 120 };
+        mine(&mut node, side, tips, time, &miner)?;
+    }
+    assert_eq!(node.ledger(side).block_work(3), Some(12));
+    let stale = node.tips();
+    assert_eq!(node.side_confirmations(local, 60)?.total(), 59);
+    assert_eq!(node.ledger(local).next_spend_ages().reward, 2);
+    assert_eq!(owner.balance(node.ledger(local))?.spendable, 0);
+    assert_eq!(
+        node.ledger(local).spend_pool()?.locked_rewards,
+        INITIAL_SUBSIDY
+    );
+
+    // The final confirmation reaches the reward via the first side strand.
+    let mut indirect = stale;
+    indirect[local.index()] = Ledger::genesis(local);
+    mine(&mut node, last, indirect, 120, &miner)?;
+    assert_eq!(node.side_confirmations(local, 60)?.total(), 60);
+    let chain = node.ledger(local);
+    assert_eq!(chain.next_spend_ages().reward, 1);
+    assert_eq!(chain.next_payment_age(), SPEND_AGE);
+    assert_eq!(chain.spend_pool()?.locked_rewards, 0);
+    assert_eq!(owner.balance(chain)?.spendable, u128::from(INITIAL_SUBSIDY));
+    let tx = owner.send(chain, receiver.address(), 500, 1)?;
+    let id = tx.id();
+    let mut rolled = Node::with_history(node.history.clone());
+    rolled.submit(tx.clone(), 0)?;
+    node.submit(tx, 0)?;
+    let old = node.assemble(test_solution_for(stale, local), 61 * 120, &miner)?;
+    assert_eq!(old.master().spend_ages().reward, 2);
+    assert_eq!(old.transactions().count(), 0);
+
+    // Even an otherwise empty master cannot authorize an unearned release.
+    let mut packing = Packing::for_chain(node.ledger(local), node.ledger(local).weight_limit());
+    packing.ages.reward = 1;
+    let invalid = Block::assemble(
+        test_solution_for(stale, local),
+        61 * 120,
+        miner.address(),
+        packing,
+        &mut OsRng,
+    )?;
+    assert_eq!(
+        node.accept_with(invalid, &mut Work, 61 * 120),
+        Err(super::TOO_FEW_CONFIRMATIONS)
+    );
+
+    let mut rival = Node::new();
+    let mut branch = vec![];
+    for time in [120, 240] {
+        let tips = rival.tips();
+        branch.push(mine(&mut rival, last, tips, time, &miner)?);
+    }
+    rolled.reorganize_with(last, 0, branch.clone(), &mut Work, 8000)?;
+    assert_eq!(rolled.side_confirmations(local, 60)?.total(), 59);
+    assert_eq!(owner.balance(rolled.ledger(local))?.spendable, 0);
+    assert!(rolled.public_transaction(local, &id).is_none());
+
+    let tips = node.tips();
+    let block = mine(&mut node, local, tips, 61 * 120, &miner)?;
+    assert_eq!(block.master().spend_ages().reward, 1);
+    assert_eq!(block.transactions().count(), 1);
+    assert_eq!(receiver.balance(node.ledger(local))?.total, 500);
+    assert!(
+        node.reorganize_with(last, 0, branch, &mut Work, 8000)
+            .is_err()
+    );
+    let chain = node.ledger(local);
+    assert!(owner.scan_report(chain)?.warning.is_none());
+    assert!(receiver.scan_report(chain)?.warning.is_none());
+    assert_eq!(
+        chain
+            .replay()?
+            .verify_with(chain.replay_anchor(), 8000, &mut Work)
+            .err(),
+        Some(Error("early release requires verified side history"))
+    );
+    node.set_slave_window(local, 0)?;
+    let mut bytes = vec![];
+    let pins = node.snapshot(&mut bytes)?;
+    let restored = Node::restore_with(&mut bytes.as_slice(), &pins, &mut Work, 8000)?;
+    let chain = restored.ledger(local);
+    assert_eq!(chain.next_spend_ages().reward, 2);
+    assert_eq!(chain.spend_pool()?.locked_rewards, INITIAL_SUBSIDY + 1);
+    chain.audit_trail()?;
+    chain.audit_supply()?;
+    chain.audit_live_supply()?;
+    Ok(())
+}
+
+#[test]
+fn first_reward_after_wrap_can_fund_the_second_master_without_renewals() -> Result<()> {
+    use crate::protocol::{MAX_HEIGHT, TAIL_SUBSIDY};
+    let mut node = Node::new();
+    let local = Strand::new(0)?;
+    let side = Strand::new(1)?;
+    let miner = Wallet::new();
+    let receiver = Wallet::new();
+    *node.history.ledger_mut(local) =
+        Ledger::test_parent_at_cut(local, MAX_HEIGHT, 0, Default::default())?;
+    let tips = node.tips();
+    let mut wrong = Packing::for_chain(node.ledger(local), node.ledger(local).weight_limit());
+    wrong.opening_reward_age = 1;
+    let wrong = Block::assemble(
+        test_solution_for(tips, local),
+        120,
+        miner.address(),
+        wrong,
+        &mut OsRng,
+    )?;
+    assert_eq!(
+        node.accept_with(wrong, &mut Work, 120),
+        Err(Error("wrong opening reward lock"))
+    );
+    let first = mine(&mut node, local, tips, 120, &miner)?;
+    let h = first.height();
+    assert_eq!(first.outputs().count(), 16);
+    for i in 1..=59 {
+        let tips = node.tips();
+        mine(&mut node, side, tips, 120 * i, &miner)?;
+        if i == 58 {
+            assert_eq!(miner.balance(node.ledger(local))?.spendable, 0);
+            let mut mixed = Node::with_history(node.history.clone());
+            let tips = mixed.tips();
+            mine(&mut mixed, local, tips, 240, &receiver)?;
+            assert_eq!(mixed.ledger(local).next_spend_ages().reward, 2);
+            assert_eq!(mixed.side_confirmations(local, h)?.total(), 60);
+        }
+    }
+    let chain = node.ledger(local);
+    assert_eq!(miner.balance(chain)?.spendable, u128::from(TAIL_SUBSIDY));
+    let tx = miner.send(chain, receiver.address(), 100, 1)?;
+    assert!(tx.references().all(|id| id.height == h && id.index < 16));
+    node.submit(tx, 0)?;
+    let tips = node.tips();
+    let paid = mine(&mut node, local, tips, 240, &miner)?;
+    assert_eq!(paid.height(), h + 1);
+    assert_eq!(paid.master().payment_age(), SPEND_AGE);
+    assert_eq!(paid.master().spend_ages().reward, 1);
+    assert_eq!(paid.transactions().count(), 1);
+    assert_eq!(receiver.balance(node.ledger(local))?.total, 100);
+    assert_eq!(
+        node.ledger(local).spend_pool()?.locked_rewards,
+        TAIL_SUBSIDY + 1
+    );
     Ok(())
 }

@@ -79,7 +79,9 @@ impl Boundary {
 
     fn header(&self, out: &mut Vec<u8>) {
         self.strand.encode(out);
-        self.height.encode(out);
+        // The low 32 bits already cover every bounded height. Legacy
+        // boundaries have no early reward releases and retain identical bytes.
+        (self.height | (u64::from(self.pools.closing_advance) << 32)).encode(out);
         self.history.encode(out);
         self.pools.encode(out);
         self.raw_tip.encode(out);
@@ -141,13 +143,20 @@ impl Encode for Boundary {
 impl Decode for Boundary {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let strand = Strand::decode(input)?;
-        let height = u64::decode(input)?;
+        let position = u64::decode(input)?;
+        let advance = position >> 32;
+        require(
+            advance < crate::protocol::REWARD_AGE,
+            "invalid boundary reward lock",
+        )?;
+        let height = position & u64::from(u32::MAX);
         require(
             height > 0 && height.is_multiple_of(RETAIN) && height <= crate::protocol::MAX_HEIGHT,
             "invalid boundary height",
         )?;
         let history = History::decode(input)?;
-        let pools = PoolLedger::read(height, input)?;
+        let mut pools = PoolLedger::read(height, input)?;
+        pools.closing_advance = advance as u8;
         let raw_tip = input.array()?;
         let count = u64::decode(input)? as usize;
         require(count <= input.remaining() / 32, "invalid boundary size")?;
@@ -221,4 +230,22 @@ impl Ledger {
         let parsed = Boundary::from_bytes(&boundary.bytes())?;
         Ledger::start_replay(strand, Some(parsed.into()), seal, RETAIN as usize)
     }
+}
+
+#[test]
+fn boundary_authenticates_the_closing_reward_lock() -> Result<()> {
+    use crate::protocol::{MAX_HEIGHT, REWARD_AGE};
+    let chain = Ledger::test_parent_at_cut(Strand::new(0)?, MAX_HEIGHT, 0, BTreeMap::new())?;
+    let mut boundary = chain.pending.as_deref().unwrap().clone();
+    let original = boundary.seal();
+    boundary.pools.closing_advance = (REWARD_AGE - 2) as u8;
+    let bytes = boundary.bytes();
+    let restored = Boundary::from_bytes(&bytes)?;
+    assert_ne!(original, restored.seal());
+    assert_eq!(restored.seal(), boundary.seal());
+    assert_eq!(restored.height, MAX_HEIGHT);
+    assert_eq!(restored.pools.opening_reward_age(), 2);
+    boundary.pools.closing_advance = REWARD_AGE as u8;
+    assert!(Boundary::from_bytes(&boundary.bytes()).is_err());
+    Ok(())
 }

@@ -12,7 +12,8 @@ use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::{Address, Output};
 use crate::pool::MasterPool;
 use crate::protocol::{
-    BOOTSTRAP_HEIGHTS, MIN_BLOCK_OUTPUTS, SPEND_AGE, Strand, coinbase_outputs, reward_share,
+    BOOTSTRAP_HEIGHTS, MIN_BLOCK_OUTPUTS, REWARD_AGE, SPEND_AGE, SpendAges, Strand,
+    coinbase_outputs, previous_period, reward_share,
 };
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
 use crate::transaction::{
@@ -63,6 +64,7 @@ impl Slave {
             hash: hash(b"slave", &[&bytes]),
             payments: self.transactions.len() as u8,
             advance: 0,
+            reward_advance: 0,
             extra_rewards: match self.coinbase() {
                 Some(tx) if self.height > BOOTSTRAP_HEIGHTS => {
                     tx.outputs().len().saturating_sub(1) as u8
@@ -143,6 +145,9 @@ struct Summary {
     // High nibble of the allocation byte in the final summary. Zero
     // preserves the original ten-confirmation rule and its signed bytes.
     advance: u8,
+    // The coinbase has no payments or images. Its count byte instead
+    // encodes 60 minus the reward age, preserving legacy zero bytes.
+    reward_advance: u8,
     images: Vec<Compressed>,
 }
 
@@ -155,7 +160,7 @@ impl Summary {
 
     fn signed_payments(&self) -> Result<usize> {
         require(
-            self.extra_rewards == 0 && self.advance == 0,
+            self.extra_rewards == 0 && self.advance == 0 && self.reward_advance == 0,
             "reward count outside coinbase",
         )?;
         let groups = usize::from(self.payments);
@@ -174,7 +179,12 @@ impl Summary {
 impl Encode for Summary {
     fn encode(&self, out: &mut Vec<u8>) {
         self.hash.encode(out);
-        self.payments.encode(out);
+        (if self.images.is_empty() {
+            self.reward_advance
+        } else {
+            self.payments
+        })
+        .encode(out);
         (self.extra_rewards | self.advance << 4).encode(out);
         put_list(&self.images, out);
     }
@@ -183,12 +193,18 @@ impl Encode for Summary {
 impl Decode for Summary {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let hash = input.array()?;
-        let payments = u8::decode(input)?;
+        let count = u8::decode(input)?;
         let allocation = u8::decode(input)?;
         let images = input.list(MAX_SLAVE_IMAGES)?;
+        let (payments, reward_advance) = if images.is_empty() {
+            (0, count)
+        } else {
+            (count, 0)
+        };
         Ok(Self {
             hash,
             payments,
+            reward_advance,
             extra_rewards: allocation & 15,
             advance: allocation >> 4,
             images,
@@ -245,7 +261,10 @@ impl Master {
             .split_last()
             .ok_or(Error("missing coinbase slave"))?;
         require(
-            last.images.is_empty() && last.payments == 0 && u64::from(last.advance) < SPEND_AGE,
+            last.images.is_empty()
+                && last.payments == 0
+                && u64::from(last.advance) < SPEND_AGE
+                && u64::from(last.reward_advance) < REWARD_AGE,
             "wrong coinbase position",
         )?;
         require(
@@ -262,7 +281,11 @@ impl Master {
         let fees = self.pool.fees();
         if self.height <= BOOTSTRAP_HEIGHTS {
             require(
-                count == 0 && last.extra_rewards == 0 && last.advance == 0 && fees == 0,
+                count == 0
+                    && last.extra_rewards == 0
+                    && last.advance == 0
+                    && last.reward_advance == 0
+                    && fees == 0,
                 "invalid initial allocation",
             )?;
         }
@@ -433,6 +456,35 @@ impl SignedMaster {
         SPEND_AGE - u64::from(self.master.slaves.last().expect("checked coinbase").advance)
     }
 
+    fn encoded_reward_age(&self) -> u64 {
+        REWARD_AGE
+            - u64::from(
+                self.master
+                    .slaves
+                    .last()
+                    .expect("checked coinbase")
+                    .reward_advance,
+            )
+    }
+
+    // The first master of a new period cannot spend current-period rewards.
+    // Carry the previous period's closing lock for a public supply replay.
+    pub(crate) fn opening_reward_age(&self) -> Option<u64> {
+        (self.height() == previous_period(self.height()) + 1).then(|| self.encoded_reward_age())
+    }
+
+    pub fn spend_ages(&self) -> SpendAges {
+        let reward = if self.opening_reward_age().is_some() {
+            REWARD_AGE
+        } else {
+            self.encoded_reward_age()
+        };
+        SpendAges {
+            payment: self.payment_age(),
+            reward,
+        }
+    }
+
     pub fn reward_outputs(&self) -> usize {
         self.master.reward_outputs()
     }
@@ -493,8 +545,9 @@ impl SignedMaster {
             "wrong slave strand",
         )?;
         let mut actual = body.summary()?;
-        // The master commits to the payment age.
+        // Both ages belong to the signed master.
         actual.advance = expected.advance;
+        actual.reward_advance = expected.reward_advance;
         require(&actual == expected, "slave hash or key images mismatch")
     }
 
@@ -639,15 +692,25 @@ impl Block {
             rng,
         )?);
         require(
-            (1..=SPEND_AGE).contains(&packing.payment_age),
-            "invalid payment age",
+            packing.ages.valid() && (1..=REWARD_AGE).contains(&packing.opening_reward_age),
+            "invalid spend ages",
         )?;
         let mut summaries = bodies
             .iter()
             .map(Slave::summary)
             .collect::<Result<Vec<_>>>()?;
-        summaries.last_mut().expect("just added coinbase").advance =
-            (SPEND_AGE - packing.payment_age) as u8;
+        let last = summaries.last_mut().expect("just added coinbase");
+        last.advance = (SPEND_AGE - packing.ages.payment) as u8;
+        let reward_age = if packing.height == previous_period(packing.height) + 1 {
+            require(
+                packing.ages == SpendAges::default(),
+                "early release at period start",
+            )?;
+            packing.opening_reward_age
+        } else {
+            packing.ages.reward
+        };
+        last.reward_advance = (REWARD_AGE - reward_age) as u8;
         let master = Master {
             strand,
             height: packing.height,

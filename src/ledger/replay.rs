@@ -144,7 +144,7 @@ impl Replay {
             self.blocks.len(),
         )?;
         for block in &self.blocks {
-            if block.master().payment_age() != ledger.inherited_age(ledger.next_height()) {
+            if block.master().spend_ages() != ledger.inherited_ages(ledger.next_height()) {
                 let history =
                     history.ok_or(Error("early release requires verified side history"))?;
                 require(

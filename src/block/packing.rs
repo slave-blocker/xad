@@ -5,7 +5,9 @@ use crate::amount::DecimalScale;
 use crate::crypto::curve::WIDTH;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::pool::{HEADER_BYTES, SLOT_BYTES};
-use crate::protocol::{MIN_BLOCK_OUTPUTS, STRANDS, coinbase_outputs, previous_period, subsidy};
+use crate::protocol::{
+    MIN_BLOCK_OUTPUTS, REWARD_AGE, STRANDS, SpendAges, coinbase_outputs, previous_period, subsidy,
+};
 use crate::transaction::{BATCH_SIZE, Transaction};
 use crate::{Hash, Result, require};
 
@@ -31,7 +33,8 @@ pub(super) fn check_size(count: usize, bytes: usize) -> Result<()> {
 
 pub(crate) struct Packing {
     pub(super) height: u64,
-    pub(crate) payment_age: u64,
+    pub(crate) ages: SpendAges,
+    pub(crate) opening_reward_age: u64,
     pub(super) scale: DecimalScale,
     pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
@@ -53,13 +56,15 @@ impl Packing {
         } else {
             chain.pool_balance(chain.height()).expect("retained tip")
         };
-        Self::new(
+        let mut packing = Self::new(
             height,
             limit,
             chain.weight_limit(),
             chain.next_scale(),
             carry,
-        )
+        );
+        packing.opening_reward_age = chain.opening_reward_age();
+        packing
     }
 
     #[cfg(test)]
@@ -76,7 +81,8 @@ impl Packing {
         Self {
             height,
             scale,
-            payment_age: crate::protocol::SPEND_AGE,
+            ages: SpendAges::default(),
+            opening_reward_age: REWARD_AGE,
             bodies: Vec::new(),
             has_batch: false,
             payment_outputs: 0,
@@ -121,7 +127,7 @@ impl Packing {
             || tx.fee() > self.fee_budget
             || tx
                 .references()
-                .any(|id| !id.eligible_with(self.height, self.payment_age))
+                .any(|id| !id.eligible_with(self.height, self.ages))
         {
             return false;
         }

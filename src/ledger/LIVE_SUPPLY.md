@@ -109,18 +109,27 @@ payments, including their expiry period.
 The first opening at height 345,600 is exactly one period of initial
 subsidies. Later openings are capped at `L` and must cover at least the
 preceding period's subsidies. A quiet period can have zero imports, since
-its coinbases supply all 16 outputs. At offset `t` with signed payment
-age `a`, if `t ≤ a` then only complete [batches](../transaction/renewal.rs)
+its coinbases supply all 16 outputs. At offset `t` with minimum local
+ages `p` for payments and `r` for rewards, if `t ≤ min(p, r)` then only
+complete [batches](../transaction/renewal.rs)
 can pay fees. Each batch pays 64 one-atom fees and must move more than those
-fees. The public verifier releases payment holds according to the signed
-age and keeps all 60 reward holds independent. Use
-`PoolLedger::apply_amounts_with_age` to replay the explicit ages.
+fees. The public verifier releases payment and reward holds separately,
+once per newly eligible height. Use `PoolLedger::apply_amounts_with_ages`
+to replay both ages.
 [Confirmation counting](../node/MATURITY.md) separately checks that the
-ticket commits to ten distinct confirmations for each newly released
-payment height. Local and side confirmations count equally.
+ticket commits to 10 distinct confirmations for payments and 60 for
+rewards. Local and side confirmations count equally.
 
-The verifier also checks every import prefix. At offset `t` in the new
-period, at least `max(0, 60 − t)` old rewards remain locked. For a reduction
+Let `H` be the final master of the preceding period and `c` its closing
+reward age. Only the newest `c` rewards were still locked there. An
+earlier release may already have funded a payment. The first master
+after rollover carries `60 − c` in its coinbase count byte. Its actual
+current-period reward age is 60. The [boundary](boundary.rs) also pins
+the advance in the high bits of its height field, without extra bytes.
+
+The verifier checks every import prefix. Old rewards need 60 local
+confirmations for batch renewal. At offset `t` the guaranteed number of
+locked old rewards is `min(c, max(0, 60 − t))`. For a reduction
 `d`, a slot of value `x` retains `floor(x × L / (L + d))` atoms. Rounding
 applies to each output individually. The retained payment trail uses
 the actual signed split and reward, including fees.

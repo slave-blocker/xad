@@ -101,8 +101,13 @@ impl Pool {
         }
     }
 
-    fn select(&self, chain: &Ledger, proof_bytes: usize, payment_age: u64) -> Packing {
-        let (mut selected, reserved) = self.reserved(chain, proof_bytes, payment_age);
+    fn select(
+        &self,
+        chain: &Ledger,
+        proof_bytes: usize,
+        ages: crate::protocol::SpendAges,
+    ) -> Packing {
+        let (mut selected, reserved) = self.reserved(chain, proof_bytes, ages);
         let mut available: Vec<_> = self
             .entries
             .iter()
@@ -353,10 +358,10 @@ impl Node {
             "unknown ticket side reference",
         )?;
         let tips = Strand::all().map(|s| solution.ticket().parent(s));
-        let age = self.history.ticket_age(strand, chain.next_height(), tips);
-        let packing = self.pools[strand.index()].select(chain, solution.extra_bytes(), age);
+        let ages = self.history.ticket_ages(strand, chain.next_height(), tips);
+        let packing = self.pools[strand.index()].select(chain, solution.extra_bytes(), ages);
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
-        chain.check_trail_with_age(block.transactions(), age)?;
+        chain.check_trail_with_ages(block.transactions(), ages)?;
         require(
             block.bytes().len() <= block.master().weight_limit(chain.weight_limit()),
             "assembled block exceeds weight",
@@ -383,10 +388,15 @@ impl Node {
         }
         let positions = self.pending_positions(&block);
         let ancestor = self.ledger(strand).height();
-        let before = Strand::all().map(|s| self.ledger(s).next_payment_age());
+        let before = Strand::all().map(|s| self.ledger(s).next_spend_ages());
         self.history.append(block, engine, now)?;
         for side in Strand::all() {
-            if side != strand && self.ledger(side).next_payment_age() > before[side.index()] {
+            if side != strand
+                && self
+                    .ledger(side)
+                    .next_spend_ages()
+                    .stricter_than(before[side.index()])
+            {
                 self.recheck(side, self.ledger(side).height(), false);
             }
         }
@@ -495,7 +505,11 @@ impl Node {
         for strand in Strand::all() {
             let old = previous.ledger(strand);
             if old.tip() == self.ledger(strand).tip() {
-                if self.ledger(strand).next_payment_age() > old.next_payment_age() {
+                if self
+                    .ledger(strand)
+                    .next_spend_ages()
+                    .stricter_than(old.next_spend_ages())
+                {
                     self.recheck(strand, old.height(), false);
                 }
                 continue;

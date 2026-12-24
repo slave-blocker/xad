@@ -129,7 +129,11 @@ impl Period {
             moved: migration(master),
             fees: u128::from(master.pool().fees()),
         };
-        self.payment_limits(master.payment_age(), master.pool().created(), activity)
+        self.payment_limits(
+            master.spend_ages().payment,
+            master.pool().created(),
+            activity,
+        )
     }
 
     pub(super) fn payment_limits(

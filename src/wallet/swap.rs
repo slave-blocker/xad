@@ -8,7 +8,7 @@ use crate::crypto::hash;
 use crate::ledger::Ledger;
 use crate::output::{Address, Payment, Role, Terms};
 use crate::protocol::{
-    HISTORY_LIMIT, OutputId, SWAP_MARGIN, Strand, check_swap_window, previous_period,
+    HISTORY_LIMIT, OutputId, SWAP_MARGIN, SpendAges, Strand, check_swap_window, previous_period,
     read_position, write_position,
 };
 use crate::transaction::{self, Action, Spend, Transaction, View};
@@ -189,12 +189,12 @@ pub enum State {
     Expired,
 }
 
-fn unspent_state(id: OutputId, at: u64, refund_at: u64, payment_age: u64) -> State {
+fn unspent_state(id: OutputId, at: u64, refund_at: u64, ages: SpendAges) -> State {
     if previous_period(at) != previous_period(id.height)
         || check_swap_window(id.height, refund_at).is_err()
     {
         State::Expired
-    } else if !id.eligible_with(at, payment_age) {
+    } else if !id.eligible_with(at, ages) {
         State::Immature
     } else if at < refund_at {
         State::Claimable
@@ -348,7 +348,7 @@ impl Session {
             id,
             chain.next_height(),
             leg.refund_at,
-            chain.next_payment_age(),
+            chain.next_spend_ages(),
         );
         if chain.consumed(id) {
             for action in chain.settlements() {
@@ -734,7 +734,7 @@ mod tests {
             height: start,
             index: FIRST_PAYMENT_INDEX,
         };
-        let status = |at| unspent_state(id, at, refund, SPEND_AGE);
+        let status = |at| unspent_state(id, at, refund, SpendAges::default());
         assert_eq!(status(start + SPEND_AGE - 1), State::Immature);
         assert_eq!(status(start + SPEND_AGE), State::Claimable);
         assert_eq!(status(refund - 1), State::Claimable);
@@ -742,7 +742,7 @@ mod tests {
         assert!(id.eligible(RETAIN + 1) && expiry(start)? > RETAIN + 1);
         assert_eq!(status(RETAIN + 1), State::Expired);
         assert_eq!(
-            unspent_state(id, RETAIN + 1, RETAIN + 50, SPEND_AGE),
+            unspent_state(id, RETAIN + 1, RETAIN + 50, SpendAges::default()),
             State::Expired
         );
         // A reorg back into the funding period restores the refund path.

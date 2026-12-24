@@ -167,35 +167,43 @@ before fees. With no payments, the miner receives 16 × 1.6500 XAD during
 the initial schedule or 16 × 0.0375 XAD thereafter. The public block
 number alone cannot identify an archived block.
 
-Rewards always mature after 60 local masters. A strand can continue
-through a [period change](src/transaction/RENEWALS.md#rollover-and-availability)
+A strand can continue through a
+[period change](src/transaction/RENEWALS.md#rollover-and-availability)
 with an empty mempool. The miner needs only a payout address. Expiring
 funds still need a confirmed renewal before their deadline.
 
-### When a payment becomes spendable
+### When payments and miner rewards become spendable
 
-Current-period payments need **ten confirmations**. The master that
-creates the payment counts as one. Any nine later masters that depend
-on it can supply the rest, on the same strand or across other strands.
+Current-period payments need **10 confirmations** and miner rewards need
+**60 confirmations**. The funding master counts as one. Later masters
+on any strand that depend on it directly or indirectly supply the rest.
 Each counts once regardless of difficulty or how many paths link it
-to the payment. The spending ticket must commit to these confirmations.
+to the funding master. The spending ticket must commit to these confirmations.
 The spending master itself contributes zero.
 
-For a renewal confirmed in the first master of a new period, nine side
-confirmations can make the receipt spendable in **master 2**. With only
-local confirmations, masters 1 through 10 qualify it for master 11.
-All 16 members of a ring must qualify. The first miner reward still
-waits until master 61.
+For outputs in the first master of a period after rollover, the earliest
+spend depends on which confirmations the spending ticket includes.
+
+| Output | Local confirmations alone | Earliest spend with side confirmations |
+|---|---|---|
+| Renewal receipt | Master 11 | Master 2 with 9 side confirmations |
+| Miner reward | Master 61 | Master 2 with 59 side confirmations |
+
+All 16 members of a ring must qualify. Only the initial 60 masters after
+genesis are reward-only, so the first spend there still waits until
+master 61. Older inputs submitted for batch renewal retain their local
+minimums of 10 masters for payments and 60 for rewards.
 
 Use `sides STRAND HEIGHT` to see the total including local confirmations,
-the required ten and the minimum payment age for a ticket built on the
+both targets and the minimum local ages for a ticket built on the
 current tips. The wallet preview can change after a fork. A miner using
 an earlier ticket can include only payments that qualify under that ticket.
 
 **Consensus change.** Upgrade nodes together. The final signed summary
-still records reward slots and payment age in one byte. Blocks that used
-the previous difficulty-weighted rule to release payments with fewer
-than ten confirmations are invalid under the new rule.
+reuses the coinbase payment count byte for reward age. No block bytes
+are added. Older nodes reject blocks that use the new reward field.
+Blocks that used difficulty to release payments with fewer than ten
+confirmations are invalid under the new rule.
 
 See [confirmations and maturity](src/node/MATURITY.md),
 [protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
@@ -361,8 +369,9 @@ Renewals spend older outputs. Every new output belongs to the current period.
 A swap claim or refund uses the period of the named lock.
 
 The [wallet](src/select.rs) starts decoy selection afresh within each period.
-Once the first reward in month 16 has matured, each ring must draw from
-16 distinct months. An older ring keeps this rule during the next period.
+Once the first reward in month 16 has 60 local confirmations, each ring
+must draw from 16 distinct months. An older ring keeps this rule during
+the next period.
 
 Rings alone do not guarantee anonymity. Public rewards, fees, narrow value
 bounds and other spending can identify a source. Each full renewal batch

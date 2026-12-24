@@ -50,7 +50,7 @@ fn feed(window: &mut Window, height: u64, pool: &MasterPool) -> Result<()> {
         subsidy(height) + pool.fees(),
         pool,
         batches,
-        SPEND_AGE,
+        SpendAges::default(),
     )
 }
 
@@ -358,11 +358,11 @@ fn missing_headers_allow_the_smallest_separately_rounded_split() {
                 assert_eq!(minimum, reward - MIN_BLOCK_OUTPUTS as u64);
             }
             assert_eq!(
-                locked_subsidies(boundary, boundary + 1, reduction),
+                locked_subsidies(boundary, boundary + 1, reduction, REWARD_AGE),
                 (REWARD_AGE - 1) * minimum
             );
             assert_eq!(
-                locked_subsidies(boundary, boundary + REWARD_AGE, reduction),
+                locked_subsidies(boundary, boundary + REWARD_AGE, reduction, REWARD_AGE),
                 0
             );
         }
@@ -372,7 +372,7 @@ fn missing_headers_allow_the_smallest_separately_rounded_split() {
 #[test]
 fn only_a_full_opening_can_have_reduced_locked_rewards() {
     let b = HISTORY_LIMIT;
-    let locked = locked_subsidies(b, b + 1, maximum_reduction(b));
+    let locked = locked_subsidies(b, b + 1, maximum_reduction(b), REWARD_AGE);
     let full = (REWARD_AGE - 1) * INITIAL_SUBSIDY;
     assert!(locked < full);
     let mut window = Window::new(b + RETAIN).unwrap();
@@ -467,7 +467,7 @@ fn early_release_moves_only_the_payment_hold_and_cannot_relock_it() -> Result<()
     );
     assert!(
         window
-            .push(h, subsidy(h) + 1, &payment, 0, SPEND_AGE)
+            .push(h, subsidy(h) + 1, &payment, 0, SpendAges::default())
             .is_err()
     );
     for bad_age in [0, SPEND_AGE + 1] {
@@ -485,7 +485,16 @@ fn early_release_moves_only_the_payment_hold_and_cannot_relock_it() -> Result<()
     );
     assert_eq!(ledger, before);
     ledger.apply_amounts_with_age(h, payment.created(), 1, payment.deductions(), 1)?;
-    window.push(h, subsidy(h) + 1, &payment, 0, 1)?;
+    window.push(
+        h,
+        subsidy(h) + 1,
+        &payment,
+        0,
+        SpendAges {
+            payment: 1,
+            ..SpendAges::default()
+        },
+    )?;
     assert_eq!(window.live.current, payment.created());
     assert_eq!(ledger.pool_balance(h), Some(window.live.current));
     let next = pool(h + 1, &[(h, payment.created())], net - 1);
@@ -495,7 +504,16 @@ fn early_release_moves_only_the_payment_hold_and_cannot_relock_it() -> Result<()
             .is_err()
     );
     ledger.apply_amounts_with_age(h + 1, next.created(), net - 1, next.deductions(), 2)?;
-    window.push(h + 1, subsidy(h + 1) + net - 1, &next, 0, 2)?;
+    window.push(
+        h + 1,
+        subsidy(h + 1) + net - 1,
+        &next,
+        0,
+        SpendAges {
+            payment: 2,
+            ..SpendAges::default()
+        },
+    )?;
     assert_eq!(ledger.pool_balance(h + 1), Some(window.live.current));
     Ok(())
 }
@@ -517,15 +535,42 @@ fn payment_queue_releases_multiple_holds_once_and_resets_at_a_cut() -> Result<()
         let minimum = rewards + locked;
         assert!(
             holds
-                .advance(height, minimum - 1, moved, BATCH_FEES, age)
+                .advance(
+                    height,
+                    minimum - 1,
+                    moved,
+                    BATCH_FEES,
+                    SpendAges {
+                        payment: age,
+                        ..SpendAges::default()
+                    }
+                )
                 .is_err()
         );
-        holds = holds.advance(height, minimum, moved, BATCH_FEES, age)?;
+        holds = holds.advance(
+            height,
+            minimum,
+            moved,
+            BATCH_FEES,
+            SpendAges {
+                payment: age,
+                ..SpendAges::default()
+            },
+        )?;
     }
     assert_eq!(holds, Immature::default());
     assert!(
         holds
-            .advance(HISTORY_LIMIT + 1, TAIL_SUBSIDY, 0, 0, 1)
+            .advance(
+                HISTORY_LIMIT + 1,
+                TAIL_SUBSIDY,
+                0,
+                0,
+                SpendAges {
+                    payment: 1,
+                    ..SpendAges::default()
+                }
+            )
             .is_err()
     );
     Ok(())
@@ -566,13 +611,13 @@ fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
     let first = pool(1, &[], 0);
     assert!(
         window
-            .push(1, INITIAL_SUBSIDY + 1, &first, 0, SPEND_AGE)
+            .push(1, INITIAL_SUBSIDY + 1, &first, 0, SpendAges::default())
             .is_err()
     );
     feed(&mut window, 1, &first).unwrap();
     let fee = pool(2, &[(1, INITIAL_SUBSIDY)], 1);
     assert_eq!(
-        window.push(2, INITIAL_SUBSIDY + 1, &fee, 0, SPEND_AGE),
+        window.push(2, INITIAL_SUBSIDY + 1, &fee, 0, SpendAges::default()),
         Err(Error("immature claims exceed pool credit")),
     );
     let mut window = Window::new(2).unwrap();
@@ -591,7 +636,7 @@ fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
     let batch = pool(h, &[(RETAIN, EARLY)], BATCH_FEES);
     assert!(
         window
-            .push(h, subsidy(h) + BATCH_FEES, &batch, 0, SPEND_AGE)
+            .push(h, subsidy(h) + BATCH_FEES, &batch, 0, SpendAges::default())
             .is_err()
     );
     assert!(
@@ -602,4 +647,90 @@ fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn reward_release_can_fund_fees_but_cannot_relock_or_exceed_the_credit() -> Result<()> {
+    let h = RETAIN + 1;
+    let mut ledger = opening(RETAIN, INITIAL)?;
+    let mut window = Window::new(HISTORY_LIMIT)?;
+    let empty = pool(h, &[], 0);
+    feed(&mut window, h, &empty)?;
+    ledger.apply_amounts(h, empty.created(), 0, [])?;
+    let ages = SpendAges {
+        reward: 1,
+        ..SpendAges::default()
+    };
+    let credit = 2 * INITIAL_SUBSIDY;
+    let before = ledger.clone();
+    for invalid in [0, REWARD_AGE + 1, REWARD_AGE] {
+        assert!(
+            ledger
+                .apply_amounts_with_ages(
+                    h + 1,
+                    credit,
+                    1,
+                    [(h, INITIAL_SUBSIDY)],
+                    SpendAges {
+                        reward: invalid,
+                        ..ages
+                    }
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        ledger
+            .apply_amounts_with_ages(
+                h + 1,
+                credit,
+                INITIAL_SUBSIDY + 1,
+                [(h, INITIAL_SUBSIDY)],
+                ages
+            )
+            .is_err()
+    );
+    assert_eq!(ledger, before);
+    let funded = pool(h + 1, &[(h, INITIAL_SUBSIDY)], INITIAL_SUBSIDY);
+    ledger.apply_amounts_with_ages(h + 1, credit, funded.fees(), funded.deductions(), ages)?;
+    window.push(h + 1, credit, &funded, 0, ages)?;
+    assert_eq!(window.live.current, credit);
+    let before = ledger.clone();
+    assert!(
+        ledger
+            .apply_amounts(h + 2, credit + INITIAL_SUBSIDY, 0, [(h + 1, credit)])
+            .is_err()
+    );
+    assert_eq!(ledger, before);
+    ledger.apply_amounts_with_ages(
+        h + 2,
+        credit + INITIAL_SUBSIDY,
+        0,
+        [(h + 1, credit)],
+        ages.later(1),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn old_reward_reserve_uses_the_unreleased_suffix_at_the_seal() -> Result<()> {
+    let mut ledger = opening(RETAIN, INITIAL)?;
+    ledger.closing_advance = (REWARD_AGE - 3) as u8;
+    let limit = INITIAL - 3 * INITIAL_SUBSIDY;
+    for offset in 1..=REWARD_AGE {
+        assert_eq!(
+            locked_subsidies(RETAIN, RETAIN + offset, 0, ledger.opening_reward_age()),
+            3.min(REWARD_AGE - offset) * INITIAL_SUBSIDY
+        );
+    }
+    let h = RETAIN + 1;
+    let too_much = pool(h, &[(RETAIN, limit + 1)], BATCH_FEES);
+    assert_eq!(
+        ledger.apply_amounts(h, too_much.created(), BATCH_FEES, too_much.deductions()),
+        Err(Error("renewal consumes immature rewards"))
+    );
+    let max = pool(h, &[(RETAIN, limit)], BATCH_FEES);
+    ledger.apply_amounts(h, max.created(), BATCH_FEES, max.deductions())?;
+    assert_eq!(ledger.pool_balance(RETAIN), Some(3 * INITIAL_SUBSIDY));
+    Ok(())
 }

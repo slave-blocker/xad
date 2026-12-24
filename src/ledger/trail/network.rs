@@ -371,13 +371,13 @@ impl Graph<'_> {
         let mut here = Vec::new();
         let mut prior = Vec::new();
         let mut least = u64::MAX;
-        let payment_age = self
+        let ages = self
             .frame(input.payment.height)
             .expect("retained input")
-            .payment_age;
+            .ages;
         for id in self.choices(input) {
             require(
-                id.eligible_with(input.payment.height, payment_age),
+                id.eligible_with(input.payment.height, ages),
                 "ineligible payment trail source",
             )?;
             if previous_period(id.height) != boundary && !self.includes(boundary) {

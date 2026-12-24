@@ -16,7 +16,7 @@ use crate::crypto::curve::Compressed;
 use crate::difficulty::{History, Sample};
 use crate::output::{Output, RingRecord};
 use crate::protocol::{
-    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, SPEND_AGE, STRANDS, Strand,
+    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, STRANDS, SpendAges, Strand,
 };
 use crate::ticket::VerifyWork;
 use crate::transaction::{Effects, Transaction, View};
@@ -48,7 +48,7 @@ pub struct Ledger {
     work: u128,
     // Wallet/relay preview from the current eight tips. Block validation
     // always supplies its own independently checked ticket context.
-    next_payment_age: u64,
+    next_ages: SpendAges,
     history: History,
     entries: VecDeque<Entry>,
     // Canonical IDs, including sealed boundary IDs, survive slave pruning.
@@ -82,7 +82,7 @@ impl Ledger {
             height: 0,
             tip: Self::genesis(strand),
             work: 0,
-            next_payment_age: SPEND_AGE,
+            next_ages: SpendAges::default(),
             history: History::default(),
             entries: VecDeque::new(),
             positions: HashMap::new(),
@@ -190,22 +190,29 @@ impl Ledger {
         }
     }
 
-    /// Minimum payment age for a ticket built on this node's current tips.
-    /// A standalone ledger has only the prior local releases as evidence.
+    /// Minimum local distances for a ticket built on this node's tips.
+    pub fn next_spend_ages(&self) -> SpendAges {
+        self.next_ages
+    }
+
     pub fn next_payment_age(&self) -> u64 {
-        self.next_payment_age
+        self.next_ages.payment
     }
 
-    pub(crate) fn set_payment_age(&mut self, age: u64) {
-        self.next_payment_age = age;
+    pub(crate) fn opening_reward_age(&self) -> u64 {
+        self.pools.opening_reward_age()
     }
 
-    pub(crate) fn inherited_age(&self, at: u64) -> u64 {
+    pub(crate) fn set_spend_ages(&mut self, ages: SpendAges) {
+        self.next_ages = ages;
+    }
+
+    pub(crate) fn inherited_ages(&self, at: u64) -> SpendAges {
         if at - 1 == crate::protocol::previous_period(at) {
-            SPEND_AGE
+            SpendAges::default()
         } else {
             self.master(at - 1)
-                .map_or(SPEND_AGE, |m| (m.payment_age() + 1).min(SPEND_AGE))
+                .map_or_else(SpendAges::default, |m| m.spend_ages().later(1))
         }
     }
 
@@ -360,7 +367,7 @@ impl Ledger {
         now: u64,
     ) -> Result<()> {
         require(
-            block.master().payment_age() == self.inherited_age(self.next_height()),
+            block.master().spend_ages() == self.inherited_ages(self.next_height()),
             "missing side confirmations",
         )?;
         self.append_confirmed(block, verifier, now)
@@ -398,14 +405,14 @@ impl Ledger {
             .checked_add(u128::from(difficulty))
             .ok_or(Error("work overflow"))?;
         block.verify(self.tip, difficulty, verifier)?;
-        let age = block.payment_age();
+        let ages = block.spend_ages();
         require(
-            age <= self.inherited_age(block.height()),
-            "relocked payment",
+            !ages.stricter_than(self.inherited_ages(block.height())),
+            "relocked output",
         )?;
-        let preview = std::mem::replace(&mut self.next_payment_age, age);
+        let preview = std::mem::replace(&mut self.next_ages, ages);
         let checked = stored.effects(self);
-        self.next_payment_age = preview;
+        self.next_ages = preview;
         let effects = checked?;
         let trail = self.trail.prepare(&stored, &self.pools)?;
         self.apply_pools(&stored)?;
@@ -416,7 +423,7 @@ impl Ledger {
             bytes,
         };
         self.commit(stored, sample, next_work, effects);
-        self.next_payment_age = self.inherited_age(self.next_height());
+        self.next_ages = self.inherited_ages(self.next_height());
         Ok(())
     }
 
@@ -502,8 +509,8 @@ impl Ledger {
 }
 
 impl View for Ledger {
-    fn payment_age(&self) -> u64 {
-        self.next_payment_age
+    fn spend_ages(&self) -> SpendAges {
+        self.next_ages
     }
     fn next_scale(&self) -> DecimalScale {
         self.next_scale()

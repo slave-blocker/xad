@@ -3,7 +3,7 @@
 use super::{Trail, records::Frame};
 use crate::amount::{DecimalScale, Ratio};
 use crate::ledger::{Ledger, PoolLedger};
-use crate::protocol::{REWARD_AGE, SPEND_AGE, previous_period};
+use crate::protocol::{REWARD_AGE, SpendAges, previous_period};
 use crate::{Error, Result, require};
 
 /// Gross public debits, in the units of the master that paid them.
@@ -87,7 +87,7 @@ impl Trail {
     pub(super) fn spend_pool(
         &self,
         next_height: u64,
-        payment_age: u64,
+        ages: SpendAges,
         pools: &PoolLedger,
     ) -> Result<SpendPool> {
         let boundary = previous_period(next_height);
@@ -103,9 +103,9 @@ impl Trail {
             ..SpendPool::default()
         };
         let scale = pools.scale(next_height);
-        // Old-period payments already released before the boundary may
+        // Old-period outputs already released before the boundary may
         // have been spent. Do not count those same obligations again.
-        let mut release_age = payment_age;
+        let mut locks = ages;
         let mut period = boundary;
         for frame in self.frames.iter().rev() {
             let age = crate::protocol::distance(frame.height, next_height)
@@ -113,22 +113,28 @@ impl Trail {
             if age >= REWARD_AGE {
                 break;
             }
-            // A cutoff rounds each immature reward output separately.
-            let reward = DecimalScale::at_height(frame.height).reward_at(
-                frame.reward,
-                frame.reward_outputs(),
-                scale,
-            )?;
             if previous_period(frame.height) != period {
                 period = previous_period(frame.height);
-                release_age = SPEND_AGE;
+                locks = SpendAges::default();
             }
-            let held = if age < release_age {
+            // Round each still-locked reward slot separately at the cut.
+            let reward = if age < locks.reward {
+                DecimalScale::at_height(frame.height).reward_at(
+                    frame.reward,
+                    frame.reward_outputs(),
+                    scale,
+                )?
+            } else {
+                0
+            };
+            let held = if age < locks.payment {
                 payment_hold(frame, scale)
             } else {
                 0
             };
-            release_age = release_age.min(age + frame.payment_age).min(SPEND_AGE);
+            let prior = frame.ages.later(age);
+            locks.payment = locks.payment.min(prior.payment);
+            locks.reward = locks.reward.min(prior.reward);
             let remaining = if previous_period(frame.height) != boundary {
                 &mut pool.previous_ceiling
             } else {
@@ -148,7 +154,7 @@ impl Trail {
 impl Ledger {
     pub fn spend_pool(&self) -> Result<SpendPool> {
         self.trail
-            .spend_pool(self.next_height(), self.next_payment_age(), &self.pools)
+            .spend_pool(self.next_height(), self.next_spend_ages(), &self.pools)
     }
 
     pub fn spend_debit(&self, height: u64) -> Option<Spend> {

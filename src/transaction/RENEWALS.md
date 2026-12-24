@@ -75,11 +75,14 @@ unconditional inflation detection or theft resistance.
 Each new 345,600-master period starts with no mature current-period funds.
 A miner can still extend the strand with one public coinbase split into
 16 outputs. This works every block, even if nobody renews. The first such
-reward can fund a payment at offset 61. A renewal confirmed at offset 1
-already has its first confirmation. Nine [side confirmations](../node/MATURITY.md)
-can qualify the receipt for a payment at offset 2. With only local
-confirmations it qualifies at offset 11. A complete eligible ring is
-required in either case.
+reward needs 60 confirmations and a renewal receipt needs 10. Offset 1
+counts as the first confirmation for each. After rollover, the reward
+can fund a payment at offset 2 with 59 [side confirmations](../node/MATURITY.md)
+and the receipt with nine. With only local confirmations they qualify
+at offsets 61 and 11 respectively. A complete eligible ring is required.
+Genesis alone starts with 60 reward-only masters. Prior-period inputs
+to the batch still need 60 local confirmations for rewards and 10 for
+payments.
 
 One complete group occupies one payment slave. Its 64 new outputs already
 cover the [16-output minimum](../../README.md#rewards-and-payments), so

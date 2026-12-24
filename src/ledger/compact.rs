@@ -132,7 +132,7 @@ impl Compact {
         }
         for id in &self.references {
             require(
-                id.eligible_with(view.next_height(), view.next_payment_age())
+                id.eligible_with(view.next_height(), view.next_spend_ages())
                     && view.record(*id).is_some(),
                 "missing compact ring member",
             )?;

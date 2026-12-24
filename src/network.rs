@@ -349,7 +349,7 @@ impl Network {
     ) -> Result<SegmentReport> {
         let node = self.node(local)?;
         for master in node.ledger(strand).masters() {
-            if master.payment_age() < crate::protocol::SPEND_AGE {
+            if master.spend_ages() != crate::protocol::SpendAges::default() {
                 node.history.check_ticket_confirmations(master)?;
             }
         }
