@@ -51,7 +51,7 @@ impl Supply {
             .ok_or(Error("missing tail rewards"))?;
         require(
             kept >= opening_floor(cut),
-            "boundary omits mandatory renewals",
+            "boundary omits retained subsidies",
         )?;
         require(
             kept <= RETAINED_LIMIT

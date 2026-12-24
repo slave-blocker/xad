@@ -246,10 +246,10 @@ impl Observations {
     fn known_amount(&self, chain: &Ledger, id: OutputId) -> Option<u64> {
         if id.index >= FIRST_PAYMENT_INDEX {
             self.receipts.get(&id).copied()
-        } else if id.height <= BOOTSTRAP_HEIGHTS {
+        } else if id.height <= BOOTSTRAP_HEIGHTS && (id.index as usize) < BOOTSTRAP_OUTPUTS {
             Some(MINER_SHARE)
         } else {
-            chain.master(id.height).map(SignedMaster::reward)
+            chain.master(id.height)?.reward_amount(id.index)
         }
     }
 

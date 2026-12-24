@@ -6,24 +6,17 @@ use crate::amount::{CAPACITY, RESERVE, RETAINED_LIMIT, Ratio};
 use crate::block::SignedMaster;
 use crate::pool::MasterPool;
 use crate::protocol::{
-    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, RETAIN, REWARD_AGE, SPEND_AGE, Strand,
-    first_retained, linear_height, next_height, previous_period, subsidy,
+    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, REWARD_AGE, SPEND_AGE,
+    Strand, first_retained, linear_height, next_height, previous_period, subsidy,
 };
 use crate::transaction::{BATCH_SIZE, RENEWAL_FEE};
 use crate::{Error, Result, require};
 
 const BATCH_FEES: u64 = BATCH_SIZE as u64 * RENEWAL_FEE;
-// At least one completed batch per height until current payments mature.
-const MINIMUM_ROLLOVER: u64 = SPEND_AGE * (BATCH_FEES + 1);
-const _: () = assert!(RETAIN * INITIAL_SUBSIDY + MINIMUM_ROLLOVER <= RETAINED_LIMIT);
+const _: () = assert!(RETAIN * INITIAL_SUBSIDY <= RETAINED_LIMIT);
 
 pub(super) fn opening_floor(height: u64) -> u64 {
-    let mandatory = if height >= HISTORY_LIMIT {
-        MINIMUM_ROLLOVER
-    } else {
-        0
-    };
-    RETAIN * subsidy(height) + mandatory
+    RETAIN * subsidy(height)
 }
 
 /// All fields count atoms on one strand. The previous period ends at
@@ -35,7 +28,7 @@ pub struct LiveSupply {
     pub imported: u64,
     /// Lower bound imposed by imports and still-immature subsidies.
     pub required_opening: u64,
-    /// Lower bound guaranteed by the preceding period's issuance and rollover rules.
+    /// Lower bound guaranteed by the preceding period's issuance alone.
     pub opening_floor: u64,
     pub reduction: u64,
     pub previous: u64,
@@ -50,8 +43,9 @@ pub(super) fn maximum_reduction(height: u64) -> u64 {
     }
 }
 
-// Old payment bodies may be gone. The last rewards are single outputs,
-// each worth at least its separately rounded subsidy, even with zero fees.
+// The old headers may be gone. For any fixed split, adding fees can only
+// increase each slot's value. Minimize over all permitted zero-fee splits
+// after rounding each slot separately. The retained trail uses actual slots.
 pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64) -> u64 {
     let count = REWARD_AGE.saturating_sub(height - boundary);
     if count == 0 {
@@ -61,7 +55,15 @@ pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64) -> u6
         kept: RETAINED_LIMIT,
         before: RETAINED_LIMIT + reduction,
     };
-    count * ratio.divide(subsidy(boundary)).0
+    let reward = subsidy(boundary);
+    if reduction == 0 {
+        return count * reward;
+    }
+    let minimum = (1..=MIN_BLOCK_OUTPUTS)
+        .map(|slots| ratio.split_value(reward, slots))
+        .min()
+        .expect("at least one reward slot");
+    count * minimum
 }
 
 impl LiveSupply {
@@ -270,10 +272,7 @@ fn check_batches(height: u64, boundary: u64, moved: u64, fees: u64, batches: u64
     )?;
     // At rollover there is no mature current-period input yet.
     if boundary != 0 && height - boundary <= SPEND_AGE {
-        require(
-            batches != 0 && fees == batch_fees,
-            "missing rollover funding",
-        )?;
+        require(fees == batch_fees, "unfunded rollover fees")?;
     }
     Ok(())
 }

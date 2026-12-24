@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     node::Node,
-    protocol::{MIN_PAYMENTS, REWARD_AGE, SPEND_AGE},
+    protocol::{BOOTSTRAP_OUTPUTS, REWARD_AGE, SPEND_AGE},
     ticket::{VerifyWork, test_solution},
     wallet::Wallet,
 };
@@ -155,7 +155,7 @@ fn benchmark_optional_funding() -> Result<()> {
         node.accept_with(block, &mut TestWork, height * 120)?;
         if height == REWARD_AGE {
             let chain = node.ledger(strand);
-            let rewards = (0..MIN_PAYMENTS)
+            let rewards = (0..BOOTSTRAP_OUTPUTS)
                 .map(|i| spend(chain, &owner, 1, i as u32))
                 .collect::<Vec<_>>();
             measure(chain, &rewards)?;

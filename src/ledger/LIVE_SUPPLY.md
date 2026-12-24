@@ -107,20 +107,24 @@ payments, including their expiry period.
 ## How much prior backing was necessary?
 
 The first opening at height 345,600 is exactly one period of initial
-subsidies. Later openings are capped at `L`. Each of those periods had to
-include a batch at each of its first ten heights while current outputs were
-immature. A [batch](../transaction/renewal.rs) has 64 one-atom fees and
-its gross debit must exceed those fees. This guarantees at least 650 atoms
-of imports across the ten heights. Adding that minimum to one period of
-subsidies still fits below `L`, even at the initial rate. This gives the
-protocol lower bound shown by `supply STRAND live`.
+subsidies. Later openings are capped at `L` and must cover at least the
+preceding period's subsidies. A quiet period can have zero imports, since
+its coinbases supply all 16 outputs. During the first ten heights the
+only possible fees are from complete [batches](../transaction/renewal.rs).
+Each batch still pays 64 one-atom fees and must move more than those fees.
 
 The verifier also checks every import prefix. At offset `t` in the new
-period, at least `max(0, 60 - t)` old rewards remain locked. Each was one
-output. For an old reduction `d` and old per-master subsidy `s`, reserve at
-least `floor(s × L / (L + d))` atoms for each locked reward. This rounds
-each reward separately. Old fees and immature payment amounts can require
-more backing.
+period, at least `max(0, 60 − t)` old rewards remain locked. For a reduction
+`d`, a slot of value `x` retains `floor(x × L / (L + d))` atoms. Rounding
+applies to each output individually. The retained payment trail uses
+the actual signed split and reward, including fees.
+
+Where old headers are unavailable, split the subsidy alone into each
+possible count from 1 through 16. Sum the converted slots separately for
+each count and use the smallest sum as a lower bound per locked reward.
+For any fixed count, adding fees can only increase or preserve each slot.
+With no reduction every split gives exactly the subsidy. Immature payments
+and actual fees can require additional backing.
 
 Even the largest permitted reduction must leave room for the imports
 and these locked subsidies. A reduction can only have occurred at an
@@ -163,6 +167,7 @@ backing of individual confidential receipts.
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 cargo test --locked --offline --release --lib ledger::live::tests
 cargo test --locked --offline --release --lib only_a_contradictory_history_accepts_the_wallet_report
+cargo test --locked --offline --release --lib quiet_strand_reaches_maturity_after_cut_without_a_batch
 ```
 
 The [integer tests](live/tests.rs) stream synthetic public statements
@@ -173,6 +178,9 @@ test accounting limits without assuming wallets can form all the required
 rings. The [signed history test](trail/tests.rs)
 uses a test work engine and real payment blocks through height 61, checks
 the replay, prunes local payment bodies and restores a pinned snapshot.
+The [quiet strand test](../node/funding/tests.rs) starts at a synthetic
+first cut with zero imports. It accepts 60 signed coinbase-only blocks
+using a simulated ticket digest, then spends a matured reward at block 61.
 
 The [fork tests](../node/choice.rs) compare short signed branches and
 exercise rejection of a peer with a missing parent. The [renewal tests](../transaction/RENEWALS.md)

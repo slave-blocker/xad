@@ -167,6 +167,7 @@ impl Decode for Compact {
         )?;
         let fees = u64::decode(input)?;
         let outputs: Vec<Output> = input.list(images * PAYMENT_LIMIT)?;
+        master.check_output_count(outputs.len())?;
         let locked = outputs.iter().filter(|o| o.terms().is_some()).count();
         let funding = input.list(locked)?;
         require(

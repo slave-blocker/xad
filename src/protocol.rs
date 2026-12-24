@@ -102,9 +102,11 @@ pub const SPEND_AGE: u64 = 10;
 /// Blocks reserved for each of the claim and refund windows on a strand.
 pub(crate) const SWAP_MARGIN: u64 = 2 * SPEND_AGE;
 pub const REWARD_AGE: u64 = 60;
-pub const BOOTSTRAP_HEIGHTS: u64 = 60;
-pub const BOOTSTRAP_OUTPUTS: usize = 16;
-pub const MIN_PAYMENTS: usize = 16;
+pub const MIN_BLOCK_OUTPUTS: usize = 16;
+// Before the first subsidy matures, the coinbase supplies all outputs.
+pub const BOOTSTRAP_HEIGHTS: u64 = REWARD_AGE;
+pub const BOOTSTRAP_OUTPUTS: usize = MIN_BLOCK_OUTPUTS;
+const _: () = assert!(TAIL_SUBSIDY >= MIN_BLOCK_OUTPUTS as u64);
 /// Reserve one byte of slot numbers for miner outputs. The index alone
 /// determines maturity, even for references across a history cutoff.
 pub const FIRST_PAYMENT_INDEX: u32 = 256;
@@ -120,22 +122,23 @@ pub const fn subsidy(height: u64) -> u64 {
     }
 }
 
-pub const fn coinbase_outputs(height: u64) -> usize {
-    if height == 0 {
-        0
-    } else if height <= BOOTSTRAP_HEIGHTS {
-        BOOTSTRAP_OUTPUTS
+/// Every non-genesis master pays at least one reward. Count all payment
+/// outputs, including change and every member of a renewal batch.
+pub const fn coinbase_outputs(payment_outputs: usize) -> usize {
+    if payment_outputs < MIN_BLOCK_OUTPUTS {
+        MIN_BLOCK_OUTPUTS - payment_outputs
     } else {
         1
     }
 }
 
-pub const fn minimum_payments(height: u64) -> usize {
-    if height <= BOOTSTRAP_HEIGHTS {
-        0
-    } else {
-        MIN_PAYMENTS
+/// Assign indivisible leftover atoms to the first slots in order.
+pub fn reward_share(total: u64, count: usize, slot: u32) -> Option<u64> {
+    if count > MIN_BLOCK_OUTPUTS || slot as usize >= count {
+        return None;
     }
+    let n = count as u64;
+    Some(total / n + u64::from(u64::from(slot) < total % n))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -367,6 +370,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reward_split_covers_every_shortfall_and_preserves_every_atom() {
+        for (outputs, count) in [
+            (0, 16),
+            (1, 15),
+            (5, 11),
+            (14, 2),
+            (15, 1),
+            (16, 1),
+            (64, 1),
+        ] {
+            assert_eq!(coinbase_outputs(outputs), count);
+        }
+        for count in 1..=MIN_BLOCK_OUTPUTS {
+            for total in [INITIAL_SUBSIDY, TAIL_SUBSIDY, TAIL_SUBSIDY + 1, u64::MAX] {
+                let shares: Vec<_> = (0..count as u32)
+                    .map(|i| reward_share(total, count, i).unwrap())
+                    .collect();
+                assert_eq!(shares.iter().sum::<u64>(), total);
+                assert!(shares.is_sorted_by(|a, b| a >= b));
+                assert!(shares[0] - shares[count - 1] <= 1);
+                assert_eq!(reward_share(total, count, count as u32), None);
+            }
+        }
+        assert_eq!(reward_share(6000, 0, 0), None);
+        assert_eq!(reward_share(6000, 17, 0), None);
+    }
+
+    #[test]
     fn block_one_repeats_without_genesis_or_bootstrap() {
         assert_eq!(block_number(0), 0);
         assert_eq!(block_number(HISTORY_LIMIT), 691_200);
@@ -375,8 +406,7 @@ mod tests {
             let first = next_height(last);
             assert_eq!(block_number(first), 1);
             assert_eq!(subsidy(first), TAIL_SUBSIDY);
-            assert_eq!(coinbase_outputs(first), 1);
-            assert_eq!(minimum_payments(first), MIN_PAYMENTS);
+            assert_eq!(coinbase_outputs(0), MIN_BLOCK_OUTPUTS);
         }
         let mut h = 0;
         for _ in 0..MAX_HEIGHT + CYCLE {

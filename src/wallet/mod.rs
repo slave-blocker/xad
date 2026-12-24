@@ -6,7 +6,7 @@ pub use scan::{SaleBound, ScanReport, ScanWarning, sale_bound};
 pub mod swap;
 mod vault;
 
-use crate::crypto::{clsag::key_image, curve::Compressed};
+use crate::crypto::clsag::key_image;
 use crate::ledger::Ledger;
 use crate::output::{Account, Address, Opening, Payment, Role};
 use crate::protocol::{OutputId, RETAIN, expiry, linear_height, previous_period};
@@ -15,7 +15,7 @@ use crate::transaction::fail_stop::funding::serial::Serial;
 use crate::transaction::{self, Action, Spend, Transaction};
 use crate::{Error, Hash, Result, require};
 use rand_core::{CryptoRngCore, OsRng};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use swap::Session;
 
 // An ordinary receipt is unavailable once either identifier was consumed.
@@ -184,63 +184,6 @@ impl Wallet {
         Ok(balance)
     }
 
-    /// Fund each missing payment with a different mature coin. Keep the
-    /// whole amount in this wallet and never consume a pending payment.
-    pub(crate) fn mining_payments(
-        &self,
-        chain: &Ledger,
-        count: usize,
-        pending: &BTreeSet<Compressed>,
-    ) -> Result<Vec<Transaction>> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let mut reserved = pending.clone();
-        for session in self.sessions.values() {
-            reserved.extend(session.funding_images(chain));
-        }
-        let mut coins = Vec::with_capacity(count);
-        let index = chain.decoys();
-        let current = previous_period(chain.next_height());
-        require(
-            has_ring(index.iter().copied(), current, chain.next_height()),
-            "a complete renewal batch is needed until current outputs mature",
-        )?;
-        for coin in self.unspent(chain, Some(current)) {
-            if !coin.id.eligible(chain.next_height()) {
-                continue;
-            }
-            let amount = coin.units(chain.next_scale())?;
-            if amount > 0
-                && reserved.insert(key_image(coin.opening.secret).compress())
-                && reserved.insert(Serial::new(coin.opening.debit)?.marker())
-            {
-                coins.push((coin, amount));
-                if coins.len() == count {
-                    break;
-                }
-            }
-        }
-        require(
-            coins.len() == count,
-            "insufficient mature miner inputs for required payments",
-        )?;
-        let to = self.address();
-        coins
-            .into_iter()
-            .map(|(coin, amount)| {
-                transaction::build(
-                    chain,
-                    &index,
-                    &[coin],
-                    &mut [Payment::ordinary(to, amount)],
-                    0,
-                    &mut OsRng,
-                )
-            })
-            .collect()
-    }
-
     /// New payments and fees always use four decimal places.
     pub fn send_atoms(
         &self,
@@ -312,6 +255,12 @@ impl Wallet {
             fee,
             &mut OsRng,
         )
+    }
+}
+
+impl From<&Wallet> for Address {
+    fn from(wallet: &Wallet) -> Self {
+        wallet.address()
     }
 }
 

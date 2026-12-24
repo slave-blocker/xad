@@ -283,15 +283,14 @@ impl Ledger {
     // Rewards have no wire binding. Retain the checked public credit with
     // the ring witness so a renewal can still be replayed after truncation.
     fn ring_record(&self, id: OutputId, output: &Output) -> RingRecord {
-        use crate::protocol::{FIRST_PAYMENT_INDEX, MINER_SHARE, coinbase_outputs};
+        use crate::protocol::FIRST_PAYMENT_INDEX;
         use crate::transaction::fail_stop::funding::compact::Credit;
         let mut record = output.record();
         if id.index < FIRST_PAYMENT_INDEX {
-            let value = if coinbase_outputs(id.height) > 1 {
-                MINER_SHARE
-            } else {
-                self.master(id.height).expect("retained reward").reward()
-            };
+            let value = self
+                .master(id.height)
+                .and_then(|master| master.reward_amount(id.index))
+                .expect("validated retained reward slot");
             record.credit = Credit::reward(output, value);
         }
         record

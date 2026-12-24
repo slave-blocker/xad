@@ -101,7 +101,7 @@ pub const HELP: &str = "XAD isolated development console
   node new ID | node use ID          Create or select a local node
   connect ID [RTT_MS] | disconnect ID  Manage a simulated direct link
   sample ID STRAND                   Compare public mempools
-  template STRAND                    Show round, peers, reservations and rollover needs
+  template STRAND                    Show round, peers and reserved payments
   tick MILLISECONDS                  Advance relay and five-second template rounds
   sync ID [STRAND]                   Compare linked histories across all strands
   sides STRAND HEIGHT                Show direct and indirect side confirmations
@@ -128,8 +128,8 @@ pub const HELP: &str = "XAD isolated development console
   pay-funded FROM NAME|HEX STRAND AMOUNT FEE  Submit a payment with a separate proof
   funded NAME STRAND                 List checked unspent receipts only
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
-  pay FROM TO STRAND AMOUNT FEE      Send a compact payment with the conservation proof
-  pay-offline FROM TO STRAND AMOUNT FEE  Alias for pay. All payments support offline assembly
+  pay FROM TO STRAND AMOUNT FEE      Pay an open wallet name or a public address in hex
+  pay-offline FROM TO STRAND AMOUNT FEE  Alias for pay. The recipient can be offline
   renew-share NAME STRAND HEIGHT INDEX [TO]
                                      Print one signed submission for the full value less one atom
                                      TO is an open wallet name or address hex. Omit for self.
@@ -518,12 +518,6 @@ impl Console {
                 let strand = strand(s)?;
                 let (round, peers, reserved) = node.template_status(strand);
                 println!("Round {round}   qualifying peers {peers}   reserved payments {reserved}");
-                let (blocks, batches) = node.rollover_status(strand);
-                if blocks > 0 {
-                    println!(
-                        "Rollover   {blocks} blocks still require a batch each   {batches} public batches fit individually for native mining"
-                    );
-                }
             }
             ["sample", id, s] => {
                 let score = self
@@ -779,7 +773,7 @@ impl Console {
                 println!("Submitted {id}   payment {bytes} bytes   detached proof {extra} bytes");
             }
             ["pay" | "pay-offline", from, to, s, value, fee] => {
-                let recipient = self.wallet(to)?.address();
+                let recipient = self.recipient(to)?;
                 let tx = self.wallet(from)?.send_atoms(
                     node.ledger(strand(s)?),
                     recipient,
@@ -1042,7 +1036,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renewal_accepts_an_offline_address_and_rejects_bad_destinations() -> Result<()> {
+    fn payments_and_renewals_share_a_checked_address_parser() -> Result<()> {
         let console = Console::new()?;
         let address = Wallet::new().address();
         let hex = mining::hex(&address.bytes());

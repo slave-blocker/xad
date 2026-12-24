@@ -16,7 +16,6 @@ use crate::relay::{
 };
 use crate::ticket::{Difficulties, RandomX, Solution, Tips, VerifyWork};
 use crate::transaction::{Effects, Transaction};
-use crate::wallet::Wallet;
 use crate::{Error, Hash, Result, require};
 pub use choice::SideConfirmations;
 pub(crate) use history::{Fork, History};
@@ -26,31 +25,6 @@ use std::sync::Arc;
 use templates::{Agreement, Signer};
 
 const POOL_BYTES: usize = 64 * 1024 * 1024;
-
-/// An address suffices if the selected payments meet the minimum. Supplying
-/// a wallet also authorizes zero-fee transfers back to that wallet.
-pub struct Miner<'a> {
-    address: Address,
-    wallet: Option<&'a Wallet>,
-}
-
-impl From<Address> for Miner<'_> {
-    fn from(address: Address) -> Self {
-        Self {
-            address,
-            wallet: None,
-        }
-    }
-}
-
-impl<'a> From<&'a Wallet> for Miner<'a> {
-    fn from(wallet: &'a Wallet) -> Self {
-        Self {
-            address: wallet.address(),
-            wallet: Some(wallet),
-        }
-    }
-}
 
 struct Pending {
     tx: Arc<Transaction>,
@@ -356,12 +330,12 @@ impl Node {
             .collect()
     }
 
-    /// Assemble from the local public mempool and any required miner payments.
-    pub fn assemble<'a>(
+    /// Only the payout address is needed, even with no public payments.
+    pub fn assemble(
         &self,
         solution: Solution,
         timestamp: u64,
-        miner: impl Into<Miner<'a>>,
+        miner: impl Into<Address>,
     ) -> Result<Block> {
         self.ensure_running()?;
         let miner = miner.into();
@@ -377,25 +351,8 @@ impl Node {
                 .all(|s| self.history.knows(s, &solution.ticket().parent(s))),
             "unknown ticket side reference",
         )?;
-        let mut packing = self.pools[strand.index()].select(chain, solution.extra_bytes());
-        let missing = packing.missing_payments();
-        if missing > 0 {
-            require(
-                packing.mandatory_batch_blocks() == 0,
-                "rollover needs a complete public renewal batch that fits this block",
-            )?;
-            let wallet = miner
-                .wallet
-                .ok_or(Error("miner wallet required for missing payments"))?;
-            let pending = &self.pools[strand.index()].effects.images;
-            for tx in wallet.mining_payments(chain, missing, pending)? {
-                require(
-                    packing.push(&tx, tx.bytes().len()),
-                    "required payments exceed block weight",
-                )?;
-            }
-        }
-        let block = Block::assemble(solution, timestamp, miner.address, packing, &mut OsRng)?;
+        let packing = self.pools[strand.index()].select(chain, solution.extra_bytes());
+        let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
         chain.check_payment_trail(block.transactions())?;
         require(
             block.bytes().len() <= block.master().weight_limit(chain.weight_limit()),

@@ -81,8 +81,10 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let (mut chain, mut dir, mut people) = parents(start, false)?;
     let replay = if start != 0 {
         assert_eq!(chain.height, LOOP_START + 1);
-        let parent = Ledger::wrapped_test_parent(
+        let parent = Ledger::test_parent_at_cut(
             chain.strand(),
+            MAX_HEIGHT,
+            40_000,
             chain
                 .outputs
                 .iter()
@@ -145,33 +147,22 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let height = chain.next_height();
     let standard = crate::difficulty::History::default().weight_limit();
     let mut packing = Packing::at_rollover(height, chain.next_scale(), standard);
-    assert_eq!(packing.missing_payments(), 16);
     assert!(packing.push_public(&tx, bytes.len()));
-    assert_eq!(packing.missing_payments(), 0);
     // Simulate the cached wire charge for a batch with additional ranges.
     let mut extended = Packing::at_rollover(height, chain.next_scale(), standard);
     assert!(!extended.push_priority(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, crate::block::BATCH_BLOCK_FLOOR));
     assert!(extended.push_public(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, bytes.len()));
-    // Reuse a transaction solely to charge its wire cost. Both packing
-    // passes must share the same limit, even with ample room in the block.
-    let roomy = || {
-        Packing::at_rollover(
-            height,
-            chain.next_scale(),
-            crate::difficulty::MAX_BLOCK_BYTES,
-        )
-    };
-    let mut scarce = roomy();
-    assert_eq!(scarce.plan_rollover([bytes.len(); 10].into_iter()), 10);
-    assert!(scarce.push_priority(&tx, bytes.len()));
-    assert!(!scarce.push_public(&tx, bytes.len()));
-    let mut surplus = roomy();
-    assert_eq!(surplus.plan_rollover([bytes.len(); 11].into_iter()), 11);
-    assert!(surplus.push_priority(&tx, bytes.len()));
-    assert!(surplus.push_public(&tx, bytes.len()));
-    assert!(!surplus.push_public(&tx, bytes.len()));
+    // With no mandatory batches at later heights, both passes can use
+    // the available capacity. Only exercise packing here, not double spends.
+    let mut roomy = Packing::at_rollover(
+        height,
+        chain.next_scale(),
+        crate::difficulty::MAX_BLOCK_BYTES,
+    );
+    assert!(roomy.push_priority(&tx, bytes.len()));
+    assert!(roomy.push_public(&tx, bytes.len()));
     let miner = Account::generate(&mut OsRng);
     let mut tips = [[0; 32]; crate::protocol::STRANDS];
     tips[chain.strand().index()] = chain.anchor;
@@ -187,6 +178,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
     block.master().verify(chain.anchor, 1, &mut Work)?;
     block.verify_payments(&chain)?;
     assert_eq!(block.slave_count(), 2);
+    assert_eq!(block.coinbase().outputs().len(), 1);
     assert_eq!(
         block.master().weight_limit(600_000),
         crate::block::BATCH_BLOCK_FLOOR
@@ -236,18 +228,12 @@ fn check_signed_batch(start: u64) -> Result<()> {
         let mut node = crate::node::Node::new();
         *node.history.ledger_mut(strand) = replay.clone();
         node.connect(1, crate::relay::Direction::Outgoing)?;
-        assert_eq!(node.rollover_status(strand), (10, 0));
         let stem = node.submit(tx.clone(), 0)?.expect("one outgoing stem");
-        assert_eq!(node.rollover_status(strand), (10, 0));
-        assert_eq!(
-            node.assemble(test_solution(node.tips()), height * 120, miner.address())
-                .err(),
-            Some(Error(
-                "rollover needs a complete public renewal batch that fits this block"
-            ))
-        );
+        let quiet = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
+        assert_eq!(quiet.transactions().count(), 0);
+        assert_eq!(quiet.coinbase().outputs().len(), 16);
+        quiet.verify_payments(&replay)?;
         node.receive(1, stem.packet, 1)?;
-        assert_eq!(node.rollover_status(strand), (10, 1));
         let selected = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
         assert_eq!(selected.master().renewal_batches(), 1);
         assert_eq!(selected.transactions().next().unwrap().id(), tx.id());

@@ -6,7 +6,8 @@ use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode};
 use crate::ledger::SegmentReport;
 use crate::node::templates::INTERVAL_MS;
-use crate::node::{FundingMode, Miner, Node, choice};
+use crate::node::{FundingMode, Node, choice};
+use crate::output::Address;
 use crate::protocol::Strand;
 use crate::relay::{Direction, Dispatch, Inventory, Packet, Peer, Reputation};
 use crate::ticket::{RandomX, Solution, VerifyWork};
@@ -179,12 +180,12 @@ impl Network {
     }
 
     /// Use the selected node’s local copy of each public transaction.
-    pub fn assemble<'a>(
+    pub fn assemble(
         &self,
         local: Peer,
         solution: Solution,
         timestamp: u64,
-        miner: impl Into<Miner<'a>>,
+        miner: impl Into<Address>,
     ) -> Result<Block> {
         self.node(local)?.assemble(solution, timestamp, miner)
     }

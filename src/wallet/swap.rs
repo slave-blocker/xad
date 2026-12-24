@@ -229,25 +229,6 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn funding_images(
-        &self,
-        chain: &Ledger,
-    ) -> impl Iterator<Item = crate::crypto::curve::Compressed> + '_ {
-        let strand = chain.strand();
-        let leg = if self.initiator {
-            self.offer.first
-        } else {
-            self.offer.second
-        };
-        let active = leg.strand == strand
-            && self.offer.anchor(strand) == chain.period_anchor()
-            && check_swap_window(chain.next_height(), leg.refund_at).is_ok();
-        self.funding
-            .iter()
-            .filter(move |tx| active && tx.strand() == strand)
-            .flat_map(Transaction::images)
-    }
-
     pub fn id(&self) -> Hash {
         self.offer.id()
     }

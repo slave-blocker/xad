@@ -21,14 +21,14 @@ fn pool(h: u64, slots: &[(u64, u64)], fees: u64) -> MasterPool {
     MasterPool::from_bytes(&bytes).unwrap()
 }
 
-// Independent closed form for a period. Early renewals keep the period
-// moving. Renew the rest on the last eligible master, before expiry.
+// Independent closed form for a period with optional early renewals.
+// Renew the rest on the last eligible master, before expiry.
 fn statement(height: u64, total: u64) -> MasterPool {
     let boundary = previous_period(height);
     let offset = height - boundary;
     let gross = |n: u64| match n {
         RETAIN => total,
-        _ if boundary == 0 => 0,
+        _ if boundary == 0 || total == 0 => 0,
         _ => n.min(SPEND_AGE) * EARLY,
     };
     let moved = gross(offset) - gross(offset - 1);
@@ -80,7 +80,7 @@ fn live_state_repeats_without_carrying_a_lifetime_counter() {
         subsidies: RESERVE,
         imported: RETAINED_LIMIT,
         required_opening: RETAINED_LIMIT,
-        opening_floor: RESERVE + MINIMUM_ROLLOVER,
+        opening_floor: RESERVE,
         reduction: RESERVE,
         previous: RETAINED_LIMIT,
         current: 0,
@@ -176,8 +176,8 @@ fn snapshot(height: u64, remaining: u64, expired: u64, reduced: u64) -> Result<P
 #[test]
 fn snapshots_require_an_admissible_prior_opening() {
     let h = HISTORY_LIMIT;
-    let kept = INITIAL + MINIMUM_ROLLOVER;
-    let expired = INITIAL - MINIMUM_ROLLOVER;
+    let kept = INITIAL;
+    let expired = INITIAL;
     snapshot(h, kept, expired, 0).unwrap();
     for wrong in [expired - 1, expired + 1, u64::MAX] {
         assert!(snapshot(h, kept, wrong, 0).is_err());
@@ -185,10 +185,10 @@ fn snapshots_require_an_admissible_prior_opening() {
     assert!(snapshot(h, kept, expired - 1, 1).is_err());
     assert!(snapshot(h, RETAINED_LIMIT, 0, maximum_reduction(h) + 1).is_err());
     // At 3N the preceding period paid initial rewards. At 7N it paid tail rewards.
-    let tail = RESERVE + MINIMUM_ROLLOVER;
+    let tail = RESERVE;
     assert!(snapshot(LOOP_START, tail, RESERVE, 0).is_err());
     snapshot(MAX_HEIGHT, tail, RESERVE, 0).unwrap();
-    assert!(snapshot(MAX_HEIGHT, tail, RETAINED_LIMIT, 0).is_err());
+    assert!(snapshot(MAX_HEIGHT, tail, RETAINED_LIMIT + 1, 0).is_err());
     assert!(snapshot(MAX_HEIGHT + RETAIN, tail, RESERVE, 0).is_err());
 }
 
@@ -233,7 +233,7 @@ fn rollover_preserves_old_backing_until_the_next_cut() {
     }
     let live = window.finish().unwrap();
     full.check_live(LOOP_START + 11, live).unwrap();
-    assert_eq!(live.opening_floor, RESERVE + MINIMUM_ROLLOVER);
+    assert_eq!(live.opening_floor, RESERVE);
     assert_eq!(live, reconstruct(4 * RETAIN + 11));
     assert_eq!(full.pool_balance(MAX_HEIGHT), Some(live.previous));
     assert_eq!(full.pool_balance(LOOP_START), Some(live.previous));
@@ -251,13 +251,36 @@ fn rollover_preserves_old_backing_until_the_next_cut() {
 }
 
 #[test]
-fn a_boundary_with_only_subsidies_cannot_have_passed_rollover() {
-    let minimum = RESERVE + MINIMUM_ROLLOVER;
+fn a_quiet_boundary_needs_only_its_retained_subsidies() {
     assert_eq!(
-        opening(3 * RETAIN, minimum - 1),
-        Err(Error("boundary omits mandatory renewals"))
+        snapshot(3 * RETAIN, RESERVE - 1, INITIAL, 0),
+        Err(Error("boundary omits retained subsidies"))
     );
-    opening(3 * RETAIN, minimum).unwrap();
+    opening(3 * RETAIN, RESERVE).unwrap();
+}
+
+#[test]
+fn periods_without_payments_expire_only_the_previous_issuance() -> Result<()> {
+    let mut full = PoolLedger::default();
+    for period in 0..4 {
+        let last = (period + 1) * RETAIN;
+        let mut window = Window::new(last)?;
+        let before = full.supply();
+        for height in period * RETAIN + 1..=last {
+            let master = statement(height, 0);
+            feed(&mut window, height, &master)?;
+            full.apply_amounts(height, master.created(), master.fees(), master.deductions())?;
+        }
+        let live = window.finish()?;
+        full.check_live(last, live)?;
+        assert_eq!(live.imported, 0);
+        assert_eq!(live.remaining(), RETAIN * subsidy(last));
+        if last >= HISTORY_LIMIT {
+            live.check_cut(before, full.supply())?;
+            assert_eq!(full.supply().expired, before.remaining);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -302,6 +325,42 @@ fn old_residual_cancels_but_the_origin_of_imports_still_matters() {
     live.check_cut(extra, surplus.supply()).unwrap();
     exact.check_live(boundary + RETAIN, live).unwrap();
     surplus.check_live(boundary + RETAIN, live).unwrap();
+}
+
+#[test]
+fn missing_headers_allow_the_smallest_separately_rounded_split() {
+    for boundary in [HISTORY_LIMIT, LOOP_START] {
+        let reward = subsidy(boundary);
+        for reduction in [0, 1, maximum_reduction(boundary)] {
+            let ratio = Ratio {
+                kept: RETAINED_LIMIT,
+                before: RETAINED_LIMIT + reduction,
+            };
+            let minimum = (1..=MIN_BLOCK_OUTPUTS)
+                .map(|count| {
+                    (0..count as u32)
+                        .map(|slot| {
+                            let amount =
+                                crate::protocol::reward_share(reward, count, slot).unwrap();
+                            ratio.divide(amount).0
+                        })
+                        .sum::<u64>()
+                })
+                .min()
+                .unwrap();
+            if reduction == 1 {
+                assert_eq!(minimum, reward - MIN_BLOCK_OUTPUTS as u64);
+            }
+            assert_eq!(
+                locked_subsidies(boundary, boundary + 1, reduction),
+                (REWARD_AGE - 1) * minimum
+            );
+            assert_eq!(
+                locked_subsidies(boundary, boundary + REWARD_AGE, reduction),
+                0
+            );
+        }
+    }
 }
 
 #[test]
@@ -361,23 +420,20 @@ fn a_renewal_must_leave_locked_subsidies_even_without_old_bodies() {
 }
 
 #[test]
-fn each_early_block_needs_its_own_import_even_after_a_surplus() {
+fn early_blocks_allow_zero_batches_but_no_unfunded_fees() {
     for boundary in [RETAIN, HISTORY_LIMIT, LOOP_START, MAX_HEIGHT - RETAIN] {
         for offset in 1..=SPEND_AGE {
             let h = boundary + offset;
-            assert_eq!(
-                check_batches(h, boundary, 0, 0, 0),
-                Err(Error("missing rollover funding"))
-            );
+            check_batches(h, boundary, 0, 0, 0).unwrap();
+            assert!(check_batches(h, boundary, 0, 1, 0).is_err());
             for count in [1, 2, SPEND_AGE] {
                 let fees = count * BATCH_FEES;
                 check_batches(h, boundary, fees + count, fees, count).unwrap();
+                assert!(check_batches(h, boundary, fees + count, fees + 1, count).is_err());
             }
         }
-        // Only the import requirement ends. The block still needs payments.
         let next = boundary + SPEND_AGE + 1;
-        check_batches(next, boundary, 0, 0, 0).unwrap();
-        assert_eq!(crate::protocol::minimum_payments(next), 16);
+        check_batches(next, boundary, 0, 1, 0).unwrap();
     }
 }
 
@@ -403,7 +459,12 @@ fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
     assert!(feed(&mut window, 2, &pool(2, &[(1, INITIAL_SUBSIDY - 1)], 0)).is_err());
     let h = RETAIN + 1;
     let mut window = Window::new(HISTORY_LIMIT).unwrap();
-    assert!(feed(&mut window, h, &pool(h, &[], 0)).is_err());
+    feed(
+        &mut Window::new(HISTORY_LIMIT).unwrap(),
+        h,
+        &pool(h, &[], 0),
+    )
+    .unwrap();
     assert!(feed(&mut window, h, &pool(h, &[(1, EARLY)], BATCH_FEES)).is_err());
     let batch = pool(h, &[(RETAIN, EARLY)], BATCH_FEES);
     assert!(window.push(h, subsidy(h) + BATCH_FEES, &batch, 0).is_err());

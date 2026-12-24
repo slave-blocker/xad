@@ -143,34 +143,50 @@ fees and rewards all use four decimal places. The console reads bare integers
 as atoms. For example, `5` and `0.0005XAD` are equivalent. A fifth decimal
 place is rejected, even when it is zero.
 
-| Block numbers on one strand | Subsidy | Coinbase outputs | Minimum payments |
-| --- | ---: | ---: | ---: |
-| First pass, 1–60 | 26.4 XAD | 16 × 1.65 XAD | 0 |
-| First pass, 61–691,200 | 26.4 XAD | 1 | 16 |
-| Every later pass, 1–691,200 | 0.6 XAD | 1 | 16 |
+Each non-genesis master must create **at least 16 outputs**. Count every
+payment output, including change and each of the 64 outputs in a complete
+renewal batch. For `P` such outputs, the single public coinbase has exactly
+`max(1, 16 − P)` outputs. No miner self-payments are required.
+
+| Payment outputs | Coinbase outputs | Total outputs |
+| ---: | ---: | ---: |
+| 0 | 16 | 16 |
+| 5 | 11 | 16 |
+| 15 | 1 | 16 |
+| 16 | 1 | 17 |
+| 64 | 1 | 65 |
+
+Divide the subsidy plus validated fees by the coinbase output count using
+integer atoms. Give one extra atom to each of the first slots until the
+remainder is exhausted. For example, 6,000 atoms split eleven ways give
+five outputs of 546 atoms and six of 545. Every node checks each slot.
 
 **691,200 is followed by 1.** Only genesis has number 0. The first
-691,200 masters finish the initial subsidy schedule permanently. Each
-strand advances independently. In the console a number refers to the
-matching retained block. The number alone cannot identify an archived block.
+691,200 masters pay 26.4000 XAD each. Every later master pays 0.6000 XAD
+before fees. With no payments, the miner receives 16 × 1.6500 XAD during
+the initial schedule or 16 × 0.0375 XAD thereafter. The public block
+number alone cannot identify an archived block.
 
-Rewards mature after 60 blocks. At height 61, the 16 outputs from height 1
-are the only mature rewards. They must fund 16 separate payments. If the
-public mempool is short, the miner needs enough eligible wallet outputs to
-fill the remaining slots with genuine current-period self-transfers.
+Rewards mature after 60 blocks and payment outputs after ten. A strand
+can continue through a [period change](src/transaction/RENEWALS.md#rollover-and-availability)
+with an empty mempool. The miner needs only a payout address. Expiring
+funds still need a confirmed renewal before their deadline.
 
-The first ten masters of every later 16-month period each need a complete
-renewal batch. The first such period starts at block 345,601, before the
-first history cut. Each batch supplies 64 signed renewals, satisfying the
-minimum of 16 while current outputs are immature.
-
-Use `template 2` to see how many of those blocks remain on strand 2 and how
-many public batches fit individually. The local miner saves a batch for
-each later mandatory block when possible. **A strand can still stall** if
-it runs out. See [rollover availability](src/transaction/RENEWALS.md#rollover-and-availability)
-for the limits of this policy.
+**Consensus change.** The new validator reads previously valid version 8
+blocks. The signed summary uses a previously zero byte for extra reward
+slots after bootstrap. Upgrade all nodes together. Older validators can
+reject blocks with fewer than 16 signed payments after height 60.
 
 See [protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
+
+### Paying an offline recipient
+
+Bob can give Alice the hex printed by `address bob` and disconnect.
+Alice can use `pay alice ADDRESS_HEX 2 1.0000XAD 0.0001XAD` or the
+`pay-offline` alias. Both commands also accept an open wallet name.
+The sender needs a local ledger to construct the payment. The commands
+submit to the selected node, and confirmation still requires mining.
+Bob can scan later without taking part in signing or relay.
 
 ### Payment selection and storage
 
@@ -409,10 +425,10 @@ mining and network latency.
 The test retains every slave body. It measures individual candidate
 payments at heights 61 and 71 on strand 0, before any history cut.
 Single-output transfers pay zero fees. Two-output payments pay one atom.
-At height 61 the two-input case measures an individual payment only.
-The block must use all 16 mature rewards for 16 separate payments.
-The test confirms those ordinary payments without attachments and uses
-their mature outputs for the private cases. Later expiry conversions
+The historical version 6 test used the 16 mature rewards for 16 separate
+payments at height 61. It measured the two-input case separately. It
+confirmed the payments without attachments and used their mature outputs
+for the private cases. Later expiry conversions
 can require larger proofs.
 
 ### Reporting a verified failure

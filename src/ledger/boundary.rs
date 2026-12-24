@@ -190,18 +190,19 @@ impl Decode for Boundary {
 
 #[cfg(test)]
 impl Ledger {
-    // A sparse, synthetic seal for the signed rollover test. The next
+    // A sparse, synthetic seal for rollover tests. The next
     // master must pass normal replay checks using only these witnesses.
-    pub(crate) fn wrapped_test_parent(
+    pub(crate) fn test_parent_at_cut(
         strand: Strand,
+        height: u64,
+        imported: u64,
         witnesses: BTreeMap<OutputId, RingRecord>,
     ) -> Result<Self> {
-        use crate::amount::RESERVE;
-        use crate::protocol::MAX_HEIGHT;
-        let mut bytes = RESERVE.bytes();
+        use crate::protocol::subsidy;
+        let mut bytes = (RETAIN * subsidy(height - RETAIN)).bytes();
         0u64.encode(&mut bytes);
         bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
-        (RESERVE + 40_000).encode(&mut bytes);
+        (RETAIN * subsidy(height) + imported).encode(&mut bytes);
         let mut hashes = witnesses
             .iter()
             .map(|(&id, &record)| member_digest(id, record))
@@ -209,9 +210,9 @@ impl Ledger {
         hashes.sort_unstable();
         let boundary = Boundary {
             strand,
-            height: MAX_HEIGHT,
+            height,
             history: History::default(),
-            pools: PoolLedger::read(MAX_HEIGHT, &mut Reader::new(&bytes))?,
+            pools: PoolLedger::read(height, &mut Reader::new(&bytes))?,
             raw_tip: [3; 32],
             hashes,
             witnesses,

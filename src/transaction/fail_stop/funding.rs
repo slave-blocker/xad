@@ -3,7 +3,7 @@
 use super::*;
 use crate::ledger::Ledger;
 use crate::output::{Account, Address};
-use crate::protocol::{FIRST_PAYMENT_INDEX, coinbase_outputs, previous_period};
+use crate::protocol::{FIRST_PAYMENT_INDEX, previous_period};
 use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, LazyLock};
 
@@ -92,11 +92,9 @@ impl Binding {
             .ok_or(Error("missing funding ring output"))?;
         if id.index < FIRST_PAYMENT_INDEX {
             let master = chain.master(id.height).ok_or(Error("missing reward"))?;
-            let value = if coinbase_outputs(id.height) > 1 {
-                MINER_SHARE
-            } else {
-                master.reward()
-            };
+            let value = master
+                .reward_amount(id.index)
+                .ok_or(Error("missing reward slot"))?;
             return Ok(Self::public(value));
         }
         output

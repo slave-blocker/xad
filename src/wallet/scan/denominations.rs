@@ -33,10 +33,10 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    pub(super) fn mature(&mut self, height: u64, reward: u64) {
-        // All bootstrap shares are exact multiples. Later, reward fees
-        // become available for reuse only after the reward matures.
-        self.allowance += distance(height, reward);
+    pub(super) fn mature(&mut self, height: u64, share: u64) {
+        // Distances of the individual shares can exceed the distance of
+        // the whole reward. Count them only once they can be spent.
+        self.allowance += distance(height, share);
     }
 
     pub(super) fn check(

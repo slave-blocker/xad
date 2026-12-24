@@ -1,13 +1,11 @@
 //! A single input-free coinbase in the last slave spends the signed
-//! allocation. Only the bootstrap coinbase has multiple outputs.
+//! allocation. Each slot's value follows from the total and the split count.
 use super::{Effects, Slave, View};
 use crate::amount::DecimalScale;
 use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::hash;
 use crate::output::{Address, Output};
-use crate::protocol::{
-    BOOTSTRAP_HEIGHTS, INITIAL_SUBSIDY, MINER_SHARE, Strand, coinbase_outputs, subsidy,
-};
+use crate::protocol::{MIN_BLOCK_OUTPUTS, Strand, reward_share, subsidy};
 use crate::{Error, Hash, Result, require};
 use rand_core::CryptoRngCore;
 
@@ -35,17 +33,6 @@ impl Coinbase {
     pub fn outputs(&self) -> &[Output] {
         &self.outputs
     }
-
-    fn output_amount(&self) -> Result<u64> {
-        require(self.height > 0, "genesis has no coinbase")?;
-        if self.height <= BOOTSTRAP_HEIGHTS {
-            // No spend can mature during bootstrap, so there are no fees.
-            require(self.amount == INITIAL_SUBSIDY, "incorrect bootstrap reward")?;
-            Ok(MINER_SHARE)
-        } else {
-            Ok(self.amount)
-        }
-    }
 }
 
 impl Encode for Coinbase {
@@ -67,7 +54,7 @@ impl Decode for Coinbase {
         let amount = u64::decode(input)?;
         let count = usize::from(u8::decode(input)?);
         require(
-            height != 0 && count == coinbase_outputs(height),
+            height != 0 && (1..=MIN_BLOCK_OUTPUTS).contains(&count),
             "wrong coinbase output count",
         )?;
         let outputs = (0..count)
@@ -94,18 +81,23 @@ impl Slave {
         strand: Strand,
         miner: Address,
         total: u64,
+        count: usize,
         scale: DecimalScale,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self> {
-        let count = coinbase_outputs(height);
+        require(
+            height > 0 && (1..=MIN_BLOCK_OUTPUTS).contains(&count),
+            "invalid reward allocation",
+        )?;
         let mut coinbase = Coinbase {
             strand,
             height,
             amount: total,
             outputs: Vec::with_capacity(count),
         };
-        let amount = coinbase.output_amount()?;
-        for _ in 0..count {
+        for i in 0..count {
+            let amount =
+                reward_share(total, count, i as u32).ok_or(Error("invalid reward slot"))?;
             coinbase
                 .outputs
                 .push(Output::reward(miner, strand, amount, scale, rng)?);
@@ -121,7 +113,7 @@ impl Slave {
         self.coinbase.as_ref()
     }
 
-    pub(crate) fn check_coinbase(&self, strand: Strand, total: u64) -> Result<()> {
+    pub(crate) fn check_coinbase(&self, strand: Strand, total: u64, count: usize) -> Result<()> {
         let tx = self.coinbase().ok_or(Error("missing coinbase"))?;
         require(self.transactions.is_empty(), "mixed coinbase slave")?;
         require(
@@ -129,12 +121,10 @@ impl Slave {
             "wrong coinbase context",
         )?;
         require(tx.amount == total, "incorrect coinbase amount")?;
-        require(
-            tx.outputs.len() == coinbase_outputs(self.height),
-            "wrong coinbase output count",
-        )?;
-        let amount = tx.output_amount()?;
-        for output in tx.outputs() {
+        require(tx.outputs.len() == count, "wrong coinbase output count")?;
+        for (i, output) in tx.outputs().iter().enumerate() {
+            let amount =
+                reward_share(total, count, i as u32).ok_or(Error("invalid reward slot"))?;
             output.check_reward(amount)?;
         }
         Ok(())
@@ -151,4 +141,26 @@ impl Slave {
         }
         Ok(())
     }
+}
+
+#[test]
+fn rejects_wrong_reward_count_total_or_remainder_order() -> Result<()> {
+    let height = crate::protocol::HISTORY_LIMIT + 1;
+    let strand = Strand::new(0)?;
+    let mut slave = Slave::rewards(
+        height,
+        strand,
+        crate::wallet::Wallet::new().address(),
+        6000,
+        11,
+        DecimalScale::at_height(height),
+        &mut rand_core::OsRng,
+    )?;
+    slave.check_coinbase(strand, 6000, 11)?;
+    assert!(slave.check_coinbase(strand, 6000, 10).is_err());
+    assert!(slave.check_coinbase(strand, 6001, 11).is_err());
+    // The total is still 6000 but the extra atom belongs in an earlier slot.
+    slave.coinbase.as_mut().unwrap().outputs.swap(0, 10);
+    assert!(slave.check_coinbase(strand, 6000, 11).is_err());
+    Ok(())
 }

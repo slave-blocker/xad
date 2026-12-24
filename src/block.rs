@@ -11,11 +11,12 @@ use crate::crypto::{curve::Compressed, hash, relation::Proof};
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::{Address, Output};
 use crate::pool::MasterPool;
-use crate::protocol::Strand;
-use crate::protocol::minimum_payments;
+use crate::protocol::{
+    BOOTSTRAP_HEIGHTS, MIN_BLOCK_OUTPUTS, Strand, coinbase_outputs, reward_share,
+};
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
 use crate::transaction::{
-    BATCH_SIZE, Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, Transaction, View,
+    BATCH_SIZE, Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, PAYMENT_LIMIT, Transaction, View,
 };
 use crate::{Error, Hash, Result, require};
 use rand_core::CryptoRngCore;
@@ -32,6 +33,7 @@ const MASTER_FORMAT: u8 = 0x78;
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
 const MAX_SLAVE_IMAGES: usize = BATCH_SIZE;
+const _: () = assert!(MAX_SLAVE_PAYMENTS <= u8::MAX as usize);
 const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_SLAVE_PAYMENTS);
 const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_INPUTS);
 const _: () = assert!(BATCH_SIZE * MIN_SIGNED_INPUT_BYTES > SLAVE_TARGET_BYTES);
@@ -59,7 +61,13 @@ impl Slave {
         packing::check_size(self.transaction_count(), bytes.len())?;
         Ok(Summary {
             hash: hash(b"slave", &[&bytes]),
-            payments: self.transactions.len() as u16,
+            payments: self.transactions.len() as u8,
+            extra_rewards: match self.coinbase() {
+                Some(tx) if self.height > BOOTSTRAP_HEIGHTS => {
+                    tx.outputs().len().saturating_sub(1) as u8
+                }
+                _ => 0,
+            },
             images: self
                 .transactions
                 .iter()
@@ -126,7 +134,11 @@ impl Decode for Slave {
 #[derive(Clone, PartialEq, Eq)]
 struct Summary {
     hash: Hash,
-    payments: u16,
+    payments: u8,
+    // Reuse the zero high byte of the former u16 payment count. The first
+    // 60 rewards still have 16 implicit slots. All earlier valid summaries
+    // therefore keep their exact bytes and signatures.
+    extra_rewards: u8,
     images: Vec<Compressed>,
 }
 
@@ -138,6 +150,7 @@ impl Summary {
     }
 
     fn signed_payments(&self) -> Result<usize> {
+        require(self.extra_rewards == 0, "reward count outside coinbase")?;
         let groups = usize::from(self.payments);
         if self.is_batch() {
             return Ok(BATCH_SIZE);
@@ -155,6 +168,7 @@ impl Encode for Summary {
     fn encode(&self, out: &mut Vec<u8>) {
         self.hash.encode(out);
         self.payments.encode(out);
+        self.extra_rewards.encode(out);
         put_list(&self.images, out);
     }
 }
@@ -162,14 +176,38 @@ impl Encode for Summary {
 impl Decode for Summary {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let hash = input.array()?;
-        let payments = u16::decode(input)?;
+        let payments = u8::decode(input)?;
+        let extra_rewards = u8::decode(input)?;
         let images = input.list(MAX_SLAVE_IMAGES)?;
         Ok(Self {
             hash,
             payments,
+            extra_rewards,
             images,
         })
     }
+}
+
+#[test]
+fn earlier_signed_summaries_keep_their_bytes() -> Result<()> {
+    // Both the bootstrap and single-output coinbases used the zero count.
+    for (payments, inputs) in [(0u16, 0), (1, 1), (1, BATCH_SIZE), (2, 3)] {
+        let mut original = [9u8; 32].bytes();
+        payments.encode(&mut original);
+        put_list(
+            &vec![[1u8; crate::crypto::curve::WIDTH]; inputs],
+            &mut original,
+        );
+        let mut summary = Summary::from_bytes(&original)?;
+        assert_eq!(summary.bytes(), original);
+        assert_eq!(summary.extra_rewards, 0);
+        if payments != 0 {
+            summary.signed_payments()?;
+            summary.extra_rewards = 1;
+            assert!(summary.signed_payments().is_err());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -185,6 +223,14 @@ struct Master {
 }
 
 impl Master {
+    fn reward_outputs(&self) -> usize {
+        if self.height <= BOOTSTRAP_HEIGHTS {
+            MIN_BLOCK_OUTPUTS
+        } else {
+            1 + usize::from(self.slaves.last().expect("checked coinbase").extra_rewards)
+        }
+    }
+
     fn check_layout(&self) -> Result<()> {
         let (last, payments) = self
             .slaves
@@ -205,11 +251,20 @@ impl Master {
         let count = payments
             .iter()
             .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
-        require(
-            count >= minimum_payments(self.height),
-            "too few signed payments",
-        )?;
         let fees = self.pool.fees();
+        if self.height <= BOOTSTRAP_HEIGHTS {
+            require(
+                count == 0 && last.extra_rewards == 0 && fees == 0,
+                "invalid initial allocation",
+            )?;
+        }
+        // The signed summaries bound the possible number of outputs.
+        // The actual bodies must establish the exact count before acceptance.
+        require(
+            (coinbase_outputs(count * PAYMENT_LIMIT)..=coinbase_outputs(count))
+                .contains(&self.reward_outputs()),
+            "impossible reward output count",
+        )?;
         self.pool.check_balance(self.height, fees)?;
         require(
             self.reward == miner::reward_total(self.height, fees)?,
@@ -364,6 +419,21 @@ impl SignedMaster {
         self.master.reward
     }
 
+    pub fn reward_outputs(&self) -> usize {
+        self.master.reward_outputs()
+    }
+
+    pub fn reward_amount(&self, slot: u32) -> Option<u64> {
+        reward_share(self.reward(), self.reward_outputs(), slot)
+    }
+
+    pub(crate) fn check_output_count(&self, payments: usize) -> Result<()> {
+        require(
+            self.reward_outputs() == coinbase_outputs(payments),
+            "wrong reward split for payment outputs",
+        )
+    }
+
     pub fn pool(&self) -> &MasterPool {
         &self.master.pool
     }
@@ -398,7 +468,7 @@ impl SignedMaster {
             .ok_or(Error("unknown slave index"))?;
         require(body.height == self.height(), "wrong slave height")?;
         if index + 1 == self.slave_count() {
-            body.check_coinbase(self.strand(), self.reward())?;
+            body.check_coinbase(self.strand(), self.reward(), self.reward_outputs())?;
         } else {
             require(body.coinbase.is_none(), "unexpected coinbase")?;
         }
@@ -542,6 +612,7 @@ impl Block {
             "wrong transaction strand",
         )?;
         let fees = total_fees(transactions.clone())?;
+        let rewards = coinbase_outputs(transactions.clone().map(|tx| tx.outputs().len()).sum());
         let pool = MasterPool::rollover(packing.height, packing.carry, fees, transactions)?;
         let reward = miner::reward_total(packing.height, fees)?;
         bodies.push(Slave::rewards(
@@ -549,6 +620,7 @@ impl Block {
             strand,
             miner,
             reward,
+            rewards,
             packing.scale,
             rng,
         )?);
@@ -576,6 +648,8 @@ impl Block {
             self.signed.slave_count() == self.bodies.len(),
             "wrong slave count",
         )?;
+        self.signed
+            .check_output_count(self.transactions().map(|tx| tx.outputs().len()).sum())?;
         for (index, body) in self.bodies.iter().enumerate() {
             self.signed.check_slave(index, body)?;
         }

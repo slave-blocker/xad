@@ -3,7 +3,7 @@
 use super::{Trail, records::Frame};
 use crate::amount::{DecimalScale, Ratio};
 use crate::ledger::{Ledger, PoolLedger};
-use crate::protocol::{FIRST_PAYMENT_INDEX, REWARD_AGE, SPEND_AGE, previous_period};
+use crate::protocol::{REWARD_AGE, SPEND_AGE, previous_period};
 use crate::{Error, Result, require};
 
 /// Gross public debits, in the units of the master that paid them.
@@ -79,11 +79,7 @@ fn reduced_hold(frame: &Frame, ratio: Ratio) -> u64 {
     }
     // The sum of n separately rounded outputs can trail the rounded
     // total by at most n-1 atoms. No payment is assumed to be positive.
-    let count = frame
-        .groups
-        .last()
-        .map_or(0, |g| g.end - FIRST_PAYMENT_INDEX);
-    let slack = u64::from(count.saturating_sub(1));
+    let slack = u64::from(frame.payment_outputs().saturating_sub(1));
     ratio.divide(amount).0.saturating_sub(slack)
 }
 
@@ -108,8 +104,12 @@ impl Trail {
             if age >= REWARD_AGE {
                 break;
             }
-            // Only single-output rewards can straddle a reduction.
-            let reward = DecimalScale::at_height(frame.height).value_at(frame.reward, scale)?;
+            // A cutoff rounds each immature reward output separately.
+            let reward = DecimalScale::at_height(frame.height).reward_at(
+                frame.reward,
+                frame.reward_outputs(),
+                scale,
+            )?;
             let held = if age < SPEND_AGE {
                 payment_hold(frame, scale)
             } else {

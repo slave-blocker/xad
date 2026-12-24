@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     Hash, SafetyProof,
-    codec::{Decode, Encode},
+    codec::{Decode, Encode, Reader},
     network::Network,
     node::Node,
-    protocol::Strand,
+    protocol::{INITIAL_SUBSIDY, Strand, coinbase_outputs},
     ticket::{VerifyWork, test_solution},
     wallet::{SaleBound, Wallet},
 };
@@ -27,11 +27,22 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     };
     let mut marker = None;
     for n in 1..=61 {
+        if n == 61 {
+            // Explicitly spend the first mature share. The recipient and
+            // change outputs leave 14 slots for the subsidy and one-atom fee.
+            let tx = wallet
+                .send(node.ledger(strand), wallet.address(), 500, 1)
+                .unwrap();
+            assert_eq!(tx.outputs().len(), 2);
+            node.submit(tx, 0).unwrap();
+        }
         let block = node
             .assemble(test_solution(node.tips()), n * 120, &wallet)
             .unwrap();
         if n == 61 {
-            assert_eq!(block.transactions().count(), 16);
+            assert_eq!(block.transactions().count(), 1);
+            assert_eq!(block.master().reward_outputs(), 14);
+            assert_eq!(block.master().reward(), INITIAL_SUBSIDY + 1);
             marker = block
                 .transactions()
                 .next()
@@ -63,7 +74,7 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     );
     let full = wallet.scan_report(node.ledger(strand)).unwrap();
     assert_eq!(full.warning, None);
-    assert_eq!(full.ordinary_spends[&61], 16);
+    assert_eq!(full.ordinary_spends[&61], 1);
     node.set_slave_window(strand, 0).unwrap();
     assert_eq!(node.ledger(strand).audit_live_supply().unwrap(), live);
     let compact = wallet.scan_report(node.ledger(strand)).unwrap();
@@ -89,8 +100,16 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     assert_eq!(bound(clean.ledger(strand)), before);
     assert_eq!(
         clean.ledger(strand).funding_payments(61).unwrap().count(),
-        16
+        1
     );
+    for chain in [node.ledger(strand), clean.ledger(strand)] {
+        let frame = frame_at(&chain.trail.frames, 61).unwrap();
+        assert_eq!(frame.miner(0), Some(18_858));
+        assert_eq!(frame.miner(2), Some(18_858));
+        assert_eq!(frame.miner(3), Some(18_857));
+        assert_eq!(frame.miner(13), Some(18_857));
+        assert_eq!(frame.miner(14), None);
+    }
 
     // Simulate an inconsistent accepted input in the test's private copy
     // of the retained facts. No consensus validation rule is bypassed.
@@ -167,12 +186,12 @@ fn retained_frames_follow_chain_order_across_wrap() {
     );
 }
 
-// Exercise only the integer verifier. Use small synthetic rewards so that
-// the aggregate budget and the set of feasible assignments differ.
-fn reward(height: u64, amount: u64) -> Frame {
+// Exercise only the integer verifier. Assign this synthetic value to
+// each share so the aggregate budget and feasible assignments differ.
+fn reward(height: u64, share: u64) -> Frame {
     Frame {
         height,
-        reward: amount,
+        reward: share * coinbase_outputs(0) as u64,
         bodies: Bodies::Local(Arc::new([])),
         groups: vec![],
         debit: Spend::default(),
@@ -180,10 +199,15 @@ fn reward(height: u64, amount: u64) -> Frame {
 }
 
 fn payment_frame(height: u64, payments: Vec<Transfer>) -> Frame {
-    let groups = (1..=payments.len())
-        .map(|n| records::Group {
-            end: FIRST_PAYMENT_INDEX + n as u32,
-            ..Default::default()
+    let mut end = FIRST_PAYMENT_INDEX;
+    let groups = payments
+        .iter()
+        .map(|tx| {
+            end += u32::from(tx.outputs);
+            records::Group {
+                end,
+                ..Default::default()
+            }
         })
         .collect();
     Frame {
@@ -191,6 +215,35 @@ fn payment_frame(height: u64, payments: Vec<Transfer>) -> Frame {
         bodies: Bodies::Local(payments.into()),
         ..reward(height, 0)
     }
+}
+
+#[test]
+fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
+    use crate::amount::RETAINED_LIMIT;
+    use crate::protocol::{LOOP_START, MAX_HEIGHT, RETAIN, TAIL_SUBSIDY};
+
+    // At a one-atom shortfall every positive share here loses one atom.
+    let mut bytes = 0u64.bytes();
+    1u64.encode(&mut bytes);
+    bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
+    RETAINED_LIMIT.encode(&mut bytes);
+    let pools = crate::ledger::PoolLedger::read(MAX_HEIGHT, &mut Reader::new(&bytes))?;
+    let payments = [1, 2, 2].map(|outputs| Transfer {
+        fee: 1,
+        moved: 0,
+        outputs,
+        rows: vec![],
+    });
+    let mut frame = payment_frame(MAX_HEIGHT, payments.into());
+    frame.reward = TAIL_SUBSIDY + 3;
+    assert_eq!(frame.reward_outputs(), 11);
+    let mut trail = Trail::default();
+    trail.frames.push_back(Arc::new(frame));
+    let pool = trail.spend_pool(LOOP_START + 1, &pools)?;
+    assert_eq!(pool.locked_rewards, TAIL_SUBSIDY + 3 - 11);
+    assert_eq!(pool.previous_ceiling, RETAINED_LIMIT - pool.locked_rewards);
+    assert_eq!(pool.current_ceiling, 0);
+    Ok(())
 }
 
 #[test]
@@ -259,8 +312,7 @@ fn separate_receipts_can_exceed_backing_without_a_public_contradiction() {
             outputs: 2,
             rows: vec![ring.clone()],
         };
-        let mut frame = payment_frame(136, vec![payment]);
-        frame.groups[0].end += 1;
+        let frame = payment_frame(136, vec![payment]);
         trail.stage_observed(frame, DecimalScale::default(), &receipts, &receipts)
     };
     assert!(check(&[]).is_ok());
@@ -334,8 +386,7 @@ fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
     };
     let check = |tx: &Transfer| -> Result<()> {
         let tx = Transfer::from_bytes(&tx.bytes())?;
-        let mut frame = payment_frame(RETAIN + 61, vec![tx]);
-        frame.groups[0].end = FIRST_PAYMENT_INDEX + BATCH_SIZE as u32;
+        let frame = payment_frame(RETAIN + 61, vec![tx]);
         trail.stage(frame, DecimalScale::default(), &BTreeMap::new())?;
         Ok(())
     };

@@ -3,7 +3,7 @@
 use super::super::Stored;
 use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
-use crate::protocol::{FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, coinbase_outputs};
+use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, coinbase_outputs, reward_share};
 use crate::transaction::{BATCH_SIZE, PAYMENT_LIMIT, Transaction};
 use crate::{Error, RING_SIZE, Result, require};
 use std::sync::Arc;
@@ -252,6 +252,7 @@ impl Frame {
             count == master.images().count(),
             "payment trail differs from master input count",
         )?;
+        master.check_output_count(self.payment_outputs() as usize)?;
         require(
             crate::protocol::subsidy(self.height).checked_add(fees) == Some(self.reward),
             "payment trail differs from miner allocation",
@@ -272,9 +273,18 @@ impl Frame {
         }
     }
 
+    pub fn payment_outputs(&self) -> u32 {
+        self.groups
+            .last()
+            .map_or(0, |g| g.end - FIRST_PAYMENT_INDEX)
+    }
+
+    pub fn reward_outputs(&self) -> usize {
+        coinbase_outputs(self.payment_outputs() as usize)
+    }
+
     pub fn miner(&self, slot: u32) -> Option<u64> {
-        let count = coinbase_outputs(self.height);
-        (slot < count as u32).then_some(if count > 1 { MINER_SHARE } else { self.reward })
+        reward_share(self.reward, self.reward_outputs(), slot)
     }
 
     pub fn group(&self, slot: u32) -> Option<usize> {

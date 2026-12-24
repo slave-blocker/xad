@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     block::Block, codec::Decode, network::Network, protocol::MINER_SHARE, ticket::test_solution,
-    transaction::FundingInvoice,
+    transaction::FundingInvoice, wallet::Wallet,
 };
 
 struct Work;
@@ -230,14 +230,57 @@ fn capability_and_blob_limits() {
 }
 
 #[test]
+fn quiet_strand_reaches_maturity_after_cut_without_a_batch() -> Result<()> {
+    use crate::protocol::{HISTORY_LIMIT, REWARD_AGE, TAIL_SUBSIDY};
+    let s = Strand::new(0)?;
+    let mut node = Node::new();
+    *node.history.ledger_mut(s) =
+        Ledger::test_parent_at_cut(s, HISTORY_LIMIT, 0, Default::default())?;
+    let before = node.ledger(s).supply().remaining;
+    let miner = Wallet::new();
+    let receiver = Wallet::new();
+    for offset in 1..=REWARD_AGE {
+        let time = (HISTORY_LIMIT + offset) * 120;
+        let block = node.assemble(test_solution(node.tips()), time, miner.address())?;
+        assert_eq!(block.number(), offset);
+        assert_eq!(block.transactions().count(), 0);
+        assert_eq!(block.outputs().count(), 16);
+        assert_eq!(block.reward(), TAIL_SUBSIDY);
+        assert!((0..16).all(|slot| block.master().reward_amount(slot) == Some(375)));
+        accept(&mut node, &block);
+    }
+    let chain = node.ledger(s);
+    assert_eq!(chain.pool_balance(HISTORY_LIMIT), Some(before));
+    assert_eq!(chain.supply().remaining, before + REWARD_AGE * TAIL_SUBSIDY);
+    assert_eq!(miner.balance(chain)?.spendable, u128::from(TAIL_SUBSIDY));
+    let tx = miner.send(chain, receiver.address(), 100, 1)?;
+    node.submit(tx, 0)?;
+    node.tick(600_000);
+    let time = (HISTORY_LIMIT + REWARD_AGE + 1) * 120;
+    let block = node.assemble(test_solution(node.tips()), time, miner.address())?;
+    assert_eq!(block.coinbase().outputs().len(), 14);
+    assert_eq!(block.reward(), TAIL_SUBSIDY + 1);
+    accept(&mut node, &block);
+    assert_eq!(receiver.balance(node.ledger(s))?.total, 100);
+    Ok(())
+}
+
+#[test]
 fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     const FEE: u64 = 1;
     let s = Strand::new(0)?;
     let mut node = Node::new();
     let owner = Wallet::new();
     let buyer = Wallet::new();
+    let second = Wallet::new();
+    let third = Wallet::new();
     for height in 1..=60 {
-        let block = node.assemble(test_solution(node.tips()), height * 120, &owner)?;
+        let miner = match height {
+            2 => &second,
+            3 => &third,
+            _ => &owner,
+        };
+        let block = node.assemble(test_solution(node.tips()), height * 120, miner)?;
         accept(&mut node, &block);
     }
     let chain = node.ledger(s);
@@ -268,6 +311,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     node.submit(tx, 0)?;
     node.tick(u64::MAX / 2);
     let block = node.assemble(test_solution(node.tips()), 61 * 120, &owner)?;
+    assert_eq!(block.coinbase().outputs().len(), 14);
     assert!(
         block
             .transactions()
@@ -278,6 +322,42 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         buyer.balance(node.ledger(s))?.total,
         u128::from(MINER_SHARE / 2)
     );
+    let quiet = node.assemble(test_solution(node.tips()), 62 * 120, owner.address())?;
+    assert_eq!(quiet.coinbase().outputs().len(), 16);
+    accept(&mut node, &quiet);
+
+    // Three independent spends create five outputs including two change outputs.
+    for (sender, amount) in [(&owner, MINER_SHARE - FEE), (&second, 500), (&third, 500)] {
+        let tx = sender.send(node.ledger(s), buyer.address(), amount, FEE)?;
+        node.submit(tx, 0)?;
+    }
+    node.tick(u64::MAX / 2);
+    let block = node.assemble(test_solution(node.tips()), 63 * 120, owner.address())?;
+    assert_eq!(block.transactions().count(), 3);
+    assert_eq!(block.outputs().count(), 16);
+    assert_eq!(block.coinbase().outputs().len(), 11);
+    assert_eq!(block.reward(), 264_003);
+    assert!(block.master().check_output_count(4).is_err());
+    assert!(block.master().check_output_count(6).is_err());
+    for slot in 0..11 {
+        assert_eq!(
+            block.master().reward_amount(slot),
+            Some(if slot < 3 { 24_001 } else { 24_000 })
+        );
+    }
+    for (limit, fits) in [
+        (block.bytes().len(), true),
+        (block.bytes().len() - 1, false),
+    ] {
+        let mut packing = crate::block::Packing::for_chain(node.ledger(s), limit);
+        assert_eq!(
+            block
+                .transactions()
+                .all(|tx| packing.push_public(tx, tx.bytes().len())),
+            fits
+        );
+    }
+    accept(&mut node, &block);
     Ok(())
 }
 

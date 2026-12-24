@@ -162,21 +162,10 @@ fn supported(ballots: &[&Ballot]) -> Vec<Hash> {
 }
 
 impl Pool {
-    fn packing(&self, chain: &Ledger, proof_bytes: usize) -> (Packing, usize) {
-        let mut packing =
-            Packing::for_chain(chain, chain.weight_limit().saturating_sub(proof_bytes));
-        let public_batches = self.entries.values().filter_map(|entry| {
-            (entry.embargo.is_none()
-                && entry.tx.signed_payments() == crate::transaction::BATCH_SIZE)
-                .then_some(entry.bytes)
-        });
-        let ready = packing.plan_rollover(public_batches);
-        (packing, ready)
-    }
-
     /// Both local packing and live block review use this exact byte budget.
     pub(super) fn reserved(&self, chain: &Ledger, proof_bytes: usize) -> (Packing, BTreeSet<Hash>) {
-        let (mut selected, _) = self.packing(chain, proof_bytes);
+        let mut selected =
+            Packing::for_chain(chain, chain.weight_limit().saturating_sub(proof_bytes));
         let mut ids = BTreeSet::new();
         for id in &self.agreement.ordered {
             if let Some(p) = self.entries.get(id)
@@ -191,13 +180,6 @@ impl Pool {
 }
 
 impl Node {
-    /// Mandatory blocks remaining and individually fitting public batches
-    /// for native mining. New blocks and reorgs can change both counts.
-    pub fn rollover_status(&self, strand: Strand) -> (usize, usize) {
-        let (packing, ready) = self.pools[strand.index()].packing(self.ledger(strand), 0);
-        (packing.mandatory_batch_blocks(), ready)
-    }
-
     pub(crate) fn drop_templates(&mut self) {
         for pool in &mut self.pools {
             pool.agreement = Agreement::default();

@@ -260,7 +260,8 @@ mod tests {
     fn permanent_genesis_does_not_replace_a_missing_boundary_pin() -> Result<()> {
         let strand = Strand::new(0)?;
         let genesis = Ledger::new(strand);
-        let suffix = Ledger::wrapped_test_parent(strand, Default::default())?;
+        let suffix =
+            Ledger::test_parent_at_cut(strand, crate::protocol::MAX_HEIGHT, 0, Default::default())?;
         let missing = Err(Error("independent boundary pin required"));
         assert_eq!(ancestor(&genesis, &suffix), missing);
         assert_eq!(ancestor(&suffix, &genesis), missing);

@@ -14,8 +14,8 @@ use crate::block::SignedMaster;
 use crate::ledger::Ledger;
 use crate::output::{Output, Role};
 use crate::protocol::{
-    FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN, REWARD_AGE, SPEND_AGE, coinbase_outputs,
-    linear_height, previous_period, subsidy,
+    FIRST_PAYMENT_INDEX, OutputId, RETAIN, REWARD_AGE, SPEND_AGE, linear_height, previous_period,
+    reward_share, subsidy,
 };
 use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
@@ -67,6 +67,8 @@ struct Changes {
     payment_receipts: u128,
     largest_payment_output: u64,
     mined: u128,
+    // Older rewards owned by this wallet, rounded separately at the cut.
+    adjusted_mined: u128,
     spent: u128,
     migrated: u128,
     deviations: denominations::Changes,
@@ -152,14 +154,10 @@ impl Observations {
         let height = id.height;
         let change = self.changes.entry(height).or_default();
         if id.index < FIRST_PAYMENT_INDEX {
-            let expected = if coinbase_outputs(height) > 1 {
-                MINER_SHARE
-            } else {
-                chain
-                    .master(height)
-                    .ok_or(Error("missing reward"))?
-                    .reward()
-            };
+            let expected = chain
+                .master(height)
+                .and_then(|master| master.reward_amount(id.index))
+                .ok_or(Error("missing reward output"))?;
             if amount != expected {
                 return Ok(warning(
                     height,
@@ -193,6 +191,9 @@ impl Observations {
         // At most two periods survive. A spend between retained periods
         // uses the same reduction as the tip. Round each opening separately.
         let adjusted = DecimalScale::at_height(height).value_at(amount, chain.next_scale())?;
+        if id.index < FIRST_PAYMENT_INDEX {
+            change.adjusted_mined += u128::from(adjusted);
+        }
         if let Some(at) = spent {
             self.changes.entry(at).or_default().migrated += u128::from(adjusted);
         } else {
@@ -221,7 +222,7 @@ impl Observations {
             if pool.fees().checked_add(subsidy(height)) != Some(master.reward()) {
                 return Ok(warning(height, "reward differs from subsidy plus fees"));
             }
-            if let Some(issue) = period.check(height, pool.created(), master.reward(), change) {
+            if let Some(issue) = period.check(master, change) {
                 return Ok(Some(issue));
             }
             if let Some(issue) = self.check_payments(chain, master, change, &mut period) {
@@ -291,19 +292,21 @@ impl Observations {
         {
             let height = master.height();
             while linear_height(reward_height, height) > height.saturating_sub(REWARD_AGE) {
-                // There is exactly one reward output this far past bootstrap.
+                let reward = chain.master(reward_height).ok_or(Error("missing reward"))?;
+                let total = DecimalScale::at_height(reward_height).reward_at(
+                    reward.reward(),
+                    reward.reward_outputs(),
+                    chain.next_scale(),
+                )?;
+                // Held receipts and reversed migrations already account for
+                // the wallet's own slots, even if it owns only part of a split.
                 let own = self
                     .changes
                     .get(&reward_height)
-                    .is_some_and(|c| c.mined > 0);
-                if !own {
-                    let reward = chain
-                        .master(reward_height)
-                        .ok_or(Error("missing reward"))?
-                        .reward();
-                    let scale = DecimalScale::at_height(reward_height);
-                    required += u128::from(scale.value_at(reward, chain.next_scale())?);
-                }
+                    .map_or(0, |c| c.adjusted_mined);
+                required += u128::from(total)
+                    .checked_sub(own)
+                    .ok_or(Error("wallet rewards exceed public allocation"))?;
                 reward_height -= 1;
             }
             if required > available {
@@ -327,7 +330,7 @@ struct Period {
     wallet: u128,
     locked: u128,
     own_locked: u128,
-    rewards: VecDeque<(u128, u128)>,
+    rewards: VecDeque<(u64, usize, u128)>,
     bootstrap_inputs: usize,
     // One ceiling per height in this period, starting just after its boundary.
     unseen: Vec<u64>,
@@ -353,29 +356,31 @@ impl Period {
         }
     }
 
-    fn advance_rewards(&mut self, height: u64, reward: u64, mined: u128) {
+    fn advance_rewards(&mut self, height: u64, reward: u64, outputs: usize, mined: u128) {
         if self.rewards.len() == REWARD_AGE as usize {
-            let (total, own) = self.rewards.pop_front().expect("full reward window");
-            self.locked -= total;
+            let (total, count, own) = self.rewards.pop_front().expect("full reward window");
+            self.locked -= u128::from(total);
             self.own_locked -= own;
-            self.denominations.mature(height, total as u64);
-            let shares = coinbase_outputs(height - REWARD_AGE);
-            self.maturity.add(total as u64 / shares as u64, shares);
+            for slot in 0..count as u32 {
+                let amount = reward_share(total, count, slot).expect("validated reward slot");
+                self.denominations.mature(height, amount);
+                self.maturity.add(amount, 1);
+            }
         }
-        let reward = u128::from(reward);
-        self.rewards.push_back((reward, mined));
-        self.locked += reward;
+        self.rewards.push_back((reward, outputs, mined));
+        self.locked += u128::from(reward);
         self.own_locked += mined;
     }
 
-    fn check(
-        &mut self,
-        height: u64,
-        credit: u64,
-        reward: u64,
-        change: Changes,
-    ) -> Option<ScanWarning> {
-        self.advance_rewards(height, reward, change.mined);
+    fn check(&mut self, master: &SignedMaster, change: Changes) -> Option<ScanWarning> {
+        let height = master.height();
+        let credit = master.pool().created();
+        self.advance_rewards(
+            height,
+            master.reward(),
+            master.reward_outputs(),
+            change.mined,
+        );
         if self.locked > u128::from(credit) {
             return warning(height, "fees exceed potentially mature backing");
         }
@@ -400,7 +405,7 @@ impl Period {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{LOOP_START, MAX_HEIGHT};
+    use crate::protocol::{HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, TAIL_SUBSIDY, coinbase_outputs};
 
     #[test]
     fn wrapped_receipts_stay_in_their_physical_pool() {
@@ -409,5 +414,39 @@ mod tests {
         assert_eq!(receipt_pool(LOOP_START - 30, tip), LOOP_START);
         assert_eq!(receipt_pool(LOOP_START + 1, tip), tip);
         assert_eq!(receipt_pool(MAX_HEIGHT - 1, MAX_HEIGHT), MAX_HEIGHT);
+    }
+
+    #[test]
+    fn quiet_period_unlocks_exact_individual_reward_amounts() -> Result<()> {
+        let mut period = Period::default();
+        for offset in 0..=2 * REWARD_AGE {
+            let height = HISTORY_LIMIT + 1 + offset;
+            let mut activity = maturity::Activity::default();
+            if offset == REWARD_AGE {
+                // Five payment outputs leave eleven shares of 6,007 atoms.
+                activity.inputs = 3;
+                activity.payments = 3;
+                activity.outputs = 5;
+                activity.fees = 7;
+            } else if offset == 2 * REWARD_AGE {
+                activity.inputs = 2;
+                activity.payments = 1;
+                activity.outputs = 1;
+            }
+            let reward = TAIL_SUBSIDY + activity.fees as u64;
+            period.advance_rewards(height, reward, coinbase_outputs(activity.outputs), 0);
+            let credit = (offset + 1) * TAIL_SUBSIDY;
+            let limits = period.payment_limits(height, credit, activity)?;
+            if offset == REWARD_AGE {
+                assert_eq!(limits.batch, 3 * 375 - 7);
+                assert_eq!(limits.output, 375);
+            } else if offset == 2 * REWARD_AGE {
+                // Only one slot gets the extra atom.
+                assert_eq!(limits.output, 547 + 546);
+            } else {
+                assert_eq!(limits.batch, 0);
+            }
+        }
+        Ok(())
     }
 }

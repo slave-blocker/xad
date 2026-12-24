@@ -22,6 +22,19 @@ pub(crate) struct Ratio {
 }
 
 impl Ratio {
+    // At a cut each output rounds down independently. A balanced split
+    // has at most two denominations, regardless of the number of slots.
+    pub(crate) fn split_value(self, total: u64, count: usize) -> u64 {
+        let n = count as u64;
+        let (small, extra) = (total / n, total % n);
+        let base = self.divide(small).0 * (n - extra);
+        if extra == 0 {
+            base
+        } else {
+            base + self.divide(small + 1).0 * extra
+        }
+    }
+
     /// Only the product needs a double-width intermediate. Both operands,
     /// the quotient, the remainder and the live total fit in u64.
     pub fn divide(self, atoms: u64) -> (u64, u64) {
@@ -144,6 +157,18 @@ impl DecimalScale {
             return Ok(units);
         }
         Ok(target.ratio().divide(units).0)
+    }
+
+    pub(crate) fn reward_at(self, total: u64, count: usize, target: Self) -> Result<u64> {
+        require(
+            (1..=crate::protocol::MIN_BLOCK_OUTPUTS).contains(&count),
+            "invalid reward count",
+        )?;
+        if self.precedes(target) && target.shortfall != 0 {
+            Ok(target.ratio().split_value(total, count))
+        } else {
+            self.value_at(total, target)
+        }
     }
 
     pub fn format_xad(self, units: u128) -> String {

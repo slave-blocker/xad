@@ -245,6 +245,36 @@ impl Unlocked {
 }
 
 #[test]
+fn both_payment_commands_accept_an_address_without_opening_the_receiver() -> Result<()> {
+    let mut console = super::Console::new()?;
+    let sender = Unlocked {
+        wallet: Wallet::new(),
+        location: PathBuf::new(),
+        expected: None,
+    };
+    console.wallets.insert("sender".into(), sender);
+    let recipient = super::mining::hex(&Wallet::new().address().bytes());
+    for command in ["pay", "pay-offline"] {
+        // Both forms reach the sender's balance check on an empty ledger.
+        for destination in [recipient.as_str(), "sender"] {
+            assert_eq!(
+                console.payments(&[command, "sender", destination, "2", "100", "1"]),
+                Err(Error(
+                    "insufficient mature current-period funds in one transaction"
+                ))
+            );
+        }
+        assert_eq!(
+            console.payments(&[command, "sender", &recipient[2..], "2", "100", "1"]),
+            Err(Error(
+                "expected an open wallet name or a valid payment address"
+            ))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn wallet_replacement_keeps_one_backup_and_checks_the_writer() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
