@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 pub(super) struct Chain {
     pub(super) height: u64,
     pub(super) anchor: Hash,
+    pub(super) parent: Hash,
+    pub(super) difficulty: u64,
     pub(super) scale: DecimalScale,
     pub(super) outputs: BTreeMap<OutputId, Output>,
 }
@@ -14,6 +16,12 @@ pub(super) struct Chain {
 impl View for Chain {
     fn strand(&self) -> Strand {
         Strand::new(0).unwrap()
+    }
+    fn tip(&self) -> Hash {
+        self.parent
+    }
+    fn difficulty(&self) -> Result<u64> {
+        Ok(self.difficulty)
     }
     fn period_anchor(&self) -> Hash {
         self.anchor
@@ -49,6 +57,8 @@ impl Chain {
         let mut chain = Self {
             height,
             anchor: [0; 32],
+            parent: [0; 32],
+            difficulty: 1,
             scale,
             outputs: BTreeMap::new(),
         };

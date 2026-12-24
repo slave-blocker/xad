@@ -189,6 +189,7 @@ impl Pool {
         &self,
         chain: &Ledger,
         proof_bytes: usize,
+        renewals: &[Hash],
         ages: crate::protocol::SpendAges,
     ) -> (Packing, BTreeSet<Hash>) {
         let mut selected = Packing::for_ticket(chain, proof_bytes);
@@ -222,6 +223,11 @@ impl Pool {
 
         let mut reviewed = BTreeSet::new();
         for (id, pending, rank) in public {
+            if let Some(commitment) = pending.tx.renewal_commitment() {
+                if renewals.binary_search(&commitment).is_err() {
+                    continue;
+                }
+            }
             // Both placement paths check the same work requirement. A
             // rejected bid leaves room for the next eligible candidate.
             if rank != usize::MAX && selected.push_priority(&pending.tx, pending.bytes) {
@@ -277,9 +283,12 @@ impl Node {
     /// Latest window, qualifying peers and reviewed payments for native work.
     pub fn template_status(&self, strand: Strand) -> (u64, usize, usize) {
         let pool = &self.pools[strand.index()];
+        let renewals = self.renewal_candidates([]);
+        let extra = crate::ticket::renewal_bytes(&renewals);
         let (_, ids) = pool.select(
             self.ledger(strand),
-            0,
+            extra,
+            &renewals,
             self.ledger(strand).next_spend_ages(),
         );
         (pool.agreement.round, pool.agreement.voters, ids.len())
@@ -298,6 +307,7 @@ impl Node {
         let (_, mut required) = pool.select(
             chain,
             block.master().extra_bytes(),
+            block.master().renewals(),
             block.master().spend_ages(),
         );
         for tx in block.transactions() {
@@ -335,4 +345,21 @@ impl Node {
             "payment omitted, retry after the next template round",
         ))
     }
+}
+
+#[test]
+fn renewal_candidates_deduplicate_and_stop_at_the_ticket_limit() {
+    let node = Node::new();
+    let limit = crate::ticket::MAX_RENEWALS;
+    let duplicates = (0..limit + 10).rev().flat_map(|i| {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&i.to_be_bytes());
+        [id, id]
+    });
+    let groups = node.renewal_candidates(duplicates);
+    assert_eq!(groups.len(), limit);
+    assert!(groups.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(&groups[0][..8], &10usize.to_be_bytes());
+    assert_eq!(crate::ticket::renewal_bytes(&groups), 4 + 32 * limit);
+    assert_eq!(crate::ticket::renewal_bytes(&[]), 0);
 }

@@ -75,8 +75,7 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Build one offline self-renewal. Only the signed submission and
-    /// masked share leave the wallet. Never send the source ID separately.
+    /// One of the 63 independent contributions. Never send the source ID.
     pub fn renewal_submission(
         &self,
         chain: &Ledger,
@@ -104,6 +103,24 @@ impl Wallet {
         recipient: Address,
         fee: u64,
     ) -> Result<transaction::RenewalSubmission> {
+        let spend = self.renewal_spend(chain, id, fee)?;
+        transaction::RenewalSubmission::for_coin(chain, spend, recipient, fee, self.work_level)
+    }
+
+    /// The last sender signs the collector's prefix for exactly one parent.
+    pub fn renewal_lid(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        recipient: Address,
+        fee: u64,
+        prefix: Hash,
+    ) -> Result<transaction::PendingLid> {
+        let spend = self.renewal_spend(chain, id, fee)?;
+        transaction::PendingLid::for_coin(chain, spend, recipient, fee, self.work_level, prefix)
+    }
+
+    fn renewal_spend(&self, chain: &Ledger, id: OutputId, fee: u64) -> Result<Spend> {
         check_fee(fee)?;
         require(
             older_period(chain.first_height(), chain.next_height())
@@ -118,16 +135,10 @@ impl Wallet {
             spent_at(chain, &opening).is_none(),
             "already spent renewal receipt",
         )?;
-        transaction::RenewalSubmission::for_coin(
-            chain,
-            Spend {
-                id,
-                action: Action::Ordinary,
-                opening,
-            },
-            recipient,
-            fee,
-            self.work_level,
-        )
+        Ok(Spend {
+            id,
+            action: Action::Ordinary,
+            opening,
+        })
     }
 }

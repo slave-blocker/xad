@@ -16,7 +16,7 @@ no network sockets.
 
 ## ⛏️ Mining across eight strands
 
-- 🎟️ **Mining tickets** reference all eight tips. The RandomX result selects the strand to extend.
+- 🎟️ **Mining tickets** reference all eight tips and commit to proposed renewal groups. The RandomX result selects the strand to extend.
 - 🎩📋 **Master blocks** handle the paperwork. Each signed master lists its slave blocks in order, recording each block’s hash, payment count and key images.
 - 📦🥵 **Slave blocks** do the heavy lifting. They carry the transactions, and the last one delivers the miner’s paycheck (the coinbase).
 - 🕸️ **Side confirmations** let a block on one strand depend on a block on another.
@@ -44,6 +44,9 @@ no network sockets.
 > are incompatible. Earlier balances are not converted.
 > Only complete batches can cross the
 > horizon. They reveal the total and the set of old outputs spent.
+> The lid sender must keep the last share private until a ticket wins.
+> Reward totals can already be public. A winning miner can learn the
+> total and still withhold the block.
 
 ## Build and run
 
@@ -364,10 +367,32 @@ old outputs into 64 new ones and publishes the combined value before fees.
 | `renew-share alice 2 HEIGHT INDEX fee 5` | Renew to Alice with a five-atom bid. |
 | `renew-share alice 2 HEIGHT INDEX bob fee 5` | Send to Bob with a five-atom bid. |
 | `renew-add HEX` | Verify one submission and display the directory ID and count. |
-| `renew-submit 2 DIRECTORY` | Recheck and relay a complete group on strand 2. |
-| `renew-drop 2 DIRECTORY` | Discard local work on the group. |
+| `renew-prefix 2 DIRECTORY` | After 63 submissions, give this digest to the last sender. |
+| `renew-lid carol 2 HEIGHT INDEX PREFIX [TO] [fee FEE]` | Sign the lid for the current parent. Keep the member ID and send the lid hex. |
+| `renew-close HEX` | Check the lid and close the batch before preparing work. |
+| `merge prepare SEED_HEX`, `merge load DIFF_HEX BLOCK HASHING`, `merge try NAME NONCE` | Include closed groups in the ticket. A win for a local group pauses assembly. |
+| `renew-request 2 DIRECTORY` | Give the winning ticket to the last sender. |
+| `renew-release carol MEMBER REQUEST` | Verify work locally and send back the masked reply. |
+| `renew-reply 2 DIRECTORY HEX` | Check the last share against the signed lid. |
+| `renew-submit 2 DIRECTORY` | Verify and relay the opened batch. |
+| `merge finish NAME` | Assemble the held win with eligible public payments. |
+| `renew-drop 2 DIRECTORY` | Discard a group locally. |
 
-Give the collector only the signed hex printed by `renew-share`. Check the
+The first 63 senders can disconnect after submitting. Pick one
+destination per payment. The last sender must use `renew-lid` and
+keep the wallet open until it answers the winning ticket. Never send
+an ordinary share for that same source. The console keeps up to 32
+groups in memory. In this example the collector and miner share a node.
+Allow a private relay stem to become public before `merge finish`.
+A miner can finish without a stalled group.
+
+**If the next block misses the batch**, the lid and its reply expire.
+The collector keeps the same 63 eligible submissions in order. Only
+the last sender needs to sign again with the same prefix and the new
+parent. Close the group again with `renew-close` and prepare fresh work.
+Use `renew-forget carol MEMBER` to discard an old pending lid.
+
+For a prefix submission, give the collector only the signed hex. Check the
 destination and fee before signing. An output worth 1.0000 XAD after
 conversion delivers 0.9999 XAD at the default fee or 0.9995 XAD with
 a five-atom bid. Individual fees are public. Distinctive bids can link
@@ -379,11 +404,21 @@ rings of 16. An old balance marked as a candidate can still fail to renew
 if a required output has already been spent or a submission is missing.
 A one-atom balance cannot cover the fee and leave a positive receipt.
 
-**Anyone with all 64 messages can learn the total immediately**, even if
-they never find or publish a block. All 64 senders sign their own work
-stamps. The lowest level determines the group's eligibility for extra space.
-The collector hashes the ordered member IDs from a fresh seed without
-searching for a nonce. See the [implementation and test notes](src/transaction/RENEWALS.md).
+**Who learns what, and when?** The lid signs the ordered prefix, the
+latest strand parent and the next required difficulty. Its sender
+releases the last masked share only after verifying a winning ticket
+that commits to that batch. The recipient can stay offline.
+
+This depends on an independent lid sender who keeps the share private.
+A collector that obtains all 64 ordinary shares separately or controls
+the last sender can compute the total early. Public rewards can also
+give it away. Once disclosed, a total stays known even if a block is
+withheld or replaced.
+
+The block publishes the gross total, fees and spent set. It omits
+individual shares. Knowing 63 gross amounts and the total reveals
+the last amount. See the [renewal notes](src/transaction/RENEWALS.md)
+for the protocol, compatibility and privacy limits.
 
 ### Wallets and swaps
 

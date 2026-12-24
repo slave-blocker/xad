@@ -3,12 +3,14 @@
 use super::{Console, engine, now};
 use rand_core::OsRng;
 use std::fmt::Write;
+use xad::ticket::Solution;
 use xad::ticket::monero::{Job, MergeRequest};
 use xad::{Error, Result};
 
 pub(super) enum Work {
     Requested(MergeRequest),
     Loaded(Job),
+    Won(Solution),
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -44,7 +46,19 @@ impl Console {
                 let seed = decode(seed, 32)?
                     .try_into()
                     .map_err(|_| Error("expected 32-byte seed"))?;
-                let request = MergeRequest::new(self.network.node(local)?.tips(), seed, &mut OsRng);
+                let node = self.network.node(local)?;
+                let mut request = MergeRequest::new(node.tips(), seed, &mut OsRng);
+                let closed = self
+                    .renewals
+                    .iter()
+                    .filter(|((peer, _, _), _)| *peer == local)
+                    .filter_map(|((_, strand, _), batch)| {
+                        batch.commitment_at(node.ledger(*strand)).ok()
+                    });
+                let groups = node.renewal_candidates(closed);
+                if !groups.is_empty() {
+                    request.bind_renewals(groups)?;
+                }
                 println!(
                     "Aux {} {}",
                     hex(&MergeRequest::chain_id()),
@@ -73,17 +87,23 @@ impl Console {
                     nonce.parse().map_err(|_| Error("invalid Monero nonce"))?,
                 )?;
             }
-            _ => return Err(Error("expected merge prepare, load or try")),
+            ["finish", wallet] => {
+                self.wallet(wallet)?;
+                let held = self
+                    .merge
+                    .take_if(|(peer, work)| *peer == local && matches!(work, Work::Won(_)));
+                let Some((_, Work::Won(solution))) = held else {
+                    return Err(Error("no winning ticket on this node"));
+                };
+                self.finish_win(wallet, solution)?;
+            }
+            _ => return Err(Error("expected merge prepare, load, try or finish")),
         }
         Ok(())
     }
 
     fn try_nonce(&mut self, wallet: &str, nonce: u32) -> Result<()> {
-        let miner = &self
-            .wallets
-            .get(wallet)
-            .ok_or(Error("open the named wallet first"))?
-            .wallet;
+        self.wallet(wallet)?;
         let local = self.selected;
         let targets = self.network.node(local)?.difficulties()?;
         let Some((id, Work::Loaded(job))) = &mut self.merge else {
@@ -101,15 +121,39 @@ impl Console {
         );
         if let Some(solution) = result.xad {
             self.merge = None;
-            let time = now()?;
-            let block = self.network.assemble(local, solution, time, miner)?;
-            let strand = block.strand().index();
-            let height = block.number();
-            self.network.node_mut(local)?.accept(block, engine, time)?;
-            println!("XAD {strand} {height}");
+            let mut waiting = false;
+            for ((peer, strand, directory), batch) in &self.renewals {
+                if *peer == local && *strand == solution.strand() && batch.covers(&solution) {
+                    println!(
+                        "Winning ticket held. Use renew-request {} {}",
+                        strand.index(),
+                        hex(directory)
+                    );
+                    waiting = true;
+                }
+            }
+            if waiting {
+                self.merge = Some((local, Work::Won(solution)));
+            } else {
+                self.finish_win(wallet, solution)?;
+            }
         } else {
             println!("XAD -");
         }
+        Ok(())
+    }
+
+    fn finish_win(&mut self, wallet: &str, solution: Solution) -> Result<()> {
+        let local = self.selected;
+        let time = now()?;
+        let miner = self.wallet(wallet)?.address();
+        let block = self.network.assemble(local, solution, time, miner)?;
+        let strand = block.strand().index();
+        let height = block.number();
+        self.network
+            .node_mut(local)?
+            .accept(block, engine(&mut self.engine)?, time)?;
+        println!("XAD {strand} {height}");
         Ok(())
     }
 }

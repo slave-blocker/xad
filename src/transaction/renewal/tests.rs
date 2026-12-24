@@ -5,7 +5,7 @@ use crate::pool::MasterPool;
 use crate::protocol::{
     FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, next_height, previous_period, subsidy,
 };
-use crate::ticket::{VerifyWork, test_solution};
+use crate::ticket::{VerifyWork, test_bound_solution, test_solution};
 use crate::transaction::tests::Chain;
 use rand::seq::SliceRandom;
 
@@ -92,6 +92,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
                 .collect(),
         )?;
         chain.anchor = parent.tip();
+        chain.parent = parent.tip();
         let anchored = Directory::checked(&chain, dir.rings)?;
         assert_ne!(anchored.id, dir.id);
         dir = anchored;
@@ -110,17 +111,17 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let fees = bid + (BATCH_SIZE as u64 - 1) * RENEWAL_FEE;
     let net = people[0].0.units(chain.next_scale())? - bid;
     people[0].1 = Address::from_bytes(&receiver.address().bytes())?;
+    let (last, destination) = people.pop().unwrap();
     for (spend, to) in people {
         let level = WorkLevel::new(u8::from(batch.count() == 0))?;
         let fee = if batch.count() == 0 { bid } else { RENEWAL_FEE };
-        let sub = RenewalSubmission::make(&chain, &dir, spend, to, fee, level)?;
+        let sub = RenewalSubmission::make(&chain, &dir, spend, to, fee, level, None)?;
         let bytes = sub.bytes();
         let copy = RenewalSubmission::from_bytes(&bytes)?;
         if batch.count() == 0 {
             assert!(copy.member.verify(&chain).is_err());
             let mut altered = bytes.clone();
-            let last = altered.len() - 5;
-            altered[last] ^= 1;
+            altered[copy.member.bytes().len()] ^= 1;
             assert!(RenewalSubmission::from_bytes(&altered).is_err());
             assert!(RenewalSubmission::from_bytes(&bytes[..bytes.len() - 1]).is_err());
             let mut other = RenewalBatch::new([0; 32]);
@@ -131,13 +132,124 @@ fn check_signed_batch(start: u64) -> Result<()> {
             assert!(batch.push(&chain, sub).is_err());
             assert_eq!(batch.count(), 1);
             assert!(batch.combine(&chain).is_err());
+            assert!(batch.commitment().is_err());
         }
     }
+    let prefix = batch.prefix()?;
+    assert_eq!(batch.count(), 63);
+    assert!(batch.push(&chain, batch.members[0].clone()).is_err());
+    let sign_lid = |view: &Chain, prefix| {
+        let spend = Spend {
+            id: last.id,
+            action: last.action,
+            opening: Opening {
+                secret: last.opening.secret,
+                debit: last.opening.debit,
+                amount: last.opening.amount,
+                mask: last.opening.mask,
+            },
+        };
+        PendingLid::make(
+            view,
+            &dir,
+            spend,
+            destination,
+            RENEWAL_FEE,
+            WorkLevel::default(),
+            prefix,
+        )
+    };
+    struct Digest(Hash);
+    impl VerifyWork for Digest {
+        fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
+            self.0
+        }
+    }
+    // A competing parent at the same height misses this batch.
+    chain.parent[0] ^= 1;
+    chain.difficulty = 2;
+    let missed = sign_lid(&chain, prefix)?;
+    batch.close_with(&chain, missed.lid().clone())?;
+    let old_id = batch.commitment()?;
+    let old_solution = test_bound_solution([chain.tip(); 8], old_id);
+    let old_request = batch.request(&old_solution)?;
+    let mut weak = [0xff; 32];
+    weak[31] = 0;
+    assert!(
+        missed
+            .release_with(&old_request, &chain, &mut Digest(weak))
+            .is_err()
+    );
+    let old_reply = missed.release_with(&old_request, &chain, &mut Digest([0; 32]))?;
+    batch.add_reply(RenewalReply::from_bytes(&old_reply.bytes())?)?;
+    chain.parent[0] ^= 1;
+    assert!(
+        missed
+            .release_with(&old_request, &chain, &mut Digest([0; 32]))
+            .is_err()
+    );
+    assert!(batch.combine(&chain).is_err());
+    batch.expire(chain.tip());
+    assert_eq!(batch.count(), 63);
+    assert_eq!(batch.prefix()?, prefix);
+    assert!(batch.reply.is_none());
+    assert!(batch.close_with(&chain, missed.lid().clone()).is_err());
+    chain.difficulty = 1;
+    let wrong = sign_lid(&chain, [99; 32])?;
+    assert!(batch.close_with(&chain, wrong.lid().clone()).is_err());
+    let pending = sign_lid(&chain, prefix)?;
+    let lid = RenewalLid::from_bytes(&pending.lid().bytes())?;
+    chain.difficulty = 2;
+    assert!(batch.close_with(&chain, lid.clone()).is_err());
+    chain.difficulty = 1;
+    batch.close_with(&chain, lid)?;
+    assert_eq!(batch.count(), BATCH_SIZE);
+    assert!(batch.add_reply(old_reply).is_err());
+    let mut tips = [[0; 32]; crate::protocol::STRANDS];
+    tips[chain.strand().index()] = chain.tip();
+    let commitment = batch.commitment()?;
+    assert_ne!(commitment, old_id);
+    assert!(batch.combine(&chain).is_err());
+    assert!(batch.request(&test_solution(tips)).is_err());
+    let solution = test_bound_solution(tips, commitment);
+    let request = batch.request(&solution)?.bytes();
+    assert!(request.len() < 512);
+    assert!(RenewalRequest::from_bytes(&request[..request.len() - 1]).is_err());
+    let request = RenewalRequest::from_bytes(&request)?;
+    assert!(
+        pending
+            .release_with(&request, &chain, &mut Digest([1; 32]))
+            .is_err()
+    );
+    assert!(
+        wrong
+            .release_with(&request, &chain, &mut Digest([0; 32]))
+            .is_err()
+    );
+    let reply = pending
+        .release_with(&request, &chain, &mut Digest([0; 32]))?
+        .bytes();
+    let mut altered = reply.clone();
+    altered[32] ^= 1;
+    assert!(
+        batch
+            .add_reply(RenewalReply::from_bytes(&altered)?)
+            .is_err()
+    );
+    batch.add_reply(RenewalReply::from_bytes(&reply)?)?;
+    assert!(batch.add_reply(RenewalReply::from_bytes(&reply)?).is_err());
     let signed = batch.combine(&chain)?;
+    assert_eq!(signed.renewal_commitment(), Some(commitment));
     let bytes = signed.bytes();
     let tx = Transaction::from_bytes(&bytes)?;
     assert_eq!(tx.bytes(), bytes);
     assert_eq!(tx.migration(), expected);
+    chain.parent[1] ^= 1;
+    assert!(tx.verify(&chain).is_err());
+    chain.parent[1] ^= 1;
+    chain.difficulty = 2;
+    assert!(tx.verify(&chain).is_err());
+    chain.difficulty = 1;
     assert_eq!(tx.work_level().level(), 0);
     let mut swapped = tx.clone();
     if let Projection::Batch(seal) = &mut swapped.projection {
@@ -185,9 +297,6 @@ fn check_signed_batch(start: u64) -> Result<()> {
     assert!(roomy.push_priority(&tx, bytes.len()));
     assert!(roomy.push_public(&tx, bytes.len()));
     let miner = Account::generate(&mut OsRng);
-    let mut tips = [[0; 32]; crate::protocol::STRANDS];
-    tips[chain.strand().index()] = chain.anchor;
-    let solution = test_solution(tips);
     let block = Block::assemble(solution, height * 120, miner.address(), packing, &mut OsRng)?;
     let block = Block::from_bytes(&block.bytes())?;
     struct Work;
@@ -251,7 +360,13 @@ fn check_signed_batch(start: u64) -> Result<()> {
         assert_eq!(quiet.coinbase().outputs().len(), 16);
         quiet.verify_payments(&replay)?;
         node.receive(1, stem.packet, 1)?;
-        let selected = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
+        let unbound = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
+        assert_eq!(unbound.master().renewal_batches(), 0);
+        let selected = node.assemble(
+            test_bound_solution(node.tips(), commitment),
+            height * 120,
+            miner.address(),
+        )?;
         assert_eq!(selected.master().renewal_batches(), 1);
         assert_eq!(selected.transactions().next().unwrap().id(), tx.id());
         let before = replay.supply().remaining;
@@ -304,6 +419,7 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
         receiver.address(),
         RENEWAL_FEE,
         WorkLevel::default(),
+        None,
     )?;
     let tx = RenewalSubmission::from_bytes(&sub.bytes())?.member;
     tx.verify_payment(&chain)?;
@@ -322,4 +438,58 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
     let truncated = &proof.as_bytes()[..proof.as_bytes().len() - 1];
     assert!(compact::verify(&chain, &tx, &FundingProof::from_bytes(truncated)?).is_err());
     Ok(())
+}
+
+#[test]
+fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
+    use crate::ticket::{Candidate, RandomX};
+
+    // Test the final sender in isolation with a fixed prefix digest.
+    let (chain, dir, mut people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let strand = chain.strand();
+    let mut node = crate::node::Node::new();
+    *node.history.ledger_mut(strand) = Ledger::test_parent_at_cut(
+        strand,
+        MAX_HEIGHT,
+        40_000,
+        chain
+            .outputs
+            .iter()
+            .map(|(&id, out)| (id, out.record()))
+            .collect(),
+    )?;
+    let view = node.ledger(strand);
+    let directory = Directory::checked(view, dir.rings)?;
+    let (spend, to) = people.pop().unwrap();
+    let pending = PendingLid::make(
+        view,
+        &directory,
+        spend,
+        to,
+        RENEWAL_FEE,
+        WorkLevel::default(),
+        [42; 32],
+    )?;
+    let mut candidate = Candidate::new(node.tips(), &mut OsRng);
+    candidate.bind_renewals(vec![pending.lid().commitment()?])?;
+    let mut targets = [0; crate::protocol::STRANDS];
+    targets[strand.index()] = view.difficulty()?;
+    let mut engine = RandomX::new()?;
+    for nonce in 0..512 {
+        match candidate.attempt(nonce, &targets, &mut engine) {
+            Err(next) => candidate = next,
+            Ok(solution) => {
+                let mut wire = solution.ticket().bytes();
+                wire.push(0); // native work
+                assert_eq!(wire.len(), 353);
+                let request = RenewalRequest::from_bytes(&wire)?;
+                let reply = pending.release(&request, &node, &mut engine)?;
+                assert_eq!(reply.bytes().len(), 124);
+                let other = crate::node::Node::new();
+                assert!(pending.release(&request, &other, &mut engine).is_err());
+                return Ok(());
+            }
+        }
+    }
+    Err(Error("no ticket selected the test strand"))
 }

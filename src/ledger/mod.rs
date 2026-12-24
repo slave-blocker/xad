@@ -529,6 +529,12 @@ impl View for Ledger {
     fn next_height(&self) -> u64 {
         self.next_height()
     }
+    fn tip(&self) -> Hash {
+        self.tip
+    }
+    fn difficulty(&self) -> Result<u64> {
+        self.difficulty()
+    }
     fn period_anchor(&self) -> Hash {
         self.period_anchor()
     }

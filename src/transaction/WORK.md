@@ -48,7 +48,7 @@ They can independently enforce work, fee bounds and balance.
 Use `work alice` to see the current setting or `work alice 3` to select
 level 3 for new transactions. Levels run from 0 to 10. Opening a wallet
 resets it to 0. Existing signed payments keep their level, including
-prepared swap transactions. Wallets never need to respond to a miner.
+prepared swap transactions. The [renewal lid sender](RENEWALS.md#ticket-and-opening) also answers a winning ticket.
 
 | Level | Expected trials | Multiple of 4,096 trials | Ceiling at a 300,000-byte baseline |
 |---:|---:|---:|---:|
@@ -118,8 +118,10 @@ payment. A combined renewal has a zero header stamp. Its seal carries
 in member order. Verification checks the sum against the header fee and
 reconstructs every signed member with its own fee and stamp. Bids from
 1 through 127 atoms occupy one byte each, adding 64 bytes to a batch
-if every bid is in that range. The collector hashes the signed member
-IDs into an ordered chain with a fresh seed and records its final digest.
+if every bid is in that range. The collector hashes the first 63 signed
+IDs in order starting at the directory digest. The last sender signs
+the [lid statement](RENEWALS.md#closing-a-batch) covering that prefix,
+parent and next difficulty. The ticket commits to the resulting group.
 
 Use [XAD's hash function](../crypto/mod.rs), which takes 32 output bytes
 from SHAKE256 after the raw prefix `XAD/dev/1` and the domain and fields,
@@ -134,7 +136,7 @@ digest    = hash("sender/work/v10", seed, little_endian_u32(stamp))
 Nonzero levels require at least `12 + level` leading zero bits, starting
 with the most significant bit of the first digest byte. The statement includes the
 strand, period anchor, inputs, outputs, embedded proofs and the current
-payment tag or renewal directory. A detached proof or masked share is
+payment tag, renewal directory or lid statement. A detached proof or masked share is
 bound by its digest. The CLSAG message uses the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 

@@ -107,6 +107,10 @@ impl MergeRequest {
         }
     }
 
+    pub fn bind_renewals(&mut self, ids: Vec<Hash>) -> Result<()> {
+        self.candidate.bind_renewals(ids)
+    }
+
     pub fn chain_id() -> Hash {
         hash(b"merge/monero/id", &[])
     }
@@ -207,4 +211,62 @@ impl Job {
             monero,
         })
     }
+}
+
+#[test]
+fn renewal_ticket_binds_native_and_merged_work() -> Result<()> {
+    use crate::protocol::STRANDS;
+    use rand_core::OsRng;
+
+    let tips = [[7; 32]; STRANDS];
+    let ids = vec![[2; 32], [1; 32]];
+    let mut native = Candidate::new(tips, &mut OsRng);
+    let unbound = native.ticket.bytes();
+    assert!(native.bind_renewals(vec![[1; 32]; 2]).is_err());
+    native.bind_renewals(ids.clone())?;
+    let encoded = native.ticket.bytes();
+    assert_eq!(encoded.len(), unbound.len() + 68);
+    let mut reader = Reader::new(&encoded);
+    let ticket = Ticket::read(&mut reader, true)?;
+    assert_eq!(ticket.renewals(), &[[1; 32], [2; 32]]);
+    assert_eq!(reader.remaining(), 0);
+    let mut repeated = encoded.clone();
+    repeated[encoded.len() - 32..].fill(1);
+    assert!(Ticket::read(&mut Reader::new(&repeated), true).is_err());
+    let mut engine = RandomX::new()?;
+    let targets = [1; STRANDS];
+    let solution = native
+        .attempt(0, &targets, &mut engine)
+        .map_err(|_| Error("difficulty one rejected native work"))?;
+    ticket.verify(solution.strand(), tips[0], 1, None, &mut engine)?;
+    assert_ne!(engine.digest(&unbound), engine.digest(&encoded));
+
+    let mut request = MergeRequest::new(tips, [6; 32], &mut OsRng);
+    let before = request.commitment();
+    request.bind_renewals(ids)?;
+    assert_ne!(before, request.commitment());
+    // Isolated v16 envelope with a single miner transaction and no peers.
+    let mut template = vec![VERSION, VERSION, 0];
+    template.extend([0; 36]);
+    template.extend([2, 61, 1, 255, 1, 1, 1, 3]);
+    template.extend([0; 33]);
+    template.extend([68, 1]);
+    template.extend([1; 32]);
+    template.extend([3, 33, 0]);
+    template.extend(request.commitment());
+    template.extend([0, 0]);
+    let hashing = blob::parse(&template, VERSION)?.hashing_blob(1, &[]);
+    let mut job = request.prepare(template, &hashing, 1)?;
+    let win = job.attempt(0, &targets, &mut engine)?.xad.unwrap();
+    let proof = win.merged.as_deref();
+    win.ticket()
+        .verify(win.strand(), tips[0], 1, proof, &mut engine)?;
+    let mut altered = win.ticket().clone();
+    altered.renewals[0][0] ^= 1;
+    assert!(
+        altered
+            .verify(win.strand(), tips[0], 1, proof, &mut engine)
+            .is_err()
+    );
+    Ok(())
 }

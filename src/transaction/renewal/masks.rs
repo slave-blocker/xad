@@ -29,14 +29,6 @@ impl Decode for Share {
 }
 
 impl Share {
-    pub fn zero() -> Self {
-        Self {
-            value: 0,
-            ordinary: Scalar::ZERO,
-            audit: Fr::zero(),
-        }
-    }
-
     pub fn commitment(&self) -> Hash {
         hash(b"renewal/share/v7", &[&self.bytes()])
     }

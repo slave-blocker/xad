@@ -30,6 +30,7 @@ const _: () = assert!(BATCH_BLOCK_FLOOR <= MAX_BLOCK_BYTES);
 const MAX_SLAVES: usize = 2048;
 const MINER_SLAVE: u16 = 1 << 15;
 const MASTER_FORMAT: u8 = 0x78;
+const RENEWAL_FORMAT: u8 = 0x68;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
@@ -278,6 +279,10 @@ impl Master {
         let count = payments
             .iter()
             .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
+        require(
+            payments.iter().filter(|s| s.is_batch()).count() <= self.ticket.renewals().len(),
+            "missing renewal ticket commitments",
+        )?;
         let fees = self.pool.fees();
         if count == 0 {
             require(fees == 0, "fees without payments")?;
@@ -316,8 +321,12 @@ impl Master {
 impl Encode for Master {
     fn encode(&self, out: &mut Vec<u8>) {
         // Bit 5 requires a single coinbase and signed payment counts. Bit 6 selects expiry pools. Bit 7 selects a parent proof.
-        (MASTER_FORMAT | self.strand.index() as u8 | (u8::from(self.merged.is_some()) << 7))
-            .encode(out);
+        let format = if self.ticket.renewals().is_empty() {
+            MASTER_FORMAT
+        } else {
+            RENEWAL_FORMAT
+        };
+        (format | self.strand.index() as u8 | (u8::from(self.merged.is_some()) << 7)).encode(out);
         crate::protocol::write_position(self.height, out);
         self.timestamp.encode(out);
         self.ticket.encode(out);
@@ -333,12 +342,16 @@ impl Encode for Master {
 impl Decode for Master {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let tag = u8::decode(input)?;
-        require(tag & 0x78 == MASTER_FORMAT, "unsupported master format")?;
+        let format = tag & 0x78;
+        require(
+            matches!(format, MASTER_FORMAT | RENEWAL_FORMAT),
+            "unsupported master format",
+        )?;
         let master = Self {
             strand: Strand::new(tag & 7)?,
             height: crate::protocol::read_position(input)?,
             timestamp: u64::decode(input)?,
-            ticket: Ticket::decode(input)?,
+            ticket: Ticket::read(input, format == RENEWAL_FORMAT)?,
             merged: if tag & 0x80 != 0 {
                 Some(Box::new(ParentProof::decode(input)?))
             } else {
@@ -382,11 +395,17 @@ impl SignedMaster {
         self.master.merged.is_some()
     }
 
+    pub(crate) fn renewals(&self) -> &[Hash] {
+        self.master.ticket.renewals()
+    }
+
     pub(crate) fn extra_bytes(&self) -> usize {
-        self.master
-            .merged
-            .as_ref()
-            .map_or(0, |proof| proof.bytes().len())
+        self.master.ticket.extra_bytes()
+            + self
+                .master
+                .merged
+                .as_ref()
+                .map_or(0, |proof| proof.bytes().len())
     }
 
     pub fn strand(&self) -> Strand {
@@ -549,6 +568,14 @@ impl SignedMaster {
                 .all(|tx| tx.strand() == self.strand()),
             "wrong slave strand",
         )?;
+        for tx in &body.transactions {
+            if let Some(id) = tx.renewal_commitment() {
+                require(
+                    self.renewals().binary_search(&id).is_ok(),
+                    "renewal missing from ticket",
+                )?;
+            }
+        }
         let mut actual = body.summary()?;
         // Both ages belong to the signed master.
         actual.advance = expected.advance;

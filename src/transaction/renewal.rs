@@ -1,17 +1,19 @@
 //! A batch is one atomic payment in the pool and in a slave. Its 64
 //! component signatures are independent. Incomplete submissions can never
-//! be included as standalone transactions. Anyone with all submissions
-//! learns the total, including a miner who never wins a ticket.
+//! be included as standalone transactions. The first 63 senders can leave.
+//! The lid sender holds back one share until the ticket wins.
 use super::*;
 use crate::ledger::Ledger;
 use crate::output::Address;
 use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, RETAIN};
 use bls12_381::Scalar as Fr;
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use std::collections::BTreeMap;
 pub(crate) const RENEWAL_FEE: u64 = PAYMENT_FEE;
 mod masks;
+mod release;
 use masks::Share;
+pub use release::{PendingLid, RenewalLid, RenewalReply, RenewalRequest};
 
 const LANES: usize = 4;
 pub const BATCH_SIZE: usize = LANES * RING_SIZE;
@@ -150,6 +152,17 @@ fn link(tip: Hash, row: Hash) -> Hash {
     hash(b"renewal/link/v10", &[&tip, &row])
 }
 
+const PREFIX_SIZE: usize = BATCH_SIZE - 1;
+
+fn lid_statement(view: &impl View, directory: Hash, prefix: Hash) -> Result<Hash> {
+    let difficulty = view.difficulty()?;
+    require(difficulty > 0, "zero renewal difficulty")?;
+    Ok(hash(
+        b"renewal/lid/v1",
+        &[&directory, &prefix, &view.tip(), &difficulty.to_le_bytes()],
+    ))
+}
+
 #[derive(Clone)]
 pub struct RenewalSubmission {
     member: Transaction,
@@ -167,12 +180,13 @@ impl Decode for RenewalSubmission {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let member = Transaction::decode(r)?;
         member.member_directory()?;
-        let sub = Self {
-            member,
-            share: Share::decode(r)?,
-        };
-        sub.check_share()?;
-        Ok(sub)
+        member.check_sender_work()?;
+        let share = Share::decode(r)?;
+        require(
+            share.commitment() == member.core.proofs[0].nonce,
+            "wrong renewal contribution",
+        )?;
+        Ok(Self { member, share })
     }
 }
 
@@ -185,7 +199,7 @@ impl RenewalSubmission {
         level: WorkLevel,
     ) -> Result<Self> {
         let directory = Directory::for_coin(chain, spend.id)?;
-        Self::make(chain, &directory, spend, to, fee, level)
+        Self::make(chain, &directory, spend, to, fee, level, None)
     }
 
     fn make(
@@ -195,6 +209,7 @@ impl RenewalSubmission {
         to: Address,
         fee: u64,
         level: WorkLevel,
+        prefix: Option<Hash>,
     ) -> Result<Self> {
         let slot = directory
             .rings
@@ -210,7 +225,10 @@ impl RenewalSubmission {
             Payment::ordinary(to, amount).seal(view.strand(), view.next_scale(), &mut OsRng)?;
         let share = Share::masked(directory, slot, spend.opening.secret, value, mask)?;
         let mode = Mode::Member {
-            directory: directory.id,
+            directory: match prefix {
+                None => directory.id,
+                Some(prefix) => lid_statement(view, directory.id, prefix)?,
+            },
             commitment: share.commitment(),
         };
         let member = finish(
@@ -227,6 +245,10 @@ impl RenewalSubmission {
         Ok(Self { member, share })
     }
 
+    pub fn id(&self) -> Hash {
+        self.member.id()
+    }
+
     pub fn directory(&self) -> Hash {
         self.member.member_directory().expect("checked member")
     }
@@ -234,19 +256,16 @@ impl RenewalSubmission {
     pub fn strand(&self) -> Strand {
         self.member.strand()
     }
-
-    fn check_share(&self) -> Result<Hash> {
-        self.member.member_directory()?;
-        require(
-            self.member.core.proofs[0].nonce == self.share.commitment(),
-            "wrong renewal contribution",
-        )?;
-        self.member.check_sender_work()?;
-        Ok(self.member.id())
-    }
 }
 
 impl Transaction {
+    pub fn renewal_commitment(&self) -> Option<Hash> {
+        match &self.projection {
+            Projection::Batch(seal) => Some(seal.tip),
+            _ => None,
+        }
+    }
+
     fn member_directory(&self) -> Result<Hash> {
         let Projection::Member(id) = self.projection else {
             return Err(Error("expected renewal submission"));
@@ -285,8 +304,9 @@ impl Transaction {
 /// leaves the prior work and all counters intact.
 pub struct RenewalBatch {
     directory: Hash,
-    seed: Hash,
-    tip: Hash,
+    lid: Option<RenewalLid>,
+    reply: Option<Share>,
+    prefix: Hash,
     members: Vec<RenewalSubmission>,
     effects: Effects,
     counts: BTreeMap<References, usize>,
@@ -294,12 +314,11 @@ pub struct RenewalBatch {
 
 impl RenewalBatch {
     pub fn new(directory: Hash) -> Self {
-        let mut seed = [0; 32];
-        OsRng.fill_bytes(&mut seed);
         Self {
             directory,
-            seed,
-            tip: seed,
+            lid: None,
+            reply: None,
+            prefix: directory,
             members: Vec::new(),
             effects: Effects::default(),
             counts: BTreeMap::new(),
@@ -307,7 +326,7 @@ impl RenewalBatch {
     }
 
     pub fn count(&self) -> usize {
-        self.members.len()
+        self.members.len() + usize::from(self.lid.is_some())
     }
 
     pub fn append(&mut self, chain: &Ledger, submission: RenewalSubmission) -> Result<()> {
@@ -316,10 +335,10 @@ impl RenewalBatch {
 
     fn push(&mut self, view: &impl View, submission: RenewalSubmission) -> Result<()> {
         require(
-            self.count() < BATCH_SIZE && submission.directory() == self.directory,
+            self.count() < PREFIX_SIZE && submission.directory() == self.directory,
             "wrong or completed directory",
         )?;
-        let row = submission.check_share()?;
+        submission.member.check_sender_work()?;
         let tx = &submission.member;
         let ring = tx.core.inputs[0].ids;
         let count = self.counts.get(&ring).copied().unwrap_or(0);
@@ -332,9 +351,87 @@ impl RenewalBatch {
         tx.verify_payment(view)?;
         self.effects = effects;
         self.counts.insert(ring, count + 1);
-        self.tip = link(self.tip, row);
+        self.prefix = link(self.prefix, submission.id());
         self.members.push(submission);
         Ok(())
+    }
+
+    pub fn prefix(&self) -> Result<Hash> {
+        require(
+            self.members.len() == PREFIX_SIZE,
+            "need 63 renewal submissions",
+        )?;
+        Ok(self.prefix)
+    }
+
+    pub fn close(&mut self, chain: &Ledger, lid: RenewalLid) -> Result<()> {
+        self.close_with(chain, lid)
+    }
+
+    fn close_with(&mut self, view: &impl View, lid: RenewalLid) -> Result<()> {
+        self.expire(view.tip());
+        require(self.lid.is_none(), "batch already closed")?;
+        let statement = lid_statement(view, self.directory, self.prefix()?)?;
+        require(
+            lid.directory == self.directory
+                && lid.parent == view.tip()
+                && lid.member.member_directory()? == statement,
+            "wrong renewal lid",
+        )?;
+        let ring = lid.member.core.inputs[0].ids;
+        require(
+            self.counts.len() == LANES && self.counts.get(&ring) == Some(&(RING_SIZE - 1)),
+            "wrong final renewal ring",
+        )?;
+        let directory = Directory::checked(view, self.counts.keys().copied().collect())?;
+        require(
+            directory.id == self.directory,
+            "different renewal directory",
+        )?;
+        // Earlier submissions may have been collected over several masters.
+        let mut effects = Effects::default();
+        for row in &self.members {
+            effects.merge(row.member.effects(view)?)?;
+        }
+        lid.member.check_sender_work()?;
+        effects.merge(lid.member.effects(view)?)?;
+        lid.member.verify_payment(view)?;
+        self.lid = Some(lid);
+        Ok(())
+    }
+
+    fn expire(&mut self, parent: Hash) {
+        if self.lid.as_ref().is_some_and(|lid| lid.parent != parent) {
+            self.lid = None;
+            self.reply = None;
+        }
+    }
+
+    /// Keep a missed batch available for a new lid. Retire a spent prefix.
+    pub fn refresh(&mut self, chain: &Ledger) -> bool {
+        self.expire(chain.tip());
+        !self.effects.images.iter().any(|image| chain.spent(image))
+            && self
+                .members
+                .first()
+                .is_none_or(|row| row.member.period_anchor() == chain.period_anchor())
+    }
+
+    pub fn commitment(&self) -> Result<Hash> {
+        self.lid
+            .as_ref()
+            .ok_or(Error("missing renewal lid"))?
+            .commitment()
+    }
+
+    pub fn commitment_at(&self, chain: &Ledger) -> Result<Hash> {
+        require(
+            self.lid
+                .as_ref()
+                .is_some_and(|lid| lid.parent == chain.tip()),
+            "missing or stale renewal lid",
+        )?;
+        self.commitment()
     }
 
     /// Build a complete transaction and recheck every member at the current
@@ -346,14 +443,17 @@ impl RenewalBatch {
     }
 
     fn combine(&self, view: &impl View) -> Result<Transaction> {
-        require(self.count() == BATCH_SIZE, "incomplete renewal batch")?;
-        let directory = Directory::checked(view, self.counts.keys().copied().collect())?;
+        let lid = self.lid.as_ref().ok_or(Error("missing renewal lid"))?;
+        let tip = lid.commitment()?;
         require(
-            self.directory == directory.id,
-            "different renewal directory",
+            lid.parent == view.tip()
+                && lid.member.member_directory()?
+                    == lid_statement(view, self.directory, self.prefix()?)?,
+            "stale renewal lid",
         )?;
-        let mut total = Share::zero();
-        let fees = std::array::from_fn(|i| self.members[i].member.fee());
+        let mut total = self.reply.clone().ok_or(Error("missing lid reply"))?;
+        let fees =
+            std::array::from_fn(|i| self.members.get(i).map_or(&lid.member, |s| &s.member).fee());
         let mut core = Core {
             strand: view.strand(),
             scale: view.next_scale(),
@@ -367,9 +467,15 @@ impl RenewalBatch {
         };
         let mut auth = Vec::new();
         let mut stamps = [Stamp::default(); BATCH_SIZE];
-        for (i, s) in self.members.iter().enumerate() {
-            total.add(&s.share);
-            let tx = &s.member;
+        for row in &self.members {
+            total.add(&row.share);
+        }
+        let rows = self
+            .members
+            .iter()
+            .map(|s| &s.member)
+            .chain(std::iter::once(&lid.member));
+        for (i, tx) in rows.enumerate() {
             core.inputs.push(tx.core.inputs[0].clone());
             core.outputs.push(tx.core.outputs[0].clone());
             core.proofs.push(tx.core.proofs[0].clone());
@@ -384,10 +490,10 @@ impl RenewalBatch {
             moved,
             proof,
             audit: total.audit,
-            seed: self.seed,
+            parent: view.tip(),
             fees,
             stamps,
-            tip: self.tip,
+            tip,
         };
         Ok(Transaction {
             core,
@@ -414,7 +520,7 @@ pub(super) struct Seal {
     pub moved: u64,
     proof: Proof,
     audit: Fr,
-    seed: Hash,
+    pub(super) parent: Hash,
     fees: [u64; BATCH_SIZE],
     stamps: [Stamp; BATCH_SIZE],
     tip: Hash,
@@ -425,7 +531,7 @@ impl Encode for Seal {
         self.moved.encode(out);
         self.proof.encode(out);
         self.audit.encode(out);
-        self.seed.encode(out);
+        self.parent.encode(out);
         for fee in self.fees {
             crate::codec::write_varint(fee, out);
         }
@@ -441,7 +547,7 @@ impl Decode for Seal {
         let moved = u64::decode(r)?;
         let proof = Proof::decode(r)?;
         let audit = Fr::decode(r)?;
-        let seed = r.array()?;
+        let parent = r.array()?;
         let mut fees = [0; BATCH_SIZE];
         for fee in &mut fees {
             *fee = crate::codec::read_varint(r)?;
@@ -455,7 +561,7 @@ impl Decode for Seal {
             moved,
             proof,
             audit,
-            seed,
+            parent,
             fees,
             stamps,
             tip,
@@ -496,9 +602,15 @@ impl Seal {
         // Reject even a bad final stamp or link before checking the
         // aggregate opening and the 64 individual payment proofs.
         let mut members = Vec::with_capacity(BATCH_SIZE);
-        let mut tip = self.seed;
+        let mut tip = directory.id;
         for (i, &stamp) in self.stamps.iter().enumerate() {
-            let member = tx.member(i, directory.id, self.fees[i], stamp);
+            let statement = if i == PREFIX_SIZE {
+                tip = lid_statement(view, directory.id, tip)?;
+                tip
+            } else {
+                directory.id
+            };
+            let member = tx.member(i, statement, self.fees[i], stamp);
             member.member_directory()?;
             member.check_sender_work()?;
             tip = link(tip, member.id());

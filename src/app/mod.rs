@@ -1,5 +1,6 @@
 mod files;
 mod mining;
+mod renewals;
 
 use files::Unlocked;
 use std::collections::BTreeMap;
@@ -16,7 +17,8 @@ use xad::protocol::{
 use xad::relay::Peer;
 use xad::ticket::RandomX;
 use xad::transaction::{
-    BATCH_SIZE, FundingInvoice, PAYMENT_FEE, RenewalBatch, RenewalSubmission, WorkLevel,
+    BATCH_SIZE, FundingInvoice, PAYMENT_FEE, PendingLid, RenewalBatch, RenewalLid, RenewalReply,
+    RenewalRequest, RenewalSubmission, WorkLevel,
 };
 use xad::wallet::{
     SaleBound, Wallet, sale_bound,
@@ -24,8 +26,7 @@ use xad::wallet::{
 };
 use xad::{Error, Result, SafetyProof};
 
-pub const PRIVACY_WARNING: &str =
-    "Renewals require a full batch. All 64 submissions together reveal the total before mining.";
+pub const PRIVACY_WARNING: &str = "Only the lid sender replies after checking work. Public rewards can reveal the total. Closing the wallet discards pending lids.";
 
 fn retained(chain: &Ledger, label: &str) -> Result<u64> {
     chain
@@ -118,6 +119,7 @@ pub const HELP: &str = "XAD isolated development console
   merge prepare SEED_HEX             Create an XAD commitment for add_aux_pow
   merge load DIFF_HEX BLOCK HASHING  Check the Monero template and hashing blob (hex)
   merge try NAME NONCE               Try one decimal u32 nonce for the open wallet
+  merge finish NAME                  Assemble a held win with available public payments
   import NAME                        Verify a block in .xad-expiry/blocks/
   wallet new NAME | wallet open NAME | wallet close NAME
   work NAME [LEVEL]                  Show or set sender work for new transactions (0 through 10)
@@ -141,7 +143,15 @@ pub const HELP: &str = "XAD isolated development console
                                      Print one signed submission for the full value less the fee.
                                      TO is an open wallet name or address hex. Omit for self.
   renew-add HEX                      Check and add one submission to a local batch
-  renew-submit STRAND DIRECTORY      Verify and relay a complete batch
+  renew-prefix STRAND DIRECTORY      Print the ordered digest of the first 63 submissions
+  renew-lid NAME STRAND HEIGHT INDEX PREFIX [TO] [fee FEE]
+                                     Sign the final payment for this parent and difficulty
+  renew-close HEX                    Attach the signed lid to its 63 submissions
+  renew-request STRAND DIRECTORY     Print the winning ticket for the lid sender
+  renew-release NAME MEMBER REQUEST  Check work locally and print one masked reply
+  renew-reply STRAND DIRECTORY HEX   Check the lid sender’s reply
+  renew-submit STRAND DIRECTORY      Verify and relay the opened batch
+  renew-forget NAME MEMBER           Discard a pending lid share
   renew-drop STRAND DIRECTORY        Discard an unfinished local batch
   offer FROM TO SEND_STRAND AMOUNT DEADLINE RECEIVE_STRAND AMOUNT DEADLINE
   accept NAME FROM OFFER_ID          Accept a local swap offer
@@ -250,6 +260,7 @@ pub struct Console {
     engine: Option<RandomX>,
     merge: Option<(Peer, mining::Work)>,
     wallets: BTreeMap<String, Unlocked>,
+    pending_lids: BTreeMap<(String, xad::Hash), PendingLid>,
     renewals: BTreeMap<(Peer, Strand, xad::Hash), RenewalBatch>,
 }
 
@@ -264,6 +275,7 @@ impl Console {
             merge: None,
             wallets: BTreeMap::new(),
             renewals: BTreeMap::new(),
+            pending_lids: BTreeMap::new(),
         })
     }
 
@@ -770,6 +782,7 @@ impl Console {
                 self.wallets.insert(name.to_string(), item);
             }
             ["wallet", "close", name] => {
+                self.pending_lids.retain(|(owner, _), _| owner != *name);
                 self.wallets
                     .remove(*name)
                     .ok_or(Error("wallet is not open"))?;
@@ -897,60 +910,6 @@ impl Console {
                 )?;
                 self.network.submit(self.selected, tx)?;
             }
-            ["renew-share", name, s, height, index, destination @ ..] => {
-                let chain = node.ledger(strand(s)?);
-                let id = xad::protocol::OutputId {
-                    height: retained(chain, height)?,
-                    index: amount(index)?
-                        .try_into()
-                        .map_err(|_| Error("invalid output index"))?,
-                };
-                let wallet = self.wallet(name)?;
-                let (recipient, fee) = self.renewal_terms(wallet, destination)?;
-                let submission =
-                    wallet.renewal_submission_to_with_fee(chain, id, recipient, fee)?;
-                println!("{}", mining::hex(&submission.bytes()));
-            }
-            ["renew-add", hex] => {
-                let submission = RenewalSubmission::from_bytes(&mining::decode(hex, 32 * 1024)?)?;
-                let strand = submission.strand();
-                let directory = submission.directory();
-                let key = (self.selected, strand, directory);
-                let chain = node.ledger(strand);
-                let batch = if let Some(batch) = self.renewals.get_mut(&key) {
-                    batch.append(chain, submission)?;
-                    batch
-                } else {
-                    if self.renewals.len() >= 32 {
-                        return Err(Error("local renewal queue full"));
-                    }
-                    let mut batch = RenewalBatch::new(directory);
-                    batch.append(chain, submission)?;
-                    self.renewals.entry(key).or_insert(batch)
-                };
-                println!(
-                    "Directory {}   {} of {BATCH_SIZE} checked",
-                    mining::hex(&directory),
-                    batch.count()
-                );
-            }
-            [cmd @ ("renew-submit" | "renew-drop"), s, hex] => {
-                let directory = mining::decode(hex, 32)?
-                    .try_into()
-                    .map_err(|_| Error("invalid directory"))?;
-                let key = (self.selected, strand(s)?, directory);
-                let batch = self
-                    .renewals
-                    .get(&key)
-                    .ok_or(Error("unknown renewal directory"))?;
-                if *cmd == "renew-submit" {
-                    let tx = batch.settle(node.ledger(key.1))?;
-                    let total = tx.scale().format_xad(tx.migration().into());
-                    self.network.submit(self.selected, tx)?;
-                    println!("Batch total {total} across {BATCH_SIZE} renewals.");
-                }
-                self.renewals.remove(&key);
-            }
             _ => return Err(Error("invalid wallet command")),
         }
         Ok(())
@@ -1062,6 +1021,11 @@ impl Console {
         let node = self.network.node(selected)?;
         let before = Strand::all().map(|s| (node.ledger(s).height(), node.ledger(s).tip()));
         self.execute(words)?;
+        self.renewals.retain(|(peer, strand, _), batch| {
+            self.network
+                .node(*peer)
+                .is_ok_and(|node| batch.refresh(node.ledger(*strand)))
+        });
         let node = self.network.node(self.selected)?;
         for strand in Strand::all() {
             let chain = node.ledger(strand);
@@ -1125,11 +1089,11 @@ impl Console {
                 Ok(())
             }
             ["merge", rest @ ..] => self.mining(rest),
+            [cmd, ..] if cmd.starts_with("renew-") => self.renew(words),
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
             [
                 "wallet" | "work" | "address" | "balance" | "coins" | "scan-for-scammers" | "pay"
-                | "pay-offline" | "renew-share" | "renew-add" | "renew-submit" | "renew-drop"
-                | "invoice" | "funded" | "pay-funded",
+                | "pay-offline" | "invoice" | "funded" | "pay-funded",
                 ..,
             ] => self.payments(words),
             [

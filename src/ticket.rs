@@ -13,6 +13,16 @@ use crate::{Hash, Result, require};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroizing;
 
+pub(crate) const MAX_RENEWALS: usize = 512;
+
+pub(crate) fn renewal_bytes(ids: &[Hash]) -> usize {
+    if ids.is_empty() {
+        0
+    } else {
+        4 + std::mem::size_of_val(ids)
+    }
+}
+
 pub type Tips = [Hash; STRANDS];
 pub type Difficulties = [u64; STRANDS];
 
@@ -47,6 +57,7 @@ pub(crate) struct Ticket {
     tips: Tips,
     owner: Point,
     nonce: u64,
+    renewals: Vec<Hash>,
 }
 
 impl Encode for Ticket {
@@ -56,11 +67,15 @@ impl Encode for Ticket {
         }
         self.owner.encode(out);
         self.nonce.encode(out);
+        if !self.renewals.is_empty() {
+            crate::codec::put_list(&self.renewals, out);
+        }
     }
 }
 
-impl Decode for Ticket {
-    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+impl Ticket {
+    // The enclosing master or opening request supplies the presence bit.
+    pub(crate) fn read(input: &mut Reader<'_>, bound: bool) -> Result<Self> {
         let mut tips = [[0; 32]; STRANDS];
         for tip in &mut tips {
             *tip = input.array()?;
@@ -69,11 +84,27 @@ impl Decode for Ticket {
             tips,
             owner: Point::decode(input)?,
             nonce: u64::decode(input)?,
+            renewals: if bound {
+                let ids = input.list(MAX_RENEWALS)?;
+                require(
+                    !ids.is_empty() && ids.windows(2).all(|p| p[0] < p[1]),
+                    "invalid ticket renewals",
+                )?;
+                ids
+            } else {
+                Vec::new()
+            },
         })
     }
-}
 
-impl Ticket {
+    pub(crate) fn renewals(&self) -> &[Hash] {
+        &self.renewals
+    }
+
+    pub(crate) fn extra_bytes(&self) -> usize {
+        renewal_bytes(&self.renewals)
+    }
+
     pub fn parent(&self, strand: Strand) -> Hash {
         self.tips[strand.index()]
     }
@@ -114,11 +145,23 @@ impl Candidate {
             tips,
             owner: G * *secret,
             nonce: 0,
+            renewals: Vec::new(),
         };
         Self {
             ticket: Box::new(ticket),
             secret,
         }
+    }
+
+    /// Call before searching. A ticket may cover batches on several strands.
+    pub fn bind_renewals(&mut self, mut ids: Vec<Hash>) -> Result<()> {
+        ids.sort_unstable();
+        require(
+            (1..=MAX_RENEWALS).contains(&ids.len()) && ids.windows(2).all(|p| p[0] != p[1]),
+            "invalid ticket renewals",
+        )?;
+        self.ticket.renewals = ids;
+        Ok(())
     }
 
     pub fn attempt(
@@ -153,7 +196,7 @@ impl Solution {
         self.strand
     }
     pub(crate) fn extra_bytes(&self) -> usize {
-        self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
+        self.ticket().extra_bytes() + self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
     }
     pub(crate) fn ticket(&self) -> &Ticket {
         &self.candidate.ticket
@@ -161,6 +204,13 @@ impl Solution {
     pub(crate) fn sign(self, message: &Hash, rng: &mut impl CryptoRngCore) -> Proof {
         Proof::sign_ticket(message, *self.candidate.secret, rng)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_bound_solution(tips: Tips, id: Hash) -> Solution {
+    let mut solution = test_solution(tips);
+    solution.candidate.bind_renewals(vec![id]).unwrap();
+    solution
 }
 
 #[cfg(test)]

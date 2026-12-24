@@ -33,7 +33,10 @@ pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
 mod expiry;
 mod renewal;
 pub(crate) use renewal::RENEWAL_FEE;
-pub use renewal::{BATCH_SIZE, RenewalBatch, RenewalSubmission};
+pub use renewal::{
+    BATCH_SIZE, PendingLid, RenewalBatch, RenewalLid, RenewalReply, RenewalRequest,
+    RenewalSubmission,
+};
 mod references;
 mod wire;
 mod work;
@@ -64,6 +67,8 @@ pub(crate) trait View {
         crate::protocol::SpendAges::default()
     }
     fn period_anchor(&self) -> Hash;
+    fn tip(&self) -> Hash;
+    fn difficulty(&self) -> Result<u64>;
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
     fn credit(&self, id: OutputId) -> Option<Credit> {
@@ -369,6 +374,9 @@ impl Transaction {
             "stale expiry period",
         )?;
         self.check_period()?;
+        if let Projection::Batch(seal) = &self.projection {
+            require(seal.parent == view.tip(), "stale renewal parent")?;
+        }
         let mut changes = Effects::default();
         for input in &self.core.inputs {
             let image = input.image.compress();
