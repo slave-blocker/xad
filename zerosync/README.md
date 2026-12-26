@@ -1,13 +1,36 @@
 # XAD ZeroSync on CPU
 
-An XAD node can offer a recursively verified SHA-256d checkpoint over all
-eight strand tips. A linked node checks the receipt and compares its final
-view with its own validated history. This works in XAD's isolated development
-network. There are no public listeners.
+**A checkpoint answers two questions.** Which eight tips did the prover
+commit to, and how much SHA-256d work does its checkpoint chain carry?
+A receiver can verify one recursive receipt without downloading a list
+of previous checkpoints. To recover the ledger itself, the node needs
+native XAD data.
 
-**RandomX remains mandatory.** The receipt proves checkpoint work and links.
-It cannot install a snapshot, validate a RandomX ticket, skip transaction
-replay, replace missing bodies or add to the fork-choice score.
+## Follow one checkpoint
+
+| Stage | What happens | What remains to check |
+|---|---|---|
+| [Native validation](../src/node.rs) | A RandomX ticket references eight tips and selects one strand. The node validates the signed master and its slaves. | Each receiver runs its own native validation. |
+| [Capture](../src/zerosync/prover.rs) | The node copies eight heights, tip IDs, period seals, a time and the previous packet if present. | Masters arriving later belong to a future checkpoint. |
+| [Proof](guest/src/bin/sha_guest.rs) | The guest verifies the previous journal, checks the new SHA-256d header and updates work and difficulty. | The guest does not replay native block ancestry. |
+| [Peer choice](../src/network/zerosync.rs) | A node can rank verified receipts by cumulative work before fetching blocks. | A preferred peer can still have incompatible history. |
+| [Admission](../src/zerosync.rs) | The receiver checks final tip IDs, positions, seals, time and [side dependencies](../src/node/maturity.rs) against local history. | A node without a common native parent needs an independent [boundary pin](../src/node/choice.rs). |
+
+**What changed in version 2?** Version 1 compared heights at a fixed
+difficulty. Version 2 compares the sum of work earned at each target.
+For example, one 21-bit checkpoint earns the same work as two 20-bit
+checkpoints. Total work measures the targets satisfied. It cannot tell
+you the actual nonce attempts, elapsed years or RandomX hashes. The guest
+requires nondecreasing checkpoint times. At import, the final checkpoint
+time must fall between the latest included master time and two hours later.
+
+The [native snapshot](../src/ledger/storage.rs) stores retained records.
+The console saves these in `.chain`, validation data in `.pins`, and the
+optional receipt in `.zerosync`. On restore it replays native data first
+and imports the receipt separately. A failed receipt import leaves the
+restored node usable.
+
+[Measurements](#measured-example) · [Cutoff behavior](#what-crosses-a-cut) · [Header checks](#check-the-sample-headers-with-sha256sum)
 
 ## Run it
 
@@ -25,6 +48,7 @@ final strand heights are `[1, 1, 1, 4, 3, 1, 2, 2]` with native work 15.
 
 | Command | What it does |
 |---|---|
+| `./zerosync/run.sh timings` | Measure capture, snapshot encoding, native restore and receipt import without generating a proof. |
 | `./zerosync/run.sh test` | Run the receipt and network integration tests with the default verifier. |
 | `./zerosync/run.sh shell` | Build the pinned guest and open the local XAD console with CPU proving enabled. |
 | `./zerosync/run.sh prove-demo` | Produce and verify two fresh receipts in a new directory under `target/zerosync/`. |
@@ -56,8 +80,8 @@ valid development blocks. An empty node has nothing to prove.
 | `zerosync` | Show the checkpoint, SHA-256d work, current and next difficulty, and native work separately. |
 | `zerosync prove` | Freeze the selected node's public tips, search for a SHA-256d nonce, prove locally and recheck the result. |
 | `sync ID` or `sync ID STRAND` | Run normal synchronization, then ask for the linked peer's receipt even if the chain did not change. |
-| `zerosync sync` | Select the linked peer offering the most verified checkpoint work above the local score, then run ordinary native sync. |
-| `zerosync fetch ID` | Request the receipt alone. Skip stale offers and report a newer view that fails verification. |
+| `zerosync sync` | Try the preferred linked peer, using verified work and the ID tie-break, then run ordinary native sync. |
+| `zerosync fetch ID` | Request the receipt alone. Skip lower-ranked offers and report a failed import. |
 | `zerosync export NAME` | Create `.xad-expiry/zerosync/NAME.packet` using a fresh name. |
 | `zerosync import NAME` | Verify that packet against the selected node. |
 | `save NAME` and `restore NAME NEW_ID` | Store an optional `.zerosync` file beside the ordinary snapshot. Recheck it after native restore. |
@@ -122,10 +146,17 @@ a packet only after checking the final positions, anchors, timestamps and
 side dependencies against native history. Receipt work never changes
 RandomX fork choice.
 
-The proof checks the SHA-256d sequence. It does not replay earlier XAD
-ancestry, timestamps, tickets, signatures or transactions. A valid final
-view alone cannot establish that every earlier view was native-valid.
-Independent native boundary pins remain necessary after a cut.
+A verified receipt can be reused as a common prefix. Its work is included
+in any valid extension. Comparing scores cannot tell a new node that the
+prover independently repeated that work or that every earlier XAD view
+was valid. A peer can offer a higher score at an older compatible view.
+Check the heights as well as work when freshness matters.
+
+`zerosync sync` tries one peer. If native sync cannot establish a common
+parent, it stops. If native sync succeeds but the receipt fails local
+checks, the node keeps the native sync result. Run `zerosync` to see
+which checkpoint the node actually retained. A normal `sync ID` can
+still fetch blocks from a peer with no receipt.
 
 The [verifier](../src/zerosync.rs) pins the guest and genesis fingerprint.
 Version two uses a 16-byte `XADpkt02` envelope containing the payload
@@ -177,6 +208,26 @@ This checks the header IDs and the second header's parent field. Run
 
 ## Measured example
 
+Run `./zerosync/run.sh timings` to repeat the [measurement](../examples/zerosync.rs)
+on the 15-master fixture. All eight strands have advanced by the second
+checkpoint. The prover already holds the first packet.
+
+| Operation | Local release build | What the timer includes |
+|---|---:|---|
+| Capture all eight tips | 30.4 µs | Median of 101 requests, including copying the previous receipt |
+| Encode the native snapshot | 137.4 ms | Median of 101 writes into a reusable RAM buffer |
+| Restore the native snapshot | 4.08 s | One replay from RAM with an initialized RandomX engine |
+| Import the second receipt | 32.0 ms | One proof verification and local history check after restore |
+
+The native snapshot occupied 77,751 bytes plus 512 bytes of independent
+pins. These figures exclude disk I/O. Native snapshot size and replay
+time depend on the retained history. This small example does **not**
+measure a full 32-month window.
+
+### Generating the proof
+
+Run `./zerosync/run.sh prove-demo` to generate both packets on the CPU.
+
 These are individual local runs on two CPU cores with the release build.
 The verification column times a fresh process importing the saved packets
 into a node that already validated the corresponding masters.
@@ -187,6 +238,10 @@ into a node that already validated the corresponding masters.
 | 15 | 2 | 1.000 s | 203.527 s | 280,162 | 31.49 ms |
 
 The second proof consumes the first. Its encoded size can vary slightly.
+Nonce search and proving together took about 205 seconds for the second
+packet. This excludes guest setup, prior proof checks, saving and network
+delivery. The 300-second target is an input to difficulty adjustment.
+It is neither a timer nor a guarantee that a checkpoint will finish in time.
 Each timing excludes native master replay and compilation. At XAD's target
 of one master per 120 seconds per strand, the combined average interval is
 15 seconds. On this machine the prover can checkpoint a view covering

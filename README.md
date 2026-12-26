@@ -12,7 +12,7 @@ own history. Mining tickets link the eight histories, and the wallet can
 exchange funds between them. The console runs all peers locally and opens
 no network sockets.
 
-[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [Payment proofs](#payment-proofs) · [Benchmarks](#optional-proof-benchmarks) · [Security disclaimer](#security-disclaimer) · [Monero donations](#monero-donations)
+[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Payment proofs](#payment-proofs) · [Benchmarks](#optional-proof-benchmarks) · [Security disclaimer](#security-disclaimer) · [Monero donations](#monero-donations)
 
 ## ⛏️ Mining across eight strands
 
@@ -122,6 +122,61 @@ block 1 paying **0.6000 XAD** immediately after the first cut.
 `after-cut` previews the first master after the next scheduled cut.
 The last two reports describe the actual, still empty strand. Run
 `./target/release/xad help` for the full command list.
+
+## ZeroSync across eight strands
+
+**One checkpoint covers all eight tips at once.** A node that has already
+validated its masters can show a peer which eight positions it saw and
+how much SHA-256d checkpoint work led there. One strand can advance while
+the other seven stay put.
+
+1. **Mine and validate.** A RandomX ticket references all eight tips. Its
+   result selects one strand. The node checks the signed master, its slave
+   blocks, payments and dependencies before accepting the new tip.
+2. **Capture and prove.** The prover copies each strand's height, tip ID
+   and latest period seal. It links their combined fingerprint to the
+   previous checkpoint, finds a SHA-256d nonce and produces a recursive
+   receipt. The receipt includes the accumulated checkpoint work.
+3. **Choose a peer and check its data.** `zerosync sync` tries the peer
+   offering the preferred verified receipt. Normal XAD sync still decides
+   which blocks to accept. The receiver checks the final view against
+   its own history before keeping and forwarding the receipt.
+
+### What changes when history expires?
+
+At month 32 a strand keeps months 17 through 32. Its displayed **retained
+RandomX work** can fall. A running node can extend its verified checkpoint
+across the cut, carrying **all earlier SHA-256d checkpoint work** forward.
+The two scores have different jobs. Only RandomX counts toward native
+fork choice.
+
+Version 1 used a fixed target and compared positions. Version 2 compares
+cumulative work, adjusts difficulty every 16 checkpoints and tracks each
+strand's period seal through height rollover. A higher score can belong
+to an older compatible view. It says nothing about how many payments
+were checked or how much native work has expired.
+
+**A new node still needs an independently known boundary after a cut.**
+The proof checks the checkpoint chain. It cannot reconstruct discarded
+masters or verify their RandomX tickets. Use `save NAME` for a restorable
+snapshot, including its separate validation pins.
+
+### How fast is a checkpoint?
+
+On this PC, with 15 development masters across all eight strands, capture
+took **30 µs** and importing the recursive receipt took **32 ms**.
+Searching for its nonce and proving it took **about 205 seconds**.
+The packet was **280,162 bytes**, including a 788-byte public journal.
+The proof covers the view captured at the start. Later blocks wait for
+the next checkpoint. Proving starts only on request.
+
+```sh
+./zerosync/run.sh demo       # Verify the two saved receipts and sync two nodes
+./zerosync/run.sh timings    # Compare view capture, snapshot, restore and import
+```
+
+See the [ZeroSync guide](zerosync/README.md) for setup, exact timings,
+cutoff tests and independent header checks with `sha256sum`.
 
 ## Protocol
 
@@ -313,7 +368,7 @@ After the cut, unspent outputs from the discarded history are gone.
 | 48 | 345,600 | 1 |
 | 64 | 691,200 | 345,601 |
 
-The last two rows alternate indefinitely. The protocol stores no count
+The last two rows alternate indefinitely. The native ledger stores no count
 of elapsed months or cuts. See [bounded positions and accounting](src/ledger/LIVE_SUPPLY.md)
 for the phase encoding, period identities and rollover tests.
 

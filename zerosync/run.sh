@@ -80,6 +80,7 @@ export RUSTDOC="$zk/rust/bin/rustdoc_tool_binary"
 release=(--offline --locked --release)
 case "${1:-demo}" in
     demo) exec cargo run "${release[@]}" --example zerosync ;;
+    timings) exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- --timings ;;
     test) exec cargo test "${release[@]}" --test zerosync ;;
     guest) build_guest ;;
     shell)
@@ -98,5 +99,5 @@ case "${1:-demo}" in
         fi
         exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- "${args[@]}"
         ;;
-    *) echo "usage: ./zerosync/run.sh [demo|test|guest|shell|prove-demo|resume RUN|fetch]" >&2; exit 2 ;;
+    *) echo "usage: ./zerosync/run.sh [demo|timings|test|guest|shell|prove-demo|resume RUN|fetch]" >&2; exit 2 ;;
 esac

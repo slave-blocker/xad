@@ -56,11 +56,69 @@ fn checkpoint(node: &mut Node, dir: &Path, file: &str, prove: bool) -> Result<()
     Ok(())
 }
 
+#[cfg(feature = "zerosync-prover")]
+fn timings() -> Result<()> {
+    use std::hint::black_box;
+    use std::time::Duration;
+    use xad::codec::Encode;
+
+    let mut node = Node::new();
+    let mut engine = RandomX::new()?;
+    let mut prefix = fixture::blocks()?;
+    let rest = prefix.split_off(8);
+    fixture::replay(&mut node, &mut engine, prefix)?;
+    ensure!(node.import_zerosync(include_bytes!("../tests/zerosync/first.packet"))?);
+    fixture::replay(&mut node, &mut engine, rest)?;
+
+    // Time the recursive request before admitting the second receipt.
+    // The request owns a copy of the previous packet.
+    let mut capture = [Duration::ZERO; 101];
+    let mut encode = [Duration::ZERO; 101];
+    let mut bytes = Vec::new();
+    for (view, snapshot) in capture.iter_mut().zip(&mut encode) {
+        let start = Instant::now();
+        let request = black_box(node.zerosync_request()?);
+        *view = start.elapsed();
+        drop(request);
+
+        bytes.clear();
+        let start = Instant::now();
+        black_box(node.snapshot(&mut bytes)?);
+        *snapshot = start.elapsed();
+    }
+    capture.sort_unstable();
+    encode.sort_unstable();
+    println!(
+        "101 runs, median eight-tip capture {:?}, native snapshot to RAM {:?}",
+        capture[50], encode[50]
+    );
+
+    bytes.clear();
+    let pins = node.snapshot(&mut bytes)?;
+    println!(
+        "{} snapshot bytes plus {} pin bytes",
+        bytes.len(),
+        pins.bytes().len()
+    );
+    let start = Instant::now();
+    let mut restored = Node::restore(&mut bytes.as_slice(), &pins, &mut engine, fixture::NOW)?;
+    let restore = start.elapsed();
+    ensure!(restored.tips() == node.tips() && restored.zerosync().is_none());
+    let start = Instant::now();
+    ensure!(restored.import_zerosync(include_bytes!("../tests/zerosync/second.packet"))?);
+    let verify = start.elapsed();
+    ensure!(restored.zerosync().unwrap().is_current(&restored));
+    println!("Native restore {restore:?}, separate receipt import {verify:?}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/zerosync");
     let (dir, prove, resume) = match args.as_slice() {
         [] => (data, false, false),
+        #[cfg(feature = "zerosync-prover")]
+        [flag] if flag == "--timings" => return timings(),
         [flag, out] if flag == "--prove" => {
             std::fs::create_dir(out)?;
             (out.into(), true, false)
@@ -72,7 +130,9 @@ fn main() -> Result<()> {
             );
             (out.into(), true, true)
         }
-        _ => anyhow::bail!("usage: zerosync [--prove NEW_DIRECTORY | --resume FIRST_DIRECTORY]"),
+        _ => anyhow::bail!(
+            "usage: zerosync [--timings | --prove NEW_DIRECTORY | --resume FIRST_DIRECTORY]"
+        ),
     };
     let mut blocks = fixture::blocks()?;
     let rest = blocks.split_off(8);
