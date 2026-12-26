@@ -28,8 +28,10 @@ in one process, with no network sockets.
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable data. Version 10 needs a
-> fresh development chain and newly signed payments. Earlier snapshots,
-> validation pins and balances do not migrate. Unrenewed funds expire.
+> fresh development chain and newly signed payments. Paid checkpoints
+> are now the default. The former version 2 network has different genesis
+> IDs and master encoding. Its snapshots, validation pins and balances
+> do not migrate. Unrenewed funds expire.
 > The lid sender must keep the last share private until a ticket wins.
 > Reward totals can already be public. A winning miner can learn the
 > total and still withhold the block.
@@ -70,6 +72,12 @@ cargo build --release --locked --offline
 ./target/release/xad status
 ./target/release/xad shell
 ```
+
+The standard build verifies [paid checkpoints](zerosync/PAID.md) and
+enforces their payouts. Mining works without a proof. To generate proofs
+locally, use `./zerosync/run.sh shell` and `zerosync prove WALLET`.
+For the previous network use `--no-default-features --features zerosync`
+or [the version 2 commands](zerosync/README.md#version-2-reference).
 
 Standalone XAD needs no Monero daemon. If the linker cannot find
 `-lrandomx`, check that `librandomx-dev` is installed.
@@ -259,9 +267,9 @@ checked. Mixed blocks follow the standard rules.
 
 ### ⛏️ Mining across eight strands
 
-- 🎟️ **Mining tickets** commit to all eight tips, a fresh public key, a nonce and any proposed renewal groups. The last three bits of the RandomX result select one of the eight strands, numbered 0 through 7. A winning miner signs the completed block with the ticket key.
+- 🎟️ **Mining tickets** commit to all eight tips, a fresh public key, a nonce, any proposed renewal groups and an optional checkpoint ID with its coverage count. The last three bits of the RandomX result select one of the eight strands, numbered 0 through 7. A winning miner signs the completed block with the ticket key.
 - 🎩📋 **Master blocks** handle the paperwork. Each signed master lists its slave blocks in order, with their hashes, payment counts and key images.
-- 📦🥵 **Slave blocks** do the heavy lifting. They carry the payments and proofs. The last one delivers the miner's paycheck, the coinbase. A slave normally fits in 64 KiB including its header. A bigger transaction needs a slave to itself and must still fit the master.
+- 📦🥵 **Slave blocks** do the heavy lifting. They carry the payments and proofs. The final slave carries the coinbase for the miner and any prover payout. A slave normally fits in 64 KiB including its header. A bigger transaction needs a slave to itself and must still fit the master.
 - ⏱️ **Independent clocks** target one master every two minutes per strand. That's one every 15 seconds across all eight on average. The ticket must name the selected block's parent. The other seven strands can advance in the meantime.
 - 🪙 **Optional Monero merge mining** lets one RandomX calculation count toward two independent targets. XAD has its own currency. Its wallet cannot send or receive XMR.
 
@@ -274,29 +282,21 @@ accept Monero template data supplied to the console.
 Each strand starts with a permanent, zero-issuance genesis. Its first 60
 masters carry only rewards. This startup rule happens once.
 
-| Schedule | Subsidy per master | XAD per day per strand at target | XAD per day across eight |
+| Schedule | Miner subsidy per master | XAD per day per strand at target | XAD per day across eight |
 |---|---:|---:|---:|
 | First 691,200 masters | 26.4000 XAD | 19,008 | 152,064 |
 | Every master thereafter | 0.6000 XAD | 432 | 3,456 |
 
-**Every master after genesis creates at least 16 outputs.** Count all
-payment outputs, including change. On the default network, if there are
-`P` of them, the single public coinbase creates exactly `max(1, 16 − P)`
-more. The [paid checkpoint network](#who-gets-paid-for-a-proof) uses a
-different split.
-
-| Payment outputs | Coinbase outputs | Total |
-|---:|---:|---:|
-| 0 | 16 | 16 |
-| 5 | 11 | 16 |
-| 15 | 1 | 16 |
-| 16 | 1 | 17 |
-| 64 | 1 | 65 |
+**Every master after genesis has one coinbase with 16 miner outputs.**
+The table counts miner subsidies alone. Ordinary payments and change
+leave the split unchanged. When a [checkpoint earns a reward](#who-gets-paid-for-a-proof),
+the same coinbase adds a 17th output for the address in the proof.
+The miner and prover can use the same wallet or different wallets.
 
 The miner divides the subsidy **plus the validated fees** as evenly as
-whole atoms allow. Five 1 → 1 payments paying one atom each bring a
-6,000-atom tail reward to 6,005 atoms. The first ten slots get 546 atoms
-each. The eleventh gets 545. Every node checks every slot.
+whole atoms allow. Five payments paying one atom each bring a 6,000-atom
+tail reward to 6,005 atoms. The first five slots get 376 atoms each
+and the other eleven get 375. Every node checks every slot.
 
 Empty mempool? The miner gets 16 × 1.6500 XAD during the initial schedule
 or 16 × 0.0375 XAD thereafter. A strand can keep going after a cut even
@@ -333,28 +333,28 @@ can change the answer. See [confirmation counting](src/node/MATURITY.md).
 ## ZeroSync across eight strands
 
 **One receipt covers all eight tips.** Run `./zerosync/run.sh demo` to
-watch two local nodes check a 15-master development chain. The first
-checkpoint covers the view after eight masters. The second recursively
-verifies the first and commits to the view after seven more masters.
-A peer needs only the latest receipt to check both checkpoints.
+watch two local nodes verify a genesis checkpoint and its successor.
+The first settles for zero. The second covers one new master and pays
+one atom to the prover. Both nodes check the same payout.
 
 1. **RandomX selects a strand.** The ticket references all eight tips.
    Each node checks the ticket, signed master, slave blocks and payments.
 2. **SHA-256d links checkpoints.** The prover captures the eight tip IDs,
-   heights and period seals, combines them into one fingerprint and
-   mines a header linked to the previous checkpoint.
+   heights and period seals, combines their fingerprint with the payout
+   address and mines a header linked to the previous checkpoint.
 3. **The recursive proof covers the headers.** The receiver checks the
    receipt, then matches the final tips and their dependencies against
-   its own validated history. An empty node rejects the receipt until
-   it has synchronized the corresponding blocks.
+   its own validated history. A node needs the corresponding blocks to
+   check a receipt that advances beyond genesis.
 
 ### What happens at a cut?
 
-The default network uses version 2 (`XADpkt02`). It records eight period
-seals and adjusts difficulty every 16 checkpoints. A running node can
-carry its 320-bit SHA-256d work total through a cut, even as retained
-RandomX work falls. `zerosync sync` tries the peer offering the preferred
-verified receipt. A higher score can belong to an older compatible view.
+The default network uses version 3 receipts (`XADpkt03`). Each receipt
+records eight period seals. Difficulty adjusts every 16 checkpoints.
+A running node can carry its 320-bit SHA-256d work total through a cut,
+even as retained RandomX work falls. `zerosync sync` tries the peer
+offering the preferred verified receipt. An older compatible view can
+have a higher score.
 Only validated RandomX work counts toward [native fork choice](src/node/choice.rs).
 
 **Checkpoint and backup serve different purposes.** A receipt cannot
@@ -365,24 +365,20 @@ authenticate its replay.
 
 ### How long does it take?
 
-On the 15-master example, version 2 captured the eight tips in **30 µs**
-(median of 101 runs). Nonce search and recursive proving took **about
-205 seconds** for the second checkpoint. Importing the **280,162-byte**
-packet took **32 ms** on a node that already had the blocks. Proving is
-manual. Masters mined during proving wait for the next checkpoint.
+On two CPU threads the [paid checkpoint example](zerosync/PAID.md#timing-and-limits)
+took about **203 seconds** for the nonce search and recursive proof
+covering one new master. A separate run captured the eight tips in
+**354 µs** (median of 101 runs) and imported the **280,460-byte**
+receipt in **34 ms**. Proving is manual. Masters mined during proving
+wait for the next checkpoint.
 
-For comparison, version 1 (`XADpkt01`) used a fixed target and preferred
-advancing positions. On the same example, the second nonce search took
-1.08 seconds, CPU proving took 234 seconds and the 279,542-byte receipt
-took about 32 ms to import. Neither measurement estimates the time to
-restore 32 months of retained blocks.
-
-Run `./zerosync/run.sh timings` to compare view capture, snapshot,
-restore and receipt import.
+Run `./zerosync/run.sh timings` to measure tip capture, snapshot encoding,
+restore and receipt import separately. The [older 15-master measurement](zerosync/README.md#measured-example)
+uses version 2. Neither example measures a 32-month restore.
 
 ### Who gets paid for a proof?
 
-On the separate [paid checkpoint network](zerosync/PAID.md), a proof
+Under the default [consensus rules](zerosync/PAID.md), a proof
 earns its beneficiary **one atom per newly covered master** across all
 eight strands. A single proof covering the first 691,200 masters on
 each strand would pay **552.96 XAD**. Genesis and repeated references
@@ -394,9 +390,9 @@ settle the smaller proof first. Only the assigned strand pays, once.
 RandomX mining continues without a proof. Miners keep their full
 subsidy and fees in 16 outputs. A positive prover payment adds a 17th.
 
-Run `./zerosync/run.sh paid-demo` to see both payments and the relay
-credit used to break ties in public mempool similarity. Use a fresh
-development chain for this network.
+A miner may omit a proof. When a master settles one, nodes reject
+an incorrect amount or destination. Relay credit breaks ties in public
+mempool similarity and never changes the payment.
 
 [ZeroSync setup, console commands and independent header checks](zerosync/README.md)
 
@@ -475,10 +471,10 @@ A candidate in `coins` is no promise of renewal.
 **Who learns what, and when?** The lid signs the ordered prefix, the
 latest strand parent and the next required difficulty. Its sender
 releases the last masked share only after verifying a winning ticket
-that commits to that batch. The recipient can stay offline. On the paid
-network, the wallet checks the exact ticket even if its node prefers a
-different ZeroSync receipt. The node checks the proof and its payment
-when validating the block.
+that commits to that batch. The recipient can stay offline. The wallet
+checks the exact ticket even if its node prefers a different ZeroSync
+receipt. The node checks the proof and its payment when validating the
+block.
 
 This depends on an independent lid sender who keeps the share private.
 A collector that obtains all 64 ordinary shares separately or controls
@@ -509,7 +505,7 @@ live backing = retained subsidies
 Renewals between two periods still in view cancel out. At a cut, the
 unspent old balance expires. Each strand caps live backing at
 **18,446,744.0737 XAD** and reserves **207,360.0000 XAD** for the next
-345,600 tail subsidies. The paid network includes prover payments in
+345,600 tail subsidies. The default network includes prover payments in
 retained subsidies and reserves an additional **1,935.3600 XAD** for a
 maximum-span proof. If expiry frees too little room, a proportional
 reduction applies to surviving outputs, including renewed ones. Each

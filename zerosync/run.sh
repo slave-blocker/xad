@@ -13,7 +13,7 @@ export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_INCREMENTAL=0
 export RAYON_NUM_THREADS=2 OMP_NUM_THREADS=1 RUSTC_WORKER_THREADS=1 TOKIO_WORKER_THREADS=1
 export RISC0_PROVER=ipc RISC0_EXECUTOR=ipc RISC0_HOME="$HOME/.risc0"
 export RISC0_SERVER_PATH="$zk/bin/r0vm" PATH="$zk/rust/bin:$zk/bin:$PATH"
-export XAD_ZEROSYNC_GUEST="$CARGO_TARGET_DIR/$guest/guest/sha_guest"
+export LIBRARY_PATH="$root/build/sysroot/usr/lib/x86_64-linux-gnu"
 export LD_LIBRARY_PATH="$root/build/sysroot/usr/lib/x86_64-linux-gnu"
 unset RISC0_DEV_MODE
 mkdir -p "$HOME" "$TMPDIR" "$XDG_CACHE_HOME"
@@ -65,7 +65,7 @@ build_guest() (
     local encoded
     printf -v encoded '%s\x1f' "${flags[@]}"
     CARGO_ENCODED_RUSTFLAGS=${encoded%?} \
-        cargo build --offline --locked --profile guest -p xad-checkpoint-guest --target "$guest" --bin "${guest_bin:-sha_guest}" "${guest_args[@]}"
+        cargo build --offline --locked --profile guest -p xad-checkpoint-guest --target "$guest" --bin "$guest_bin" "${guest_args[@]}"
 )
 
 if [[ ${1:-} == fetch ]]; then
@@ -78,43 +78,56 @@ if [[ ! -x "$zk/rust/bin/cargo" ]]; then
 fi
 export RUSTDOC="$zk/rust/bin/rustdoc_tool_binary"
 release=(--offline --locked --release)
-case "${1:-demo}" in
-    demo) exec cargo run "${release[@]}" --example zerosync ;;
-    timings) exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- --timings ;;
-    test) exec cargo test "${release[@]}" --test zerosync ;;
-    guest) build_guest ;;
-    paid-guest) guest_bin=paid_guest; guest_args=(--features paid-checkpoints); build_guest ;;
-    paid-shell|paid-demo|paid-test|paid-prove)
-        guest_bin=paid_guest
-        guest_args=(--features paid-checkpoints)
-        export XAD_ZEROSYNC_GUEST="$CARGO_TARGET_DIR/$guest/guest/paid_guest"
-        case "$1" in
-            paid-test)
-                cargo test "${release[@]}" --features paid-checkpoints --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations \
-                    ledger::live::tests immature_reward_slots_round wallet::scan::tests:: \
-                    lid_wallet_checks_real_ticket_against_its_own_node
-                exec cargo test "${release[@]}" --features paid-checkpoints --test paid_checkpoint
-                ;;
-            paid-demo) exec cargo run "${release[@]}" --features paid-checkpoints --example paid_demo ;;
-            paid-shell) build_guest; exec cargo run "${release[@]}" --features paid-checkpoints,zerosync-prover --bin xad -- shell ;;
-            paid-prove)
-                build_guest
-                run=$(mktemp -d "$jobs/paid.XXXXXXXX")
-                echo "Writing paid checkpoints to $run"
-                cargo run "${release[@]}" --features paid-checkpoints,zerosync-prover --example paid_checkpoint -- "$run/genesis.packet"
-                exec cargo run "${release[@]}" --features paid-checkpoints,zerosync-prover --example paid_checkpoint -- "$run/next.packet" "$run/genesis.packet" "$run/first.block"
-                ;;
-        esac
+command=${1:-demo}
+case "$command" in
+    paid-prove) command=prove-demo ;;
+    paid-shell|paid-demo|paid-test|paid-guest) command=${command#paid-} ;;
+    resume) [[ ${2:-} == proof.* ]] && command=v2-resume ;;
+esac
+
+# Keep guest, verifier and fixtures on the same network.
+guest_bin=paid_guest
+guest_args=(--features paid-checkpoints)
+if [[ $command == v2-* ]]; then
+    guest_bin=sha_guest
+    guest_args=()
+    release+=(--no-default-features --features zerosync)
+fi
+export XAD_ZEROSYNC_GUEST="$CARGO_TARGET_DIR/$guest/guest/$guest_bin"
+
+case "$command" in
+    demo|v2-demo) exec cargo run "${release[@]}" --example zerosync ;;
+    timings|v2-timings) exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- --timings ;;
+    test)
+        cargo test "${release[@]}" --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations \
+            ledger::live::tests immature_reward_slots_round wallet::scan::tests:: \
+            lid_wallet_checks_real_ticket_against_its_own_node
+        exec cargo test "${release[@]}" --test paid_checkpoint
         ;;
-    shell)
+    v2-test) exec cargo test "${release[@]}" --test zerosync ;;
+    guest|v2-guest) build_guest ;;
+    shell|v2-shell)
         build_guest
         exec cargo run "${release[@]}" --features zerosync-prover --bin xad -- shell
         ;;
     prove-demo|resume)
         build_guest
-        if [[ $1 == prove-demo ]]; then
-            run=$(mktemp -d "$jobs/proof.XXXXXXXX")
+        if [[ $command == prove-demo ]]; then
+            run=$(mktemp -d "$jobs/paid.XXXXXXXX")
             echo "Resume an interrupted second proof with ./zerosync/run.sh resume ${run##*/}"
+            cargo run "${release[@]}" --features zerosync-prover --example paid_checkpoint -- "$run/genesis.packet"
+        else
+            [[ ${2:-} =~ ^paid\.[a-zA-Z0-9]{8}$ ]] || { echo "Expected a paid run name" >&2; exit 2; }
+            run="$jobs/$2"
+            [[ -s "$run/genesis.packet" && ! -e "$run/next.packet" ]] || { echo "Expected only the first receipt" >&2; exit 2; }
+        fi
+        exec cargo run "${release[@]}" --features zerosync-prover --example paid_checkpoint -- "$run/next.packet" "$run/genesis.packet" "$run/first.block"
+        ;;
+    v2-prove-demo|v2-resume)
+        build_guest
+        if [[ $command == v2-prove-demo ]]; then
+            run=$(mktemp -d "$jobs/proof.XXXXXXXX")
+            echo "Resume an interrupted second proof with ./zerosync/run.sh v2-resume ${run##*/}"
             args=(--prove "$run/receipts")
         else
             [[ ${2:-} =~ ^proof\.[a-zA-Z0-9]{8}$ ]] || { echo "Expected a proof run name" >&2; exit 2; }
@@ -122,5 +135,5 @@ case "${1:-demo}" in
         fi
         exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- "${args[@]}"
         ;;
-    *) echo "usage: ./zerosync/run.sh [demo|timings|test|guest|shell|prove-demo|resume RUN|paid-guest|paid-shell|paid-demo|paid-test|paid-prove|fetch]" >&2; exit 2 ;;
+    *) echo "usage: ./zerosync/run.sh [demo|timings|test|guest|shell|prove-demo|resume RUN|fetch] (prefix network commands with v2- for legacy receipts)" >&2; exit 2 ;;
 esac

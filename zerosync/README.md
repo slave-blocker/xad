@@ -1,8 +1,42 @@
 # XAD ZeroSync on CPU
 
-For optional proofs with coverage-based XAD rewards and mempool peer ranking,
-see the separate [paid checkpoint network](PAID.md). This guide describes
-the default version 2 network.
+**[Paid checkpoints](PAID.md) are the default.** Each new master
+covered by a settled proof earns its beneficiary one atom. A miner
+can still mine without a proof. Nodes enforce the payment when due.
+
+With the [local toolchain](#run-it) installed, use these commands
+from the repository root.
+
+| Command | Default network (version 3) |
+|---|---|
+| `./zerosync/run.sh demo` | Check two saved receipts and the separate miner and prover payments on two nodes. |
+| `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore and receipt import. |
+| `./zerosync/run.sh test` | Check settlements, wallet accounting, replay and reorgs. |
+| `./zerosync/run.sh shell` | Open the CPU prover console. Use `zerosync prove WALLET` with an open wallet. |
+| `./zerosync/run.sh prove-demo` | Generate a genesis receipt and a paid successor with disposable wallets. |
+| `./zerosync/run.sh resume RUN` | Continue from the first saved receipt using the printed run name. |
+| `./zerosync/run.sh guest` | Build the version 3 guest. |
+
+The default Cargo feature `paid-checkpoints` includes the verifier.
+Proof generation requires `zerosync-prover` and the matching guest.
+The previous `paid-*` commands still work. Start a fresh chain when
+switching from version 2. Genesis IDs, masters and receipts differ.
+
+## Run it
+
+For a fresh Linux x86-64 setup, install the normal XAD build dependencies
+including RandomX, plus `curl`, `tar`, `sha256sum` and `unzip`. The optional
+`./zerosync/run.sh fetch` command downloads the checksum-pinned RISC Zero
+toolchain, CPU `r0vm` and `protoc`, and populates the two Cargo lockfiles'
+dependency caches. Other commands run offline. The script reuses the
+project's `target/recursive-chainwork/` tool and build cache. Keep that
+storage mounted if it lives on the external SSD.
+
+## Version 2 reference
+
+The rest of this guide describes the earlier network and its 15-master
+example. Use `--no-default-features --features zerosync` for that network.
+The `v2-` commands select its matching guest, verifier and test data.
 
 **A checkpoint answers two questions.** Which eight tips did the prover
 commit to, and how much SHA-256d work does its checkpoint chain carry?
@@ -36,12 +70,12 @@ restored node usable.
 
 [Measurements](#measured-example) · [Cutoff behavior](#what-crosses-a-cut) · [Header checks](#check-the-sample-headers-with-sha256sum)
 
-## Run it
+## Run the version 2 demo
 
 From the repository root, with the local toolchain and RandomX available, run
 
 ```sh
-./zerosync/run.sh demo
+./zerosync/run.sh v2-demo
 ```
 
 The demo replays 15 real development masters. Node 1 checks the saved
@@ -52,29 +86,19 @@ final strand heights are `[1, 1, 1, 4, 3, 1, 2, 2]` with native work 15.
 
 | Command | What it does |
 |---|---|
-| `./zerosync/run.sh timings` | Measure capture, snapshot encoding, native restore and receipt import without generating a proof. |
-| `./zerosync/run.sh test` | Run the receipt and network integration tests with the default verifier. |
-| `./zerosync/run.sh shell` | Build the pinned guest and open the local XAD console with CPU proving enabled. |
-| `./zerosync/run.sh prove-demo` | Produce and verify two fresh receipts in a new directory under `target/zerosync/`. |
-| `./zerosync/run.sh resume RUN` | Check the first saved receipt and finish the second after an interruption. Use the run name printed by `prove-demo`. |
-| `./zerosync/run.sh guest` | Rebuild the RISC-V guest from the separate locked workspace. |
+| `./zerosync/run.sh v2-timings` | Measure capture, snapshot encoding, native restore and receipt import without generating a proof. |
+| `./zerosync/run.sh v2-test` | Run the receipt and network integration tests with the version 2 verifier. |
+| `./zerosync/run.sh v2-shell` | Build the pinned guest and open the local XAD console with CPU proving enabled. |
+| `./zerosync/run.sh v2-prove-demo` | Produce and verify two fresh receipts in a new directory under `target/zerosync/`. |
+| `./zerosync/run.sh v2-resume RUN` | Check the first saved receipt and finish the second after an interruption. Use the run name printed by `v2-prove-demo`. |
+| `./zerosync/run.sh v2-guest` | Rebuild the RISC-V guest from the separate locked workspace. |
 
-The default Cargo feature `zerosync` includes the verifier. A standard
-build with cached dependencies can also run `cargo run --offline --locked
---release --example zerosync`. The `zerosync-prover` feature adds an
-explicit local prover client. Build with `--no-default-features` to omit
-both. Use `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` for manual builds
-and tests.
+To run this earlier demo directly, use
+`cargo run --offline --locked --release --no-default-features --features zerosync --example zerosync`.
+The `zerosync-prover` feature adds a local prover client. Use
+`CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` for manual builds and tests.
 
-For a fresh Linux x86-64 setup, install the normal XAD build dependencies
-including RandomX, plus `curl`, `tar`, `sha256sum` and `unzip`. The optional
-`./zerosync/run.sh fetch` command downloads the checksum-pinned RISC Zero
-toolchain, CPU `r0vm` and `protoc`, and populates the two Cargo lockfiles'
-dependency caches. Other commands run offline. The script reuses the
-project's `target/recursive-chainwork/` tool and build cache. Keep that
-storage mounted if it lives on the external SSD.
-
-## Use it in the console
+## Version 2 console
 
 Start from an existing synchronized node, restore a snapshot or import
 valid development blocks. An empty node has nothing to prove.
@@ -208,11 +232,11 @@ Checkpoint link matches
 ```
 
 This checks the header IDs and the second header's parent field. Run
-`./zerosync/run.sh demo` to verify the receipts and the native XAD history.
+`./zerosync/run.sh v2-demo` to verify the receipts and the native XAD history.
 
 ## Measured example
 
-Run `./zerosync/run.sh timings` to repeat the [measurement](../examples/zerosync.rs)
+Run `./zerosync/run.sh v2-timings` to repeat the [measurement](../examples/zerosync.rs)
 on the 15-master fixture. All eight strands have advanced by the second
 checkpoint. The prover already holds the first packet.
 
@@ -230,7 +254,7 @@ measure a full 32-month window.
 
 ### Generating the proof
 
-Run `./zerosync/run.sh prove-demo` to generate both packets on the CPU.
+Run `./zerosync/run.sh v2-prove-demo` to generate both packets on the CPU.
 
 These are individual local runs on two CPU cores with the release build.
 The verification column times a fresh process importing the saved packets

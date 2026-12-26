@@ -82,8 +82,8 @@ Before searching, pass the completed groups' C values to
 `Candidate::bind_renewals` or `MergeRequest::bind_renewals`.
 A ticket with commitments appends a little-endian u32 count and 1 to 512
 strictly increasing 32-byte digests. The default network uses master format
-0x68 for renewal tickets and 0x78 for ordinary tickets. The paid checkpoint
-network uses 0x40 and 0x50 respectively. Both native RandomX
+0x40 for renewal tickets and 0x50 for ordinary tickets. The earlier
+version 2 network uses 0x68 and 0x78 respectively. Both native RandomX
 and the Monero auxiliary commitment cover the list.
 The list adds 36 bytes for one group
 and 32 bytes for each additional entry. The console includes local
@@ -100,13 +100,13 @@ the prefix digest and the withheld share. It checks its own view of the
 strand, side references, P, d and C, then verifies the actual ticket
 work using the same verifier as a master. A qualifying hash must select
 the strand and satisfy the target at d. A native request with one renewal
-commitment takes 353 bytes on the default network. The reply carries C
-and the 92-byte masked share. The collector checks the signed share
-digest before summing.
+commitment takes 393 bytes by default, or 353 bytes on version 2.
+The reply carries C and the 92-byte masked share. The collector checks
+the signed share digest before summing.
 
-On the [paid checkpoint network](../../zerosync/PAID.md), the same request
-takes 393 bytes. The ticket also binds a 32-byte checkpoint ID and an
-eight-byte coverage count. The wallet verifies work over those exact bytes.
+With [paid checkpoints](../../zerosync/PAID.md), the ticket also binds
+a 32-byte checkpoint ID and an eight-byte coverage count. The wallet
+verifies work over those exact bytes.
 It can release the share even if its node prefers a different receipt or
 has no pending receipt. Nodes check the referenced proof, coverage and
 payment when validating the block. A winning ticket alone guarantees
@@ -198,8 +198,8 @@ payments.
 
 One complete group occupies one payment slave. Its 64 new outputs cover
 the [16-output minimum](../../README.md#rewards-and-payments). The default
-network uses one coinbase output here. The paid network keeps 16 miner
-outputs and adds a prover output when a proof earns a payment. The signed
+network keeps 16 miner outputs and adds a prover output when a proof
+earns a payment. Version 2 uses one coinbase output here. The signed
 master records 64 key images.
 A block carrying just this group and the coinbase has a 2 MiB minimum
 weight limit to accommodate conversion proofs. Mixed blocks use the

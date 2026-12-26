@@ -6,7 +6,7 @@ rust-version = "1.88"
 publish = false
 
 [features]
-default = ["zerosync"]
+default = ["paid-checkpoints"]
 experimental-fail-stop = []
 paid-checkpoints = ["zerosync"]
 zerosync = ["dep:anyhow", "dep:bincode", "dep:risc0-zkvm"]

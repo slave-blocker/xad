@@ -7,7 +7,7 @@ use xad::node::Node;
 use xad::ticket::{Candidate, RandomX};
 use xad::wallet::Wallet;
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     let now = 1_800_000_120;
     let mut rx = RandomX::new()?;
     let mut node = Node::new();

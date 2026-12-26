@@ -6,19 +6,20 @@ A verified ZeroSync proof earns a separate XAD payment for newly covered
 masters. SHA-256d adds checkpoint work and has no separate subsidy.
 Both amounts enter the same public expiry pools.
 
-The `paid-checkpoints` feature selects an isolated network with separate
-genesis IDs and master encoding. The new masters use formats 0x50 and 0x40
-with the existing version 3 recursive guest. Start a new local chain. Earlier
-split-reward masters are incompatible. The default [version 2](README.md)
-network keeps its existing issuance rules.
+The default Cargo feature `paid-checkpoints` enables these rules in
+ordinary builds. Masters use formats 0x50 and 0x40 with version 3 receipts
+(`XADpkt03`). Start a fresh chain when switching from the previous network.
+The genesis IDs and master encoding differ. Earlier split-reward masters
+are also incompatible. For [version 2](README.md#version-2-reference)
+use `--no-default-features --features zerosync`.
 
 ## Try it
 
 Run from the repository root with the [local toolchain](README.md#run-it).
 
 ```sh
-./zerosync/run.sh paid-demo
-./zerosync/run.sh paid-test
+./zerosync/run.sh demo
+./zerosync/run.sh test
 ```
 
 The demo uses a real signed master and two saved receipts. Two nodes
@@ -28,9 +29,9 @@ snapshot restore, a synthetic cutoff boundary and the mempool ranking
 rule. The competing receipts cover one and two masters from the same
 settled genesis receipt.
 
-`./zerosync/run.sh paid-prove` makes both proofs again with disposable
+`./zerosync/run.sh prove-demo` makes both proofs again with disposable
 wallets and verifies what each wallet received. It uses the local CPU and
-r0vm. For a manual session use `./zerosync/run.sh paid-shell`, create a
+r0vm. For a manual session use `./zerosync/run.sh shell`, create a
 wallet with `wallet new NAME`, then run `zerosync prove NAME` to start
 the checkpoint chain. The first receipt covers genesis even if mining has
 already started. After settlement, the same command proves the latest
@@ -171,6 +172,12 @@ steady-state average.
 | Genesis | 3.13 s | 144.50 s | 280,462 |
 | One new master | 1.28 s | 201.96 s | 280,460 |
 | Two new masters | 0.08 s | 204.65 s | 280,462 |
+
+In a separate `./zerosync/run.sh timings` run with one master and a
+settled genesis receipt, median capture of the eight tips took 354 µs
+and snapshot encoding took 8.63 ms over 101 runs. A single restore
+took 286 ms and importing the successor took 34 ms. These timings
+exclude generation of the new proof.
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
 The target can change every 16 checkpoints. A span below 2,250 seconds

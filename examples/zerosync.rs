@@ -1,16 +1,18 @@
 //! Exercise the public XAD node and network APIs with real development blocks.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "paid-checkpoints")]
+mod paid_demo;
+
+#[cfg(not(feature = "paid-checkpoints"))]
 #[path = "../tests/zerosync/fixture.rs"]
 mod fixture;
 
-use anyhow::{Result, ensure};
-use std::path::Path;
-use std::time::Instant;
-use xad::network::Network;
-use xad::node::Node;
-use xad::ticket::RandomX;
-use xad::zerosync::Checkpoint;
+use anyhow::Result;
+#[cfg(any(not(feature = "paid-checkpoints"), feature = "zerosync-prover"))]
+use {anyhow::ensure, std::time::Instant, xad::node::Node, xad::ticket::RandomX};
+#[cfg(not(feature = "paid-checkpoints"))]
+use {std::path::Path, xad::network::Network, xad::zerosync::Checkpoint};
 
 #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
 fn produce(node: &mut Node, path: &Path) -> Result<()> {
@@ -37,12 +39,13 @@ fn produce(node: &mut Node, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "paid-checkpoints"))]
 fn checkpoint(node: &mut Node, dir: &Path, file: &str, prove: bool) -> Result<()> {
     let path = dir.join(file);
     if prove {
-        #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
+        #[cfg(feature = "zerosync-prover")]
         return produce(node, &path);
-        #[cfg(not(all(feature = "zerosync-prover", not(feature = "paid-checkpoints"))))]
+        #[cfg(not(feature = "zerosync-prover"))]
         anyhow::bail!("enable zerosync-prover to generate receipts");
     }
     let bytes = std::fs::read(path)?;
@@ -56,7 +59,7 @@ fn checkpoint(node: &mut Node, dir: &Path, file: &str, prove: bool) -> Result<()
     Ok(())
 }
 
-#[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
+#[cfg(feature = "zerosync-prover")]
 fn timings() -> Result<()> {
     use std::hint::black_box;
     use std::time::Duration;
@@ -64,11 +67,29 @@ fn timings() -> Result<()> {
 
     let mut node = Node::new();
     let mut engine = RandomX::new()?;
-    let mut prefix = fixture::blocks()?;
-    let rest = prefix.split_off(8);
-    fixture::replay(&mut node, &mut engine, prefix)?;
-    ensure!(node.import_zerosync(include_bytes!("../tests/zerosync/first.packet"))?);
-    fixture::replay(&mut node, &mut engine, rest)?;
+    #[cfg(not(feature = "paid-checkpoints"))]
+    let (now, packet) = {
+        let mut prefix = fixture::blocks()?;
+        let rest = prefix.split_off(8);
+        fixture::replay(&mut node, &mut engine, prefix)?;
+        ensure!(node.import_zerosync(include_bytes!("../tests/zerosync/first.packet"))?);
+        fixture::replay(&mut node, &mut engine, rest)?;
+        (
+            fixture::NOW,
+            include_bytes!("../tests/zerosync/second.packet"),
+        )
+    };
+    #[cfg(feature = "paid-checkpoints")]
+    let (now, packet, payee) = {
+        use xad::block::Block;
+        use xad::codec::Decode;
+        let now = 1_800_000_120;
+        let first = Block::from_bytes(include_bytes!("../tests/paid/first.block"))?;
+        node.accept(first, &mut engine, now)?;
+        let packet = include_bytes!("../tests/paid/next.packet");
+        let payee = xad::zerosync::Checkpoint::verify(packet)?.beneficiary();
+        (now, packet, payee)
+    };
 
     // Time the recursive request before admitting the second receipt.
     // The request owns a copy of the previous packet.
@@ -77,7 +98,10 @@ fn timings() -> Result<()> {
     let mut bytes = Vec::new();
     for (view, snapshot) in capture.iter_mut().zip(&mut encode) {
         let start = Instant::now();
-        let request = black_box(node.zerosync_request()?);
+        let request = black_box(node.zerosync_request(
+            #[cfg(feature = "paid-checkpoints")]
+            payee,
+        )?);
         *view = start.elapsed();
         drop(request);
 
@@ -101,27 +125,37 @@ fn timings() -> Result<()> {
         pins.bytes().len()
     );
     let start = Instant::now();
-    let mut restored = Node::restore(&mut bytes.as_slice(), &pins, &mut engine, fixture::NOW)?;
+    let mut restored = Node::restore(&mut bytes.as_slice(), &pins, &mut engine, now)?;
     let restore = start.elapsed();
-    ensure!(restored.tips() == node.tips() && restored.zerosync().is_none());
+    ensure!(restored.tips() == node.tips());
+    #[cfg(not(feature = "paid-checkpoints"))]
+    ensure!(restored.zerosync().is_none());
     let start = Instant::now();
-    ensure!(restored.import_zerosync(include_bytes!("../tests/zerosync/second.packet"))?);
+    ensure!(restored.import_zerosync(packet)?);
     let verify = start.elapsed();
     ensure!(restored.zerosync().unwrap().is_current(&restored));
     println!("Native restore {restore:?}, separate receipt import {verify:?}");
     Ok(())
 }
 
+#[cfg(feature = "paid-checkpoints")]
 fn main() -> Result<()> {
-    ensure!(
-        !cfg!(feature = "paid-checkpoints"),
-        "use ./zerosync/run.sh paid-demo for the paid network"
-    );
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => paid_demo::main(),
+        #[cfg(feature = "zerosync-prover")]
+        [flag] if flag == "--timings" => timings(),
+        _ => anyhow::bail!("use ./zerosync/run.sh prove-demo to generate paid checkpoints"),
+    }
+}
+
+#[cfg(not(feature = "paid-checkpoints"))]
+fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/zerosync");
     let (dir, prove, resume) = match args.as_slice() {
         [] => (data, false, false),
-        #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
+        #[cfg(feature = "zerosync-prover")]
         [flag] if flag == "--timings" => return timings(),
         [flag, out] if flag == "--prove" => {
             std::fs::create_dir(out)?;

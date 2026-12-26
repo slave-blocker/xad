@@ -10,8 +10,10 @@ currently spendable by wallets.
 Let a period contain 345,600 masters. Let `L` be the [retained limit](../amount.rs).
 Use integer atoms throughout. Let `A` be the previous period's balance at
 its close, `M` the gross amount transferred out of that balance by renewal
-batches during the next period, and `R` the sum of scheduled subsidies
-in the next period.
+batches during the next period, and `R` the sum of miner subsidies and
+[settled prover payments](../../zerosync/PAID.md) in the next period.
+The default reserve includes the next period of tail subsidies plus
+room for one maximum-span prover payment.
 
 At genesis both pools are zero. Within each period, after any prefix with
 gross transfers `m` and subsidies `r`, the pools contain
@@ -41,7 +43,8 @@ The opening balance cancels. The closing stock becomes the next previous
 pool and the current pool starts at zero. This proves the same invariant
 at every subsequent cut. The first period ends without a cut and its
 subsidies fit below the limit. The first actual cut includes the last
-26.4000 XAD reward. Subsequent rewards are 0.6000 XAD per master.
+26.4000 XAD miner subsidy. Subsequent miner subsidies are 0.6000 XAD
+per master. A qualifying checkpoint earns a separate prover payment.
 
 The retained history contains at most one completed period and a partial
 successor. Only the completed period can import from discarded history.
@@ -53,7 +56,8 @@ retained subsidies + gross imports from outside the window - retained cut reduct
 
 Before the first cut both imports and reduction are zero. The identity
 uses no count of previous cuts, cumulative issuance or historical losses.
-In version 8, `Supply.issued` counts only subsidies in retained masters.
+`Supply.issued` counts subsidies in retained masters, including
+`Supply.prover_issued` for the prover portion.
 `expired` and `reduced` describe the latest cut. These three quantities
 cover different intervals. Use the equation above to check live backing.
 
@@ -106,9 +110,9 @@ payments, including their expiry period.
 
 ## How much prior backing was necessary?
 
-The first opening at height 345,600 is exactly one period of initial
-subsidies. Later openings are capped at `L` and must cover at least the
-preceding period's subsidies. A quiet period can have zero imports, since
+The first opening at height 345,600 includes all initial miner subsidies
+through that height and any prover payments. Later openings are capped
+at `L` and must cover at least the preceding period’s miner subsidies. A quiet period can have zero imports, since
 its coinbases supply all 16 outputs. At offset `t` with minimum local
 ages `p` for payments and `r` for rewards, if `t ≤ min(p, r)` then only
 complete [batches](../transaction/renewal.rs) can pay fees. Each batch

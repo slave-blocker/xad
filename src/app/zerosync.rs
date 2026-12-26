@@ -87,8 +87,18 @@ impl Console {
             }
             #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
             ["prove"] => prove(self.network.node_mut(local)?)?,
-            #[cfg(not(feature = "zerosync-prover"))]
-            ["prove"] => return Err(Error("start the CPU prover with ./zerosync/run.sh shell")),
+            #[cfg(all(not(feature = "zerosync-prover"), feature = "paid-checkpoints"))]
+            ["prove"] | ["prove", _] => {
+                return Err(Error(
+                    "start ./zerosync/run.sh shell and use zerosync prove WALLET",
+                ));
+            }
+            #[cfg(all(not(feature = "zerosync-prover"), not(feature = "paid-checkpoints")))]
+            ["prove"] => {
+                return Err(Error(
+                    "start the CPU prover with ./zerosync/run.sh v2-shell",
+                ));
+            }
             _ => return Err(Error("invalid zerosync command, type help")),
         }
         if !matches!(words, ["sync"])

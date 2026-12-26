@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(period.locked, 2 * u128::from(TAIL_SUBSIDY));
         assert_eq!(period.own_locked, 2 * u128::from(share));
 
-        // The default split has eleven slots. The paid network keeps
+        // The legacy split has eleven slots. The paid network keeps
         // sixteen miner slots even when ordinary payments are included.
         let (largest, pair) = if cfg!(feature = "paid-checkpoints") {
             (376, 752)

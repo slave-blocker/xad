@@ -29,7 +29,7 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     for n in 1..=61 {
         if n == 61 {
             // Explicitly spend the first mature share. The recipient and
-            // change affect the miner split only on the default network.
+            // change affect the miner split only on the legacy network.
             let tx = wallet
                 .send(node.ledger(strand), wallet.address(), 500, 1)
                 .unwrap();
