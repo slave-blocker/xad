@@ -91,7 +91,8 @@ case "${1:-demo}" in
         case "$1" in
             paid-test)
                 cargo test "${release[@]}" --features paid-checkpoints --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations \
-                    ledger::live::tests immature_reward_slots_round wallet::scan::tests::
+                    ledger::live::tests immature_reward_slots_round wallet::scan::tests:: \
+                    lid_wallet_checks_real_ticket_against_its_own_node
                 exec cargo test "${release[@]}" --features paid-checkpoints --test paid_checkpoint
                 ;;
             paid-demo) exec cargo run "${release[@]}" --features paid-checkpoints --example paid_demo ;;

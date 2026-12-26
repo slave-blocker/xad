@@ -106,17 +106,8 @@ impl PendingLid {
                 .all(|s| node.history.knows(s, &request.ticket.parent(s))),
             "unknown renewal ticket reference",
         )?;
-        #[cfg(feature = "paid-checkpoints")]
-        if request.ticket.checkpoint != [0; 32] {
-            let ticket = &request.ticket;
-            let tips = Strand::all().map(|s| ticket.parent(s));
-            let proof = node.mining_checkpoint()?;
-            require(
-                ticket.checkpoint == proof.id()
-                    && node.history.checkpoint_coverage(&tips, proof)? == ticket.covered,
-                "unverified renewal checkpoint",
-            )?;
-        }
+        // Work binds the exact ticket bytes. Receipt selection is local to
+        // miners. Nodes validate the proof and its payment with the block.
         self.release_with(request, node.ledger(self.lid.strand()), engine)
     }
 

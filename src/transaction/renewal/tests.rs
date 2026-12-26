@@ -308,7 +308,10 @@ fn check_signed_batch(start: u64) -> Result<()> {
     block.master().verify(chain.anchor, 1, &mut Work)?;
     block.verify_payments(&chain)?;
     assert_eq!(block.slave_count(), 2);
-    assert_eq!(block.coinbase().outputs().len(), 1);
+    assert_eq!(
+        block.coinbase().outputs().len(),
+        crate::protocol::coinbase_outputs(BATCH_SIZE)
+    );
     assert_eq!(
         block.master().weight_limit(600_000),
         crate::block::BATCH_BLOCK_FLOOR
@@ -440,6 +443,22 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
     Ok(())
 }
 
+fn win_ticket(
+    mut candidate: crate::ticket::Candidate,
+    view: &Ledger,
+    engine: &mut crate::ticket::RandomX,
+) -> Result<crate::ticket::Solution> {
+    let mut targets = [0; crate::protocol::STRANDS];
+    targets[view.strand().index()] = view.difficulty()?;
+    for nonce in 0..512 {
+        match candidate.attempt(nonce, &targets, engine) {
+            Err(next) => candidate = next,
+            Ok(solution) => return Ok(solution),
+        }
+    }
+    Err(Error("no ticket selected the test strand"))
+}
+
 #[test]
 fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
     use crate::ticket::{Candidate, RandomX};
@@ -458,6 +477,22 @@ fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
             .map(|(&id, out)| (id, out.record()))
             .collect(),
     )?;
+    let mut engine = RandomX::new()?;
+    #[cfg(feature = "paid-checkpoints")]
+    {
+        // Put a real master above the sparse boundary so the ticket has a
+        // retained parent. The first paid receipt can arrive after a cut.
+        let first = win_ticket(
+            Candidate::new(node.tips(), &mut OsRng),
+            node.ledger(strand),
+            &mut engine,
+        )?;
+        let block = node.assemble(first, 120, Account::generate(&mut OsRng).address())?;
+        node.accept(block, &mut engine, 120)?;
+        let fixture = Block::from_bytes(include_bytes!("../../../tests/paid/first.block"))?;
+        let root = fixture.master().attachment.as_ref().unwrap();
+        assert!(node.import_zerosync(root.as_bytes())?);
+    }
     let view = node.ledger(strand);
     let directory = Directory::checked(view, dir.rings)?;
     let (spend, to) = people.pop().unwrap();
@@ -472,24 +507,40 @@ fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
     )?;
     let mut candidate = Candidate::new(node.tips(), &mut OsRng);
     candidate.bind_renewals(vec![pending.lid().commitment()?])?;
-    let mut targets = [0; crate::protocol::STRANDS];
-    targets[strand.index()] = view.difficulty()?;
-    let mut engine = RandomX::new()?;
-    for nonce in 0..512 {
-        match candidate.attempt(nonce, &targets, &mut engine) {
-            Err(next) => candidate = next,
-            Ok(solution) => {
-                let mut wire = solution.ticket().bytes();
-                wire.push(0); // native work
-                assert_eq!(wire.len(), 353);
-                let request = RenewalRequest::from_bytes(&wire)?;
-                let reply = pending.release(&request, &node, &mut engine)?;
-                assert_eq!(reply.bytes().len(), 124);
-                let other = crate::node::Node::new();
-                assert!(pending.release(&request, &other, &mut engine).is_err());
-                return Ok(());
-            }
+    #[cfg(feature = "paid-checkpoints")]
+    candidate.bind_checkpoint(&node)?;
+    let solution = win_ticket(candidate, view, &mut engine)?;
+    let mut wire = solution.ticket().bytes();
+    wire.push(0); // native work
+    assert_eq!(
+        wire.len(),
+        if cfg!(feature = "paid-checkpoints") {
+            393
+        } else {
+            353
         }
+    );
+    let request = RenewalRequest::from_bytes(&wire)?;
+    let reply = pending.release(&request, &node, &mut engine)?;
+    assert_eq!(reply.bytes().len(), 124);
+    #[cfg(feature = "paid-checkpoints")]
+    {
+        // Same validated chain, no local copy of the pending receipt.
+        assert_ne!(solution.ticket().checkpoint, [0; 32]);
+        let wallet_node = crate::node::Node::with_history(node.history.clone());
+        assert!(wallet_node.zerosync().is_none());
+        let again = pending.release(&request, &wallet_node, &mut engine)?;
+        assert_eq!(again.bytes(), reply.bytes());
     }
-    Err(Error("no ticket selected the test strand"))
+    // A different commitment must still fail before releasing any share.
+    let last_commitment_byte = wire.len() - 2;
+    wire[last_commitment_byte] ^= 1;
+    let wrong = RenewalRequest::from_bytes(&wire)?;
+    assert_eq!(
+        pending.release(&wrong, &node, &mut engine).err(),
+        Some(Error("wrong renewal commitment"))
+    );
+    let other = crate::node::Node::new();
+    assert!(pending.release(&request, &other, &mut engine).is_err());
+    Ok(())
 }
