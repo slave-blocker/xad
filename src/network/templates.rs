@@ -12,6 +12,24 @@ use std::collections::{BTreeMap, BTreeSet};
 const FETCH_LIMIT: usize = 64;
 
 impl Network {
+    // Public inventory similarity remains the first criterion, even for
+    // peers with a long record of supplying verified checkpoints.
+    fn template_rank(
+        &self,
+        local: Peer,
+        remote: Peer,
+        score: crate::relay::Reputation,
+    ) -> impl Ord + use<> {
+        #[cfg(not(feature = "zerosync"))]
+        let _ = (local, remote);
+        (
+            Reverse(score.basis_points),
+            #[cfg(feature = "zerosync")]
+            Reverse(self.checkpoint_service(local, remote)),
+            Reverse(score.observations),
+        )
+    }
+
     pub(super) fn exchange_templates(&mut self, round: u64) -> Result<()> {
         let peers: Vec<_> = self
             .nodes
@@ -71,18 +89,14 @@ impl Network {
             }
             let score = node.strand_reputation(remote, strand);
             if score.observations > 0 && score.basis_points >= MIN_SCORE {
-                candidates.push((
-                    Reverse(score.basis_points),
-                    Reverse(score.observations),
-                    remote,
-                ));
+                candidates.push((self.template_rank(local, remote, score), remote));
             }
         }
         // A newly fetched payment must pass the normal relay checks and
         // wait for the next local public snapshot before it can be reserved.
         self.fetch_payments(local, strand, missing)?;
         candidates.sort_unstable();
-        let panel = self.panel(local, candidates.into_iter().map(|(_, _, peer)| peer));
+        let panel = self.panel(local, candidates.into_iter().map(|(_, peer)| peer));
         let ballots: Vec<_> = panel.iter().map(|peer| &snapshots[peer]).collect();
         let own = snapshots[&local].inventory.ids();
         self.node_mut(local)?.agree(strand, round, &ballots, own);
@@ -136,4 +150,36 @@ impl Network {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "zerosync"))]
+#[test]
+fn paid_relay_credit_breaks_mempool_ties_until_idle() {
+    use crate::relay::Reputation;
+    let mut net = Network::default();
+    let score = Reputation {
+        observations: 1,
+        basis_points: 9000,
+    };
+    let established = Reputation {
+        observations: 50,
+        ..score
+    };
+    let closer = Reputation {
+        basis_points: 9001,
+        ..score
+    };
+    net.record_delivery(1, 2, [1; 40]);
+    net.clock += 1000;
+    net.record_delivery(1, 2, [2; 40]);
+    net.record_delivery(1, 2, [2; 40]);
+    assert_eq!(net.checkpoint_service(1, 2), (2, 1000));
+    assert!(net.template_rank(1, 2, score) < net.template_rank(1, 3, established));
+    assert!(net.template_rank(1, 3, closer) < net.template_rank(1, 2, score));
+    net.clock += 3_600_000;
+    net.record_delivery(1, 2, [1; 40]);
+    assert_eq!(net.checkpoint_service(1, 2), (0, 0));
+    assert!(net.template_rank(1, 3, established) < net.template_rank(1, 2, score));
+    net.record_delivery(1, 2, [3; 40]);
+    assert_eq!(net.checkpoint_service(1, 2), (1, 0));
 }

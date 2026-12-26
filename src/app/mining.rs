@@ -48,6 +48,8 @@ impl Console {
                     .map_err(|_| Error("expected 32-byte seed"))?;
                 let node = self.network.node(local)?;
                 let mut request = MergeRequest::new(node.tips(), seed, &mut OsRng);
+                #[cfg(feature = "paid-checkpoints")]
+                request.bind_checkpoint(node)?;
                 let closed = self
                     .renewals
                     .iter()

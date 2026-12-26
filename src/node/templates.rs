@@ -285,6 +285,20 @@ impl Node {
         let pool = &self.pools[strand.index()];
         let renewals = self.renewal_candidates([]);
         let extra = crate::ticket::renewal_bytes(&renewals);
+        #[cfg(feature = "paid-checkpoints")]
+        let extra = {
+            let Ok(proof) = self.mining_checkpoint() else {
+                return (pool.agreement.round, pool.agreement.voters, 0);
+            };
+            if self.history.checkpoint_lag(&self.tips(), proof).is_err() {
+                return (pool.agreement.round, pool.agreement.voters, 0);
+            }
+            let changed = self
+                .ledger(strand)
+                .active_checkpoint()
+                .is_none_or(|old| old.id() != proof.id());
+            extra + crate::zerosync::attachment_bytes(changed.then_some(proof))
+        };
         let (_, ids) = pool.select(
             self.ledger(strand),
             extra,

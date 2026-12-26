@@ -5,7 +5,41 @@ use crate::zerosync::Checkpoint;
 use crate::{Result, require};
 use std::collections::{BTreeSet, VecDeque};
 
+// Only locally verified improvements count. A disconnect ends the observation
+// period. The remote node cannot supply its own timestamps or scores.
+#[derive(Default)]
+pub(super) struct Deliveries {
+    best: Option<[u8; 40]>,
+    count: u64,
+    first: u64,
+    last: u64,
+}
+
+const IDLE_MS: u64 = 3_600_000;
+
 impl Network {
+    pub(super) fn record_delivery(&mut self, local: Peer, remote: Peer, work: [u8; 40]) {
+        let entry = self.deliveries.entry((local, remote)).or_default();
+        if entry.best.is_some_and(|old| old >= work) {
+            return;
+        }
+        if entry.count == 0 || self.clock.saturating_sub(entry.last) >= IDLE_MS {
+            entry.count = 0;
+            entry.first = self.clock;
+        }
+        entry.best = Some(work);
+        entry.last = self.clock;
+        entry.count = entry.count.saturating_add(1);
+    }
+
+    /// Verified advances and observed span in milliseconds over this link.
+    pub fn checkpoint_service(&self, local: Peer, remote: Peer) -> (u64, u64) {
+        self.deliveries
+            .get(&(local, remote))
+            .filter(|s| self.clock.saturating_sub(s.last) < IDLE_MS)
+            .map_or((0, 0), |s| (s.count, s.last.saturating_sub(s.first)))
+    }
+
     /// Pick a sync source by independently verified checkpoint work.
     /// This does not install state or change the native fork rule.
     pub fn heaviest_zerosync_peer(&self, local: Peer) -> Result<Option<Peer>> {
@@ -85,6 +119,14 @@ impl Network {
             "unconnected peer",
         )?;
         self.node(remote)?.ensure_running()?;
-        self.node_mut(local)?.import_zerosync(packet)
+        let previous = self.node(local)?.zerosync().map(|p| *p.chainwork());
+        let accepted = self.node_mut(local)?.import_zerosync(packet)?;
+        if accepted
+            && let Some(proof) = self.node(local)?.zerosync()
+            && previous.is_none_or(|old| *proof.chainwork() > old)
+        {
+            self.record_delivery(local, remote, *proof.chainwork());
+        }
+        Ok(accepted)
     }
 }

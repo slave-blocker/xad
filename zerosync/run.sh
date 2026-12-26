@@ -65,7 +65,7 @@ build_guest() (
     local encoded
     printf -v encoded '%s\x1f' "${flags[@]}"
     CARGO_ENCODED_RUSTFLAGS=${encoded%?} \
-        cargo build --offline --locked --profile guest -p xad-checkpoint-guest --target "$guest" --bin sha_guest
+        cargo build --offline --locked --profile guest -p xad-checkpoint-guest --target "$guest" --bin "${guest_bin:-sha_guest}" "${guest_args[@]}"
 )
 
 if [[ ${1:-} == fetch ]]; then
@@ -83,6 +83,27 @@ case "${1:-demo}" in
     timings) exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- --timings ;;
     test) exec cargo test "${release[@]}" --test zerosync ;;
     guest) build_guest ;;
+    paid-guest) guest_bin=paid_guest; guest_args=(--features paid-checkpoints); build_guest ;;
+    paid-shell|paid-demo|paid-test|paid-prove)
+        guest_bin=paid_guest
+        guest_args=(--features paid-checkpoints)
+        export XAD_ZEROSYNC_GUEST="$CARGO_TARGET_DIR/$guest/guest/paid_guest"
+        case "$1" in
+            paid-test)
+                cargo test "${release[@]}" --features paid-checkpoints --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations
+                exec cargo test "${release[@]}" --features paid-checkpoints --test paid_checkpoint
+                ;;
+            paid-demo) exec cargo run "${release[@]}" --features paid-checkpoints --example paid_demo ;;
+            paid-shell) build_guest; exec cargo run "${release[@]}" --features paid-checkpoints,zerosync-prover --bin xad -- shell ;;
+            paid-prove)
+                build_guest
+                run=$(mktemp -d "$jobs/paid.XXXXXXXX")
+                echo "Writing paid checkpoints to $run"
+                cargo run "${release[@]}" --features paid-checkpoints,zerosync-prover --example paid_checkpoint -- "$run/genesis.packet"
+                exec cargo run "${release[@]}" --features paid-checkpoints,zerosync-prover --example paid_checkpoint -- "$run/next.packet" "$run/genesis.packet" "$run/first.block"
+                ;;
+        esac
+        ;;
     shell)
         build_guest
         exec cargo run "${release[@]}" --features zerosync-prover --bin xad -- shell
@@ -99,5 +120,5 @@ case "${1:-demo}" in
         fi
         exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- "${args[@]}"
         ;;
-    *) echo "usage: ./zerosync/run.sh [demo|timings|test|guest|shell|prove-demo|resume RUN|fetch]" >&2; exit 2 ;;
+    *) echo "usage: ./zerosync/run.sh [demo|timings|test|guest|shell|prove-demo|resume RUN|paid-guest|paid-shell|paid-demo|paid-test|paid-prove|fetch]" >&2; exit 2 ;;
 esac

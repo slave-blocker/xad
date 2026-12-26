@@ -300,3 +300,7 @@ impl State {
         Ok((image, state))
     }
 }
+
+#[cfg(feature = "paid-checkpoints")]
+#[path = "protocol/paid.rs"]
+pub mod paid;

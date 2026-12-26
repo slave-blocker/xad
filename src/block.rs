@@ -29,8 +29,16 @@ pub(crate) const BATCH_BLOCK_FLOOR: usize = BATCH_SIZE * 32 * 1024;
 const _: () = assert!(BATCH_BLOCK_FLOOR <= MAX_BLOCK_BYTES);
 const MAX_SLAVES: usize = 2048;
 const MINER_SLAVE: u16 = 1 << 15;
-const MASTER_FORMAT: u8 = 0x78;
-const RENEWAL_FORMAT: u8 = 0x68;
+const MASTER_FORMAT: u8 = if cfg!(feature = "paid-checkpoints") {
+    0x70
+} else {
+    0x78
+};
+const RENEWAL_FORMAT: u8 = if cfg!(feature = "paid-checkpoints") {
+    0x60
+} else {
+    0x68
+};
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
@@ -370,6 +378,8 @@ impl Decode for Master {
 /// as a block on its own.
 #[derive(Clone)]
 pub struct SignedMaster {
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) attachment: Option<std::sync::Arc<crate::zerosync::Checkpoint>>,
     master: Master,
     signature: Proof,
 }
@@ -378,6 +388,8 @@ impl Encode for SignedMaster {
     fn encode(&self, out: &mut Vec<u8>) {
         self.master.encode(out);
         self.signature.encode(out);
+        #[cfg(feature = "paid-checkpoints")]
+        crate::zerosync::write_attachment(self.attachment.as_ref(), out);
     }
 }
 
@@ -386,11 +398,26 @@ impl Decode for SignedMaster {
         Ok(Self {
             master: Master::decode(input)?,
             signature: Proof::decode(input)?,
+            #[cfg(feature = "paid-checkpoints")]
+            attachment: crate::zerosync::read_attachment(input)?,
         })
     }
 }
 
 impl SignedMaster {
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn checkpoint_id(&self) -> Hash {
+        self.master.ticket.checkpoint
+    }
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn checkpoint_lag(&self) -> u8 {
+        self.master.ticket.lag
+    }
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn paid_ticket(&self) -> &Ticket {
+        &self.master.ticket
+    }
+
     pub fn is_merge_mined(&self) -> bool {
         self.master.merged.is_some()
     }
@@ -400,7 +427,12 @@ impl SignedMaster {
     }
 
     pub(crate) fn extra_bytes(&self) -> usize {
-        self.master.ticket.extra_bytes()
+        #[cfg(feature = "paid-checkpoints")]
+        let extra = crate::zerosync::attachment_bytes(self.attachment.as_deref());
+        #[cfg(not(feature = "paid-checkpoints"))]
+        let extra = 0;
+        extra
+            + self.master.ticket.extra_bytes()
             + self
                 .master
                 .merged
@@ -723,6 +755,18 @@ impl Block {
             packing.scale,
             rng,
         )?);
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            let proof = solution
+                .candidate
+                .receipt
+                .as_deref()
+                .ok_or(Error("missing paid checkpoint"))?;
+            bodies
+                .last_mut()
+                .unwrap()
+                .pay_prover(solution.ticket(), proof, packing.scale)?;
+        }
         require(
             packing.ages.valid() && (1..=REWARD_AGE).contains(&packing.opening_reward_age),
             "invalid spend ages",
@@ -754,9 +798,16 @@ impl Block {
             slaves: summaries,
         };
         master.check_layout()?;
+        #[cfg(feature = "paid-checkpoints")]
+        let attachment = solution.attachment().cloned();
         let signature = solution.sign(&master.message(), rng);
         Ok(Self {
-            signed: SignedMaster { master, signature },
+            signed: SignedMaster {
+                master,
+                signature,
+                #[cfg(feature = "paid-checkpoints")]
+                attachment,
+            },
             bodies,
         })
     }

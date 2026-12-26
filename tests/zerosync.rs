@@ -1,5 +1,5 @@
 //! Exercise the node with real RandomX development blocks and succinct seals.
-#![cfg(feature = "zerosync")]
+#![cfg(all(feature = "zerosync", not(feature = "paid-checkpoints")))]
 #![forbid(unsafe_code)]
 
 #[path = "zerosync/fixture.rs"]

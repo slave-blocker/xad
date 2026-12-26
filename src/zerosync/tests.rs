@@ -137,7 +137,7 @@ fn work_outranks_count() {
         state.work[39] = work;
         Checkpoint {
             state,
-            wire: Box::default(),
+            wire: Default::default(),
             discarded: [false; 8],
         }
     }

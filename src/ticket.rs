@@ -54,6 +54,10 @@ fn selected(digest: Hash) -> Strand {
 
 #[derive(Clone)]
 pub(crate) struct Ticket {
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) checkpoint: Hash,
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) lag: u8,
     tips: Tips,
     owner: Point,
     nonce: u64,
@@ -64,6 +68,11 @@ impl Encode for Ticket {
     fn encode(&self, out: &mut Vec<u8>) {
         for tip in self.tips {
             tip.encode(out);
+        }
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            self.checkpoint.encode(out);
+            self.lag.encode(out);
         }
         self.owner.encode(out);
         self.nonce.encode(out);
@@ -82,6 +91,10 @@ impl Ticket {
         }
         Ok(Self {
             tips,
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint: input.array()?,
+            #[cfg(feature = "paid-checkpoints")]
+            lag: u8::decode(input)?,
             owner: Point::decode(input)?,
             nonce: u64::decode(input)?,
             renewals: if bound {
@@ -118,6 +131,11 @@ impl Ticket {
         engine: &mut impl VerifyWork,
     ) -> Result<()> {
         require(self.parent(strand) == parent, "wrong ticket parent")?;
+        #[cfg(feature = "paid-checkpoints")]
+        require(
+            self.checkpoint != [0; 32] && self.lag < crate::zerosync::MAX_LAG,
+            "invalid checkpoint ticket",
+        )?;
         let digest = match merged {
             None => engine.digest(None, &self.bytes()),
             Some(parent) => parent.verify_work(self, engine)?,
@@ -135,6 +153,10 @@ impl Ticket {
 /// There is no miner thread, implicit search or automatic start.
 pub struct Candidate {
     ticket: Box<Ticket>,
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) receipt: Option<std::sync::Arc<crate::zerosync::Checkpoint>>,
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) attach: bool,
     secret: Zeroizing<Scalar>,
 }
 
@@ -143,14 +165,32 @@ impl Candidate {
         let secret = Zeroizing::new(random(rng));
         let ticket = Ticket {
             tips,
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint: [0; 32],
+            #[cfg(feature = "paid-checkpoints")]
+            lag: 0,
             owner: G * *secret,
             nonce: 0,
             renewals: Vec::new(),
         };
         Self {
+            #[cfg(feature = "paid-checkpoints")]
+            receipt: None,
+            #[cfg(feature = "paid-checkpoints")]
+            attach: true,
             ticket: Box::new(ticket),
             secret,
         }
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn bind_checkpoint(&mut self, node: &crate::node::Node) -> Result<()> {
+        require(self.ticket.tips == node.tips(), "ticket tips changed")?;
+        let proof = node.mining_checkpoint()?;
+        self.ticket.checkpoint = proof.id();
+        self.ticket.lag = node.history.checkpoint_lag(&self.ticket.tips, proof)?;
+        self.receipt = Some(std::sync::Arc::new(proof.clone()));
+        Ok(())
     }
 
     /// Call before searching. A ticket may cover batches on several strands.
@@ -186,7 +226,7 @@ impl Candidate {
 }
 
 pub struct Solution {
-    candidate: Candidate,
+    pub(crate) candidate: Candidate,
     pub(crate) merged: Option<Box<monero::ParentProof>>,
     strand: Strand,
 }
@@ -196,7 +236,20 @@ impl Solution {
         self.strand
     }
     pub(crate) fn extra_bytes(&self) -> usize {
-        self.ticket().extra_bytes() + self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
+        #[cfg(feature = "paid-checkpoints")]
+        let extra = crate::zerosync::attachment_bytes(self.attachment().map(AsRef::as_ref));
+        #[cfg(not(feature = "paid-checkpoints"))]
+        let extra = 0;
+        extra
+            + self.ticket().extra_bytes()
+            + self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
+    }
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn attachment(&self) -> Option<&std::sync::Arc<crate::zerosync::Checkpoint>> {
+        self.candidate
+            .receipt
+            .as_ref()
+            .filter(|_| self.candidate.attach)
     }
     pub(crate) fn ticket(&self) -> &Ticket {
         &self.candidate.ticket

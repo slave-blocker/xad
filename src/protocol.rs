@@ -165,7 +165,9 @@ pub const fn subsidy(height: u64) -> u64 {
 /// Every non-genesis master pays at least one reward. Count all payment
 /// outputs, including change and every member of a renewal batch.
 pub const fn coinbase_outputs(payment_outputs: usize) -> usize {
-    if payment_outputs < MIN_BLOCK_OUTPUTS {
+    if cfg!(feature = "paid-checkpoints") {
+        MIN_BLOCK_OUTPUTS
+    } else if payment_outputs < MIN_BLOCK_OUTPUTS {
         MIN_BLOCK_OUTPUTS - payment_outputs
     } else {
         1
@@ -231,7 +233,12 @@ impl GenesisBlock {
     }
 
     pub fn id(&self) -> crate::Hash {
-        crate::crypto::hash(b"genesis/expiry-pools/4dp/v8", &[&self.bytes()])
+        let domain: &[u8] = if cfg!(feature = "paid-checkpoints") {
+            b"genesis/paid-checkpoints/v3"
+        } else {
+            b"genesis/expiry-pools/4dp/v8"
+        };
+        crate::crypto::hash(domain, &[&self.bytes()])
     }
 }
 
@@ -445,7 +452,12 @@ mod tests {
             (16, 1),
             (64, 1),
         ] {
-            assert_eq!(coinbase_outputs(outputs), count);
+            let expected = if cfg!(feature = "paid-checkpoints") {
+                16
+            } else {
+                count
+            };
+            assert_eq!(coinbase_outputs(outputs), expected);
         }
         for count in 1..=MIN_BLOCK_OUTPUTS {
             for total in [INITIAL_SUBSIDY, TAIL_SUBSIDY, TAIL_SUBSIDY + 1, u64::MAX] {

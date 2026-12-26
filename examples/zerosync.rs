@@ -12,7 +12,7 @@ use xad::node::Node;
 use xad::ticket::RandomX;
 use xad::zerosync::Checkpoint;
 
-#[cfg(feature = "zerosync-prover")]
+#[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
 fn produce(node: &mut Node, path: &Path) -> Result<()> {
     use std::io::Write;
     let guest = std::fs::read(std::env::var("XAD_ZEROSYNC_GUEST")?)?;
@@ -40,9 +40,9 @@ fn produce(node: &mut Node, path: &Path) -> Result<()> {
 fn checkpoint(node: &mut Node, dir: &Path, file: &str, prove: bool) -> Result<()> {
     let path = dir.join(file);
     if prove {
-        #[cfg(feature = "zerosync-prover")]
+        #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
         return produce(node, &path);
-        #[cfg(not(feature = "zerosync-prover"))]
+        #[cfg(not(all(feature = "zerosync-prover", not(feature = "paid-checkpoints"))))]
         anyhow::bail!("enable zerosync-prover to generate receipts");
     }
     let bytes = std::fs::read(path)?;
@@ -56,7 +56,7 @@ fn checkpoint(node: &mut Node, dir: &Path, file: &str, prove: bool) -> Result<()
     Ok(())
 }
 
-#[cfg(feature = "zerosync-prover")]
+#[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
 fn timings() -> Result<()> {
     use std::hint::black_box;
     use std::time::Duration;
@@ -113,11 +113,15 @@ fn timings() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    ensure!(
+        !cfg!(feature = "paid-checkpoints"),
+        "use ./zerosync/run.sh paid-demo for the paid network"
+    );
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/zerosync");
     let (dir, prove, resume) = match args.as_slice() {
         [] => (data, false, false),
-        #[cfg(feature = "zerosync-prover")]
+        #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
         [flag] if flag == "--timings" => return timings(),
         [flag, out] if flag == "--prove" => {
             std::fs::create_dir(out)?;

@@ -1,5 +1,9 @@
 # XAD ZeroSync on CPU
 
+For mandatory receipts, freshness-based rewards and mempool peer ranking,
+see the separate [paid checkpoint network](PAID.md). This guide describes
+the default version 2 network.
+
 **A checkpoint answers two questions.** Which eight tips did the prover
 commit to, and how much SHA-256d work does its checkpoint chain carry?
 A receiver can verify one recursive receipt without downloading a list

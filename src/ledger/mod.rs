@@ -35,6 +35,8 @@ pub use storage::Pins;
 
 #[derive(Clone)]
 struct Entry {
+    #[cfg(feature = "paid-checkpoints")]
+    checkpoint: crate::zerosync::ReceiptRef,
     block: Stored,
     id: Hash,
     sample: Sample,
@@ -96,6 +98,52 @@ impl Ledger {
             pending: None,
             replaying: false,
         }
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn checkpoint_at(&self, h: u64) -> Option<&crate::zerosync::Checkpoint> {
+        self.entry(h).map(|e| e.checkpoint.as_ref())
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn current_receipt(&self) -> Option<&crate::zerosync::ReceiptRef> {
+        self.entries.back().map(|e| &e.checkpoint).or_else(|| {
+            self.retained
+                .as_deref()
+                .or_else(|| self.historical())
+                .and_then(|b| b.checkpoint.as_ref())
+        })
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn active_checkpoint(&self) -> Option<&crate::zerosync::Checkpoint> {
+        self.current_receipt().map(Arc::as_ref)
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn resolve_checkpoint<'a>(
+        &'a self,
+        block: &'a SignedMaster,
+    ) -> Result<&'a crate::zerosync::ReceiptRef> {
+        let old = self.current_receipt();
+        let same = old.is_some_and(|prior| prior.id() == block.checkpoint_id());
+        require(
+            same == block.attachment.is_none(),
+            "missing or redundant checkpoint proof",
+        )?;
+        let proof = block
+            .attachment
+            .as_ref()
+            .or(old)
+            .ok_or(Error("missing paid checkpoint"))?;
+        require(proof.id() == block.checkpoint_id(), "wrong paid checkpoint")?;
+        if let Some(old) = old {
+            require(
+                same || proof.chainwork() > old.chainwork(),
+                "checkpoint work must increase",
+            )?;
+        }
+        Ok(proof)
     }
 
     pub fn strand(&self) -> Strand {
@@ -412,6 +460,13 @@ impl Ledger {
             .checked_add(u128::from(difficulty))
             .ok_or(Error("work overflow"))?;
         block.verify(self.tip, difficulty, verifier)?;
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            let proof = self.resolve_checkpoint(block)?;
+            stored
+                .miner_slave()
+                .check_prover(block.paid_ticket(), proof, self.next_scale())?;
+        }
         let ages = block.spend_ages();
         require(
             !ages.stricter_than(self.inherited_ages(block.height())),
@@ -446,7 +501,14 @@ impl Ledger {
         self.locks
             .extend(effects.locks.into_iter().map(|id| (id, self.height)));
         self.tip = block.master().raw_id();
+        #[cfg(feature = "paid-checkpoints")]
+        let checkpoint = self
+            .resolve_checkpoint(block.master())
+            .expect("validated checkpoint")
+            .clone();
         self.entries.push_back(Entry {
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint,
             block,
             id: self.tip,
             sample,

@@ -77,6 +77,13 @@ impl History {
         for chain in &history.chains {
             for master in chain.masters() {
                 require(history.ready(master), "unknown ticket side reference")?;
+                #[cfg(feature = "paid-checkpoints")]
+                {
+                    let proof = chain
+                        .checkpoint_at(master.height())
+                        .ok_or(Error("missing checkpoint"))?;
+                    history.check_restored_checkpoint(master, proof, pins.is_some())?;
+                }
                 if let Err(error) = history.check_spend_ages(master) {
                     // The separate, locally produced side digest also binds
                     // past releases whose confirmations have been discarded.
@@ -167,6 +174,12 @@ impl History {
         }
         // When confirming history is missing, a pin from the previous
         // difficulty-weighted rule cannot vouch for a ten-confirmation release.
+        // Paid snapshots also pin every signed tip, transitively binding
+        // checkpoint IDs and lags whose side parents may expire later.
+        #[cfg(feature = "paid-checkpoints")]
+        for tip in self.tips() {
+            bytes.extend_from_slice(&tip);
+        }
         let original_len = bytes.len();
         for chain in &self.chains {
             for master in chain.masters() {
@@ -185,7 +198,10 @@ impl History {
     }
 
     pub fn side_pins(&self) -> Option<(Heights, Hash)> {
-        (self.chains.iter().any(|l| l.needs_side_pins())
+        (self
+            .chains
+            .iter()
+            .any(|l| l.needs_side_pins() || (cfg!(feature = "paid-checkpoints") && l.floor() != 0))
             || self.older.iter().any(|set| !set.is_empty()))
         .then(|| (self.floors, self.side_digest()))
     }
@@ -208,6 +224,11 @@ impl History {
     pub fn append(&mut self, block: Block, engine: &mut impl VerifyWork, now: u64) -> Result<()> {
         let strand = block.strand();
         require(self.ready(block.master()), "unknown ticket side reference")?;
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            let proof = self.ledger(strand).resolve_checkpoint(block.master())?;
+            self.check_paid_master(block.master(), proof)?;
+        }
         let work = self.work()?;
         if work > u128::MAX - u128::from(u64::MAX) {
             work.checked_add(u128::from(self.ledger(strand).difficulty()?))

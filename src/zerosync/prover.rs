@@ -16,9 +16,11 @@ const _: () = assert!(super::protocol::MAX_BATCH >= 1);
 /// A frozen public view and the previous receipt. No wallet, private
 /// state, slave body or live node reference is needed while proving.
 pub struct ProvingRequest {
+    #[cfg(feature = "paid-checkpoints")]
+    payee: [u8; super::protocol::paid::ADDRESS],
     view: View,
     timestamp: u64,
-    previous: Option<Box<[u8]>>,
+    previous: Option<std::sync::Arc<[u8]>>,
 }
 
 #[derive(Debug)]
@@ -30,9 +32,15 @@ pub struct ProvingReport {
 }
 
 impl Node {
-    pub fn zerosync_request(&self) -> crate::Result<ProvingRequest> {
+    pub fn zerosync_request(
+        &self,
+        #[cfg(feature = "paid-checkpoints")] address: crate::output::Address,
+    ) -> crate::Result<ProvingRequest> {
         self.ensure_running()?;
+        #[cfg(not(feature = "paid-checkpoints"))]
         let prior = self.zerosync();
+        #[cfg(feature = "paid-checkpoints")]
+        let prior = self.history.watermark();
         let mut view = View {
             heights: self.history.heights(),
             tips: self.tips(),
@@ -45,7 +53,11 @@ impl Node {
             }
         }
         crate::require(
-            prior.map_or([0; 8], |p| *p.heights()) != view.heights,
+            if cfg!(feature = "paid-checkpoints") && prior.is_none() {
+                view.heights == [0; 8]
+            } else {
+                prior.map_or([0; 8], |p| *p.heights()) != view.heights
+            },
             "no new masters to checkpoint",
         )?;
         let mut timestamp = prior.map_or(0, |p| p.state.last.timestamp());
@@ -59,6 +71,10 @@ impl Node {
             }
         }
         Ok(ProvingRequest {
+            #[cfg(feature = "paid-checkpoints")]
+            payee: crate::codec::Encode::bytes(&address)
+                .try_into()
+                .map_err(|_| crate::Error("invalid payout address"))?,
             view,
             timestamp,
             previous: prior.map(|p| p.wire.clone()),
@@ -66,7 +82,15 @@ impl Node {
     }
 }
 
-fn mine(base: &State, view: View, timestamp: u64) -> Result<Record> {
+fn mine(
+    base: &State,
+    view: View,
+    timestamp: u64,
+    #[cfg(feature = "paid-checkpoints")] payee: &[u8; super::protocol::paid::ADDRESS],
+) -> Result<Record> {
+    #[cfg(feature = "paid-checkpoints")]
+    let mut header = base.paid_template(&view, timestamp, payee)?;
+    #[cfg(not(feature = "paid-checkpoints"))]
     let mut header = base.template(&view, timestamp)?;
     let bits = base.next_bits();
     for nonce in 0..=u32::MAX {
@@ -90,21 +114,37 @@ impl ProvingRequest {
         );
         let mut builder = ExecutorEnv::builder();
         builder.segment_limit_po2(18).session_limit(Some(8 << 20));
+        let mut previous_journal = genesis().journal(IMAGE.into()).to_vec();
+        #[cfg(feature = "paid-checkpoints")]
+        previous_journal.resize(super::protocol::paid::PAID_LEN, 0);
         let mut state = if let Some(bytes) = self.previous {
             let (state, receipt) = verify_packet(&bytes)?;
+            previous_journal = receipt.journal.bytes.clone();
             builder.add_assumption(receipt);
             state
         } else {
             genesis()
         };
         let start = Instant::now();
-        let row = mine(&state, self.view, self.timestamp)?;
+        let row = mine(
+            &state,
+            self.view,
+            self.timestamp,
+            #[cfg(feature = "paid-checkpoints")]
+            &self.payee,
+        )?;
         let search = start.elapsed();
-        builder
-            .write_slice(&state.journal(IMAGE.into()))
-            .write_slice(&[1u32])
-            .write_slice(&row.bytes());
-        state.append(row)?;
+        builder.write_slice(&previous_journal);
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            builder.write_slice(&self.payee).write_slice(&row.bytes());
+            state.paid_append(row, &self.payee)?;
+        }
+        #[cfg(not(feature = "paid-checkpoints"))]
+        {
+            builder.write_slice(&[1u32]).write_slice(&row.bytes());
+            state.append(row)?;
+        }
         let env = builder.build()?;
         let prover = ExternalProver::new("ipc", r0vm);
         let start = Instant::now();
@@ -115,6 +155,11 @@ impl ProvingRequest {
             user_cycles: info.stats.user_cycles,
             total_cycles: info.stats.total_cycles,
         };
+        #[cfg(feature = "paid-checkpoints")]
+        ensure!(
+            info.receipt.journal.bytes.as_slice() == state.paid_journal(IMAGE.into(), &self.payee),
+            "wrong paid checkpoint journal"
+        );
         let mut wire = Vec::from(*MAGIC);
         wire.extend_from_slice(&[0; 8]);
         wire.extend_from_slice(&info.receipt.journal.bytes);

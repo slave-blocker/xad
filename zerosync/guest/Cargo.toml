@@ -7,3 +7,11 @@ publish = false
 [dependencies]
 anyhow = "1"
 risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["std", "getrandom", "heap-embedded-alloc"] }
+
+[features]
+paid-checkpoints = []
+
+[[bin]]
+name = "paid_guest"
+path = "src/bin/paid_guest.rs"
+required-features = ["paid-checkpoints"]

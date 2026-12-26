@@ -626,6 +626,11 @@ impl Console {
                     "{} observations, {} basis points",
                     score.observations, score.basis_points
                 );
+                #[cfg(feature = "zerosync")]
+                {
+                    let (count, span) = self.network.checkpoint_service(self.selected, amount(id)?);
+                    println!("{count} verified checkpoint advances over {span} ms");
+                }
             }
             ["sides", s, h] => {
                 let strand = strand(s)?;

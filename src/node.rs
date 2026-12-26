@@ -333,6 +333,24 @@ impl Node {
             "unknown ticket side reference",
         )?;
         let tips = Strand::all().map(|s| solution.ticket().parent(s));
+        #[cfg(feature = "paid-checkpoints")]
+        let solution = {
+            let mut solution = solution;
+            let proof = solution
+                .candidate
+                .receipt
+                .as_deref()
+                .ok_or(Error("missing paid checkpoint"))?;
+            require(
+                proof.id() == solution.ticket().checkpoint
+                    && self.history.checkpoint_lag(&tips, proof)? == solution.ticket().lag,
+                "wrong ticket checkpoint",
+            )?;
+            solution.candidate.attach = chain
+                .active_checkpoint()
+                .is_none_or(|old| old.id() != proof.id());
+            solution
+        };
         let ages = self.history.ticket_ages(strand, chain.next_height(), tips);
         let (packing, _) = self.pools[strand.index()].select(
             chain,
@@ -341,6 +359,8 @@ impl Node {
             ages,
         );
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
+        #[cfg(feature = "paid-checkpoints")]
+        chain.resolve_checkpoint(block.master())?;
         chain.check_trail_with_ages(block.transactions(), ages)?;
         let bytes = block.bytes().len();
         block.check_sender_budget(bytes, chain.weight_baseline())?;

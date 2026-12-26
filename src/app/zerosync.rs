@@ -11,7 +11,9 @@ pub(super) fn help() {
   zerosync export NAME | zerosync import NAME
                                      Save or check a .xad-expiry/zerosync/NAME.packet"
     );
-    #[cfg(feature = "zerosync-prover")]
+    #[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
+    println!("  zerosync prove WALLET              Prove for this public reward address");
+    #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
     println!("  zerosync prove                     Prove the current view locally on CPU");
 }
 
@@ -78,7 +80,12 @@ impl Console {
                 files::export_checkpoint(name, proof)?;
                 println!("Saved .xad-expiry/zerosync/{name}.packet");
             }
-            #[cfg(feature = "zerosync-prover")]
+            #[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
+            ["prove", wallet] => {
+                let address = self.wallet(wallet)?.address();
+                prove(self.network.node_mut(local)?, address)?;
+            }
+            #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
             ["prove"] => prove(self.network.node_mut(local)?)?,
             #[cfg(not(feature = "zerosync-prover"))]
             ["prove"] => return Err(Error("start the CPU prover with ./zerosync/run.sh shell")),
@@ -93,6 +100,13 @@ impl Console {
         status(node);
         if let Some(proof) = node.zerosync() {
             println!("SHA-256d checkpoint ID   {}", mining::hex(&proof.id()));
+            #[cfg(feature = "paid-checkpoints")]
+            match node.paid_terms() {
+                Ok((lag, slots)) => println!(
+                    "Checkpoint lag {lag} masters, prover receives {slots} of 16 reward outputs"
+                ),
+                Err(error) => println!("No eligible checkpoint ({error})"),
+            }
         }
         println!("Native retained work   {}", node.retained_work()?);
         Ok(())
@@ -100,8 +114,14 @@ impl Console {
 }
 
 #[cfg(feature = "zerosync-prover")]
-fn prove(node: &mut Node) -> Result<()> {
-    let request = node.zerosync_request()?;
+fn prove(
+    node: &mut Node,
+    #[cfg(feature = "paid-checkpoints")] address: xad::output::Address,
+) -> Result<()> {
+    let request = node.zerosync_request(
+        #[cfg(feature = "paid-checkpoints")]
+        address,
+    )?;
     let guest = files::guest()?;
     let server = std::env::var_os("RISC0_SERVER_PATH")
         .ok_or(Error("start the console with ./zerosync/run.sh shell"))?;

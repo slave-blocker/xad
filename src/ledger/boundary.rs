@@ -36,6 +36,8 @@ fn side_marker() -> Hash {
 
 #[derive(Clone)]
 pub(super) struct Boundary {
+    #[cfg(feature = "paid-checkpoints")]
+    pub(super) checkpoint: Option<crate::zerosync::ReceiptRef>,
     pub strand: Strand,
     pub height: u64,
     pub history: History,
@@ -67,6 +69,8 @@ impl Boundary {
         }
         hashes.sort_unstable();
         Self {
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint: ledger.current_receipt().cloned(),
             strand: ledger.strand(),
             height: ledger.height(),
             history: ledger.history.clone(),
@@ -85,6 +89,8 @@ impl Boundary {
         self.history.encode(out);
         self.pools.encode(out);
         self.raw_tip.encode(out);
+        #[cfg(feature = "paid-checkpoints")]
+        crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
         (self.hashes.len() as u64).encode(out);
     }
 
@@ -158,6 +164,10 @@ impl Decode for Boundary {
         let mut pools = PoolLedger::read(height, input)?;
         pools.closing_advance = advance as u8;
         let raw_tip = input.array()?;
+        #[cfg(feature = "paid-checkpoints")]
+        let checkpoint = Some(
+            crate::zerosync::read_attachment(input)?.ok_or(Error("missing boundary watermark"))?,
+        );
         let count = u64::decode(input)? as usize;
         require(count <= input.remaining() / 32, "invalid boundary size")?;
         let mut hashes = Vec::with_capacity(count);
@@ -170,6 +180,8 @@ impl Decode for Boundary {
             hashes.push(item);
         }
         let mut result = Self {
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint,
             strand,
             height,
             history,
@@ -218,6 +230,13 @@ impl Ledger {
             .collect::<Vec<_>>();
         hashes.sort_unstable();
         let boundary = Boundary {
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint: Some(
+                crate::zerosync::Checkpoint::verify(include_bytes!(
+                    "../../tests/paid/next.packet"
+                ))?
+                .into(),
+            ),
             strand,
             height,
             history: History::default(),
@@ -246,6 +265,29 @@ fn boundary_authenticates_the_closing_reward_lock() -> Result<()> {
     assert_eq!(restored.height, MAX_HEIGHT);
     assert_eq!(restored.pools.opening_reward_age(), 2);
     boundary.pools.closing_advance = REWARD_AGE as u8;
+    assert!(Boundary::from_bytes(&boundary.bytes()).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "paid-checkpoints"))]
+#[test]
+fn paid_boundary_commits_to_the_verified_watermark() -> Result<()> {
+    // Synthetic native height, real recursive receipt. This exercises the
+    // retained parent codec without mining a whole retention period.
+    let chain = Ledger::test_parent_at_cut(
+        Strand::new(0)?,
+        crate::protocol::MAX_HEIGHT,
+        0,
+        BTreeMap::new(),
+    )?;
+    let proof = chain.active_checkpoint().unwrap();
+    assert_eq!(proof.checkpoints(), 2);
+    let mut boundary = chain.pending.as_deref().unwrap().clone();
+    assert_eq!(boundary.seal(), chain.tip());
+    let first = crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+    boundary.checkpoint = first.master().attachment.clone();
+    assert_ne!(boundary.seal(), chain.tip());
+    boundary.checkpoint = None;
     assert!(Boundary::from_bytes(&boundary.bytes()).is_err());
     Ok(())
 }

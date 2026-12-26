@@ -164,3 +164,84 @@ fn rejects_wrong_reward_count_total_or_remainder_order() -> Result<()> {
     assert!(slave.check_coinbase(strand, 6000, 11).is_err());
     Ok(())
 }
+
+#[cfg(feature = "paid-checkpoints")]
+impl Coinbase {
+    fn prover_outputs(
+        &self,
+        ticket: &crate::ticket::Ticket,
+        proof: &crate::zerosync::Checkpoint,
+        scale: DecimalScale,
+    ) -> Result<Vec<Output>> {
+        require(
+            self.outputs.len() == MIN_BLOCK_OUTPUTS && ticket.checkpoint == proof.id(),
+            "wrong prover allocation",
+        )?;
+        let seed = hash(b"prover/reward/v3", &[&ticket.bytes()]);
+        let payee = proof.beneficiary();
+        (0..proof.prover_slots(ticket.lag)?)
+            .map(|i| {
+                let amount = reward_share(self.amount, MIN_BLOCK_OUTPUTS, i as u32)
+                    .ok_or(Error("invalid prover slot"))?;
+                Output::prover_reward(payee, self.strand, amount, scale, &seed, i as u8)
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "paid-checkpoints")]
+impl Slave {
+    pub(super) fn pay_prover(
+        &mut self,
+        ticket: &crate::ticket::Ticket,
+        proof: &crate::zerosync::Checkpoint,
+        scale: DecimalScale,
+    ) -> Result<()> {
+        let tx = self.coinbase.as_mut().ok_or(Error("missing coinbase"))?;
+        for (slot, output) in tx
+            .prover_outputs(ticket, proof, scale)?
+            .into_iter()
+            .enumerate()
+        {
+            tx.outputs[slot] = output;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_prover(
+        &self,
+        ticket: &crate::ticket::Ticket,
+        proof: &crate::zerosync::Checkpoint,
+        scale: DecimalScale,
+    ) -> Result<()> {
+        let tx = self.coinbase().ok_or(Error("missing coinbase"))?;
+        for (slot, output) in tx
+            .prover_outputs(ticket, proof, scale)?
+            .into_iter()
+            .enumerate()
+        {
+            require(
+                tx.outputs[slot].bytes() == output.bytes(),
+                "incorrect prover payment",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "paid-checkpoints"))]
+#[test]
+fn paid_prover_output_cannot_be_redirected_to_the_miner() -> Result<()> {
+    let block = super::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+    let master = block.master();
+    let proof = master.attachment.as_deref().unwrap();
+    let scale = crate::node::Node::new().ledger(block.strand()).next_scale();
+    let mut slave = block.miner_slave().clone();
+    slave.check_prover(master.paid_ticket(), proof, scale)?;
+    slave.coinbase.as_mut().unwrap().outputs.swap(0, 15);
+    assert_eq!(
+        slave.check_prover(master.paid_ticket(), proof, scale),
+        Err(Error("incorrect prover payment"))
+    );
+    Ok(())
+}

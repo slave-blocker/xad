@@ -165,7 +165,19 @@ impl Delivery {
         value: Point,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Self, Scalar)> {
-        let r = Zeroizing::new(random(rng));
+        Self::seal_with(to, strand, role, scale, opening, value, random(rng))
+    }
+
+    fn seal_with(
+        to: Address,
+        strand: Strand,
+        role: Role,
+        scale: DecimalScale,
+        opening: (u64, Scalar),
+        value: Point,
+        ephemeral_secret: Scalar,
+    ) -> Result<(Self, Scalar)> {
+        let r = Zeroizing::new(ephemeral_secret);
         let ephemeral = G * *r;
         let keys = Secrets::derive(to.view * *r, ephemeral, strand, role);
         let key = to.spend + G * *keys.offset;
@@ -529,16 +541,40 @@ impl Output {
         scale: DecimalScale,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self> {
+        Self::reward_with(to, strand, amount, scale, random(rng))
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn prover_reward(
+        to: Address,
+        strand: Strand,
+        amount: u64,
+        scale: DecimalScale,
+        ticket: &Hash,
+        slot: u8,
+    ) -> Result<Self> {
+        // Public delivery lets every verifier reproduce the exact destination.
+        let r = challenge(b"paid-checkpoint/output/v3", &[ticket, &[slot]]);
+        Self::reward_with(to, strand, amount, scale, r)
+    }
+
+    fn reward_with(
+        to: Address,
+        strand: Strand,
+        amount: u64,
+        scale: DecimalScale,
+        r: Scalar,
+    ) -> Result<Self> {
         require(amount != 0, "empty miner payment")?;
         let value = reward_value(amount);
-        let (recipient, offset) = Delivery::seal(
+        let (recipient, offset) = Delivery::seal_with(
             to,
             strand,
             Role::Ordinary,
             scale,
             (amount, Scalar::ZERO),
             value,
-            rng,
+            r,
         )?;
         Ok(Self {
             scale,

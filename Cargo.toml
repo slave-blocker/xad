@@ -8,6 +8,7 @@ publish = false
 [features]
 default = ["zerosync"]
 experimental-fail-stop = []
+paid-checkpoints = ["zerosync"]
 zerosync = ["dep:anyhow", "dep:bincode", "dep:risc0-zkvm"]
 zerosync-prover = ["zerosync", "dep:risc0-binfmt", "dep:risc0-zkos-v1compat", "risc0-zkvm/client"]
 
@@ -39,3 +40,11 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.release]
 overflow-checks = true
+
+[[example]]
+name = "paid_checkpoint"
+required-features = ["zerosync-prover", "paid-checkpoints"]
+
+[[example]]
+name = "paid_demo"
+required-features = ["paid-checkpoints"]

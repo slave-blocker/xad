@@ -106,6 +106,17 @@ impl PendingLid {
                 .all(|s| node.history.knows(s, &request.ticket.parent(s))),
             "unknown renewal ticket reference",
         )?;
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            let ticket = &request.ticket;
+            let tips = Strand::all().map(|s| ticket.parent(s));
+            let proof = node.mining_checkpoint()?;
+            require(
+                ticket.checkpoint == proof.id()
+                    && node.history.checkpoint_lag(&tips, proof)? == ticket.lag,
+                "unverified renewal checkpoint",
+            )?;
+        }
         self.release_with(request, node.ledger(self.lid.strand()), engine)
     }
 

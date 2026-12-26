@@ -125,6 +125,11 @@ The last two reports describe the actual, still empty strand. Run
 
 ## ZeroSync across eight strands
 
+**[Paid checkpoints](zerosync/PAID.md)** are available on a separate local
+network. Run `./zerosync/run.sh paid-demo` to see a proof advance, the
+reward split change with freshness and a peer earn mempool ranking credit.
+The following overview describes the default network.
+
 **One checkpoint covers all eight tips at once.** A node that has already
 validated its masters can show a peer which eight positions it saw and
 how much SHA-256d checkpoint work led there. One strand can advance while
