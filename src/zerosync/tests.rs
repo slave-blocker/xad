@@ -34,6 +34,28 @@ fn initial() -> State {
 }
 
 #[test]
+fn retarget_respects_exact_time_and_difficulty_limits() {
+    let mut state = initial();
+    state.epoch_start = 1_800_000_000;
+    for (seconds, bits, expected) in [
+        (2_249, 20u32, 21),
+        (2_250, 20, 20),
+        (9_000, 20, 20),
+        (9_001, 20, 19),
+        (2_249, 255, 255),
+        (9_001, 1, 1),
+    ] {
+        let end = state.epoch_start + seconds;
+        state.last.header[68..76].copy_from_slice(&end.to_le_bytes());
+        state.last.header[76..80].copy_from_slice(&bits.to_le_bytes());
+        state.count = 15;
+        assert_eq!(state.next_bits(), bits);
+        state.count = 16;
+        assert_eq!(state.next_bits(), expected, "{seconds}s at {bits} bits");
+    }
+}
+
+#[test]
 fn work_and_retarget_survive_cuts_and_rotating_heights() {
     let mut state = initial();
     let mut total = 16u64;
