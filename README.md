@@ -5,79 +5,78 @@
 > The creator of this repo used a prompt box to purify its input from all
 > profanities, and will never ever code another line himself.
 
-**Eight proof-of-work strands. One wallet. A local network you can run in a single process.**
+**What comes after block 691,200?**
 
-XAD is an experimental cryptocurrency written in Rust. Each strand keeps its
-own history. Mining tickets link the eight histories, and the wallet can
-exchange funds between them. The console runs all peers locally and opens
-no network sockets.
+**Block 1.** 😁 Zero is taken. Genesis lives there.
 
-[Build and run](#build-and-run) · [First session](#first-session) · [Protocol](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Payment proofs](#payment-proofs) · [Benchmarks](#optional-proof-benchmarks) · [Security disclaimer](#security-disclaimer) · [Monero donations](#monero-donations)
+XAD is a Monero-inspired experiment in digital cash. Can a coin run
+forever if it keeps throwing away half its blockchain?
 
-## ⛏️ Mining across eight strands
+Each strand keeps up to 32 months of history. When it fills up, the
+oldest 16 months go. **The money has to move before the history goes.**
+To cross that horizon, you can pay somebody else, even if they're
+offline. You can also pay yourself. Either way, your payment needs 63
+others to complete the batch.
 
-- 🎟️ **Mining tickets** reference all eight tips and commit to proposed renewal groups. The RandomX result selects the strand to extend.
-- 🎩📋 **Master blocks** handle the paperwork. Each signed master lists its slave blocks in order, recording each block’s hash, payment count and key images.
-- 📦🥵 **Slave blocks** do the heavy lifting. They carry the transactions, and the last one delivers the miner’s paycheck (the coinbase).
-- 🕸️ **Side confirmations** let a block on one strand depend on a block on another.
-- ⏱️ **Independent clocks** target one master every two minutes per strand.
-- 🪙 **Optional Monero merge mining** lets one RandomX calculation count toward two independent targets. XAD has its own currency and cannot send or receive XMR.
+Every node runs **eight proof-of-work (PoW) strands**. One wallet can use all
+eight. Each strand keeps its own blocks, outputs, queue of pending
+payments (the mempool) and expiry calendar. Mining tickets tie the
+histories together. The Rust console runs a whole development network
+in one process, with no network sockets.
 
-## 🥷 Payments and privacy
+[Run it](#build-and-run) · [Send a payment](#paying-an-offline-recipient) · [Fees and PoW](#sender-work-and-fees) · [Mining](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Cross the horizon](#renewing-a-balance) · [Check the supply](#checking-live-supply-after-a-cut) · [Proofs](#payment-proofs) · [Security](#security-disclaimer) · [Donate](#monero-donations)
 
-- 💍 **Rings of 16** put each real input alongside 15 decoys. [How well the ring hides the real input](#ring-privacy) depends on transaction activity, overlap between rings and the amounts visible on the ledger.
-- 📨 **Send once and disconnect.** The wallet signs locally. After relay, a miner can include the payment without another message from the sender.
-- 🌱 **Dandelion++ relay** simulates a private forwarding phase followed by public diffusion.
-- 🔁 **Cross-strand atomic swaps** let two wallets exchange funds with separate refund deadlines on each strand.
-
-## 🔍 Supply, storage and expiry
-
-- 🧮 **Public accounting** tracks issuance, fees, live balances and expired value using integer arithmetic.
-- 🔎 **[Payment proofs](#payment-proofs)** travel with each payment. Nodes check them before accepting a block.
-- ✂️ **Rolling history** discards the oldest 16 months when a strand reaches 32 months of retained history.
-- ♻️ **Wallet renewal** moves funds into newer outputs before the old ones expire.
-- 💾 **Local pruning** lets each node choose how many recent payment bodies to keep.
-
-> **Development use only.** The protocol and wallet are experimental and
-> unaudited. Use disposable data. Version 10 requires a fresh local chain
-> and newly signed payments. Earlier snapshots and pruned validation pins
-> are incompatible. Earlier balances are not converted.
-> Only complete batches can cross the
-> horizon. They reveal the total and the set of old outputs spent.
+> [!WARNING]
+> **Experimental and unaudited.** Use disposable data. Version 10 needs a
+> fresh development chain and newly signed payments. Earlier snapshots,
+> validation pins and balances do not migrate. Unrenewed funds expire.
 > The lid sender must keep the last share private until a ticket wins.
 > Reward totals can already be public. A winning miner can learn the
 > total and still withhold the block.
 
+## 🥷 What does a payment look like?
+
+- 💍 **Rings of 16.** Each input has one real source, 15 decoys and its own CLSAG signature. All the rings in a payment come from one strand and one 16-month period.
+- 📨 **Send once and disconnect.** Bob can give Alice an address and go to sleep. Neither the miner nor Alice needs to wake him up.
+- 🌱 **Dandelion++** can forward a payment privately at first, then spread it publicly. The console simulates both phases.
+- 🧮 **Private amounts, public accounting.** The payments carry proofs. The master blocks carry the numbers anyone can add up.
+- ⚡ **Want more room? Do some work.** The sender can sign a PoW stamp. The same stamp works in the relay queue and in the block. The miner still has to find a RandomX ticket.
+- 🔁 **Different strands?** The wallet supports atomic swaps. A payment and all its change stay on one strand.
+
+| Where the money comes from | Inputs → outputs | Where it can go |
+|---|---|---|
+| Current period | 1 → 1, 1 → 2, 2 → 1 or 2 → 2 | A recipient on the same strand, with optional change |
+| Previous period | 64 signed 1 → 1 renewals in one batch | Each sender chooses one address, including their own |
+
+**One XAD is 10,000 atoms.** Payments, renewals, rewards, swaps and fees
+all use four decimal places. In the console, `5` and `0.0005XAD` mean the
+same thing. Even a fifth decimal place of zero gets rejected.
+
 ## Build and run
 
-These steps target **64-bit Ubuntu 24.04 or Linux Mint 22 on x86-64**.
-Install Git, a system linker and the RandomX development library first.
+On 64-bit Ubuntu 24.04 or Linux Mint 22 for x86-64, install the build
+tools and RandomX library. Use [Rust](https://rustup.rs/) 1.88 or newer.
 
 ```sh
 sudo apt update
 sudo apt install git build-essential librandomx-dev
 ```
 
-Install [Rust with rustup](https://rustup.rs/) if needed. Open a new
-terminal and check that `rustc` is **1.88 or newer** and Cargo is available.
+Build from the checkout with the [locked dependencies](Cargo.lock) cached locally.
 
 ```sh
-rustc --version
-cargo --version
-# From the local checkout
-CARGO_BUILD_JOBS=2 cargo build --release --locked --offline
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+cargo build --release --locked --offline
 ./target/release/xad status
 ./target/release/xad shell
 ```
 
-The offline build uses locally cached dependencies from [Cargo.lock](Cargo.lock).
-Standalone XAD needs no Monero daemon. If the linker reports
-`cannot find -lrandomx`, check that `librandomx-dev` is installed.
+Standalone XAD needs no Monero daemon. If the linker cannot find
+`-lrandomx`, check that `librandomx-dev` is installed.
 
-## First session
+### First session
 
-At the `xad>` prompt, create a second node, connect it to node 0 with a
-simulated 25 ms round trip, and inspect strand 4.
+Try this at the `xad>` prompt. No wallet, funds or mining required.
 
 ```text
 node new 1
@@ -87,360 +86,370 @@ tick 5000
 template 4
 node use 1
 status
-```
-
-Look for these lines among the output.
-
-```text
-0 observations, 0 basis points
-Round 1   qualifying peers 0   payments under review 0
-XAD dev   node 1   peers [0]   mining off
-```
-
-The two nodes are connected. Both public mempools are empty, so there are
-no payments to compare. `tick 5000` advances the simulation by five seconds.
-All eight heights stay at zero until a node accepts a valid block.
-The local relay clock advances monotonically. Five-second template rounds
-continue past round 16,777,216 without resetting the age of public payments
-or clearing deferred decisions. The node tracks peer observations with a
-64-bit counter outside consensus.
-
-Next, compare the reward on strand 2 before and after the first history cut.
-You can inspect the schedule without mining 691,200 blocks.
-
-```text
+relay 2 16384
+relay 2 16385
 scale 2 691200
 scale 2 after-cut
-supply 2
-storage 2
+supply 2 live
 quit
 ```
 
-The first two commands show block 691,200 paying **26.4000 XAD** and
-block 1 paying **0.6000 XAD** immediately after the first cut.
-`scale` previews a retained number or its next occurrence.
-`after-cut` previews the first master after the next scheduled cut.
-The last two reports describe the actual, still empty strand. Run
-`./target/release/xad help` for the full command list.
+The link between nodes 0 and 1 simulates a 25 ms round trip. Both public
+pools start empty, so the first sample reports zero observations.
+`tick 5000` advances relay by five seconds. The template reaches round 1
+and all eight strands are still at genesis. Mining stays off.
 
-## ZeroSync across eight strands
+Look for two changes in the output before quitting.
 
-**[Paid checkpoints](zerosync/PAID.md)** are available on a separate local
-network. RandomX mining continues with or without a checkpoint. A verified
-ZeroSync proof earns its beneficiary one atom per newly covered master
-across the eight strands. Covering the entire first 691,200 masters of
-each strand in one proof would pay 552.96 XAD. Miners keep the full
-scheduled subsidy and fees. Run `./zerosync/run.sh paid-demo` to see both
-payments and the relay credit used to break public mempool ranking ties.
-The following overview describes the default network.
+- **One extra byte can cost an atom.** From 16,384 to 16,385 bytes the relay estimate goes from 0.0001 to 0.0002 XAD.
+- **The number repeats. The big reward doesn't.** The two `scale` previews show 26.4000 XAD at block 691,200 and 0.6000 XAD at the following block 1. The actual live balance is still zero.
 
-**One checkpoint covers all eight tips at once.** A node that has already
-validated its masters can show a peer which eight positions it saw and
-how much SHA-256d checkpoint work led there. One strand can advance while
-the other seven stay put.
+Use `./target/release/xad help` for the full command list.
 
-1. **Mine and validate.** A RandomX ticket references all eight tips. Its
-   result selects one strand. The node checks the signed master, its slave
-   blocks, payments and dependencies before accepting the new tip.
-2. **Capture and prove.** The prover copies each strand's height, tip ID
-   and latest period seal. It links their combined fingerprint to the
-   previous checkpoint, finds a SHA-256d nonce and produces a recursive
-   receipt. The receipt includes the accumulated checkpoint work.
-3. **Choose a peer and check its data.** `zerosync sync` tries the peer
-   offering the preferred verified receipt. Normal XAD sync still decides
-   which blocks to accept. The receiver checks the final view against
-   its own history before keeping and forwarding the receipt.
+### Paying an offline recipient
 
-### What changes when history expires?
+Set `XAD_WALLET_PASSWORD` in the process environment before starting the
+shell. Use a disposable password and keep it out of source files and
+shell history. `wallet new alice` creates an empty wallet. Use
+`wallet open alice` to reopen it. The examples below assume funds have
+already been mined or received and are mature.
 
-At month 32 a strand keeps months 17 through 32. Its displayed **retained
-RandomX work** can fall. A running node can extend its verified checkpoint
-across the cut, carrying **all earlier SHA-256d checkpoint work** forward.
-The two scores have different jobs. Only RandomX counts toward native
-fork choice.
+Bob runs `address bob` and gives Alice the printed hex. Alice replaces
+`ADDRESS_HEX` with it and uses her local ledger to sign.
 
-Version 1 used a fixed target and compared positions. Version 2 compares
-cumulative work, adjusts difficulty every 16 checkpoints and tracks each
-strand's period seal through height rollover. A higher score can belong
-to an older compatible view. It says nothing about how many payments
-were checked or how much native work has expired.
-
-**A new node still needs an independently known boundary after a cut.**
-The proof checks the checkpoint chain. It cannot reconstruct discarded
-masters or verify their RandomX tickets. Use `save NAME` for a restorable
-snapshot, including its separate validation pins.
-
-### How fast is a checkpoint?
-
-On this PC, with 15 development masters across all eight strands, capture
-took **30 µs** and importing the recursive receipt took **32 ms**.
-Searching for its nonce and proving it took **about 205 seconds**.
-The packet was **280,162 bytes**, including a 788-byte public journal.
-The proof covers the view captured at the start. Later blocks wait for
-the next checkpoint. Proving starts only on request.
-
-```sh
-./zerosync/run.sh demo       # Verify the two saved receipts and sync two nodes
-./zerosync/run.sh timings    # Compare view capture, snapshot, restore and import
+```text
+balance alice 2
+coins alice 2
+pay-offline alice ADDRESS_HEX 2 1.0000XAD 5
 ```
 
-See the [ZeroSync guide](zerosync/README.md) for setup, exact timings,
-cutoff tests and independent header checks with `sha256sum`.
+Alice sends Bob **1.0000 XAD** on strand 2 and bids **0.0005 XAD**.
+If both wallets are open, `pay alice bob 2 1.0000XAD 5` does the same
+thing. The two commands are aliases. Submission goes to the selected
+node. Bob can scan later, once a miner includes the payment.
+
+## Sender work and fees
+
+**Sender PoW opens extra space. The fee per byte decides who goes first
+among eligible payments.** There is only one fee, paid to the miner on
+inclusion. Relay checks that same bid. The wallet never raises it for you.
+
+The relay queue and the block fill up separately. A payment can enter
+an empty queue at level 0 and still have to wait for room in a block.
+The [relay rules](src/node/RELAY.md) are local. Every validator checks
+the [block's work requirements](src/transaction/WORK.md).
+
+The wallet default and consensus minimum are **one atom per signed
+payment**. Add a final fee to `pay`, `pay-offline`, `pay-funded`,
+`fund`, `claim` or `refund`. For `renew-share`, use `fee 5` to bid five
+atoms. Fees and work levels are public. An unusual bid can stand out.
+
+### What gets relayed?
+
+`relay STRAND BYTES [LEVEL]` asks the selected node for its current
+minimum total bid and how many public entries it would evict. Give it
+the **entire encoded transaction size**, including embedded proofs.
+The default level is 0. A quote leaves the queue and wallet unchanged.
+
+On an empty strand the node asks for one atom per started 16 KiB.
+
+| Example size | Console command | Relay floor | Minimum bid including consensus |
+|---|---|---:|---:|
+| 15,000-byte payment | `relay 2 15000` | 1 atom | 0.0001 XAD |
+| 16,385-byte payment | `relay 2 16385` | 2 atoms | 0.0002 XAD |
+| 409,804-byte batch | `relay 2 409804 2` | 26 atoms | 0.0064 XAD for 64 members |
+
+These are example lengths. For a batch, use the whole group's length,
+the sum of its fees and the **lowest** of its 64 work levels.
+
+**What happens to payment number 140?** 😅 Suppose a quiet strand has
+139 public payments of 15,000 bytes each. All bid one atom at level 0.
+That leaves 12,152 bytes in the 2 MiB base queue. Here comes another
+15,000-byte payment with different inputs.
+
+| Sender's bid | Work level | Result |
+|---:|---:|---|
+| 1 atom | 0 | Equal rate. The existing payments stay. |
+| 2 atoms | 0 | A cheaper payment makes way. |
+| 1 atom | 1 | Fits in the first extra 10%. Everyone stays. |
+
+If several entries must go, the newcomer must beat **every** displaced
+fee per byte. A conflicting spend cannot buy its way in. The node checks
+the new payment before removing anything.
+
+<details>
+<summary>🌱 Public queues, private stems and the limits on each strand</summary>
+
+The base of each queue is twice the strand's block baseline, clamped to
+the range below. Each level adds 10% of that queue's base. For each
+level, all payments at that level or lower must fit within its allowance.
+
+| Queue | Base without work | Maximum size | Maximum entries |
+|---|---:|---:|---:|
+| Public | 2–28 MiB | 56 MiB | 28,672 |
+| Private Dandelion++ stems | 2–4 MiB | 8 MiB | 4,096 |
+
+A stem must meet the public price and fit in its own queue. It cannot
+evict public payments or change a public quote while private. When the
+stem becomes public, the node checks the price again. A losing stem
+is dropped without announcement. Stems stay out of public inventories,
+peer reputation comparisons and mining templates.
+
+Each node sees its own queue. A node can reject a bid locally and still
+accept that payment in a valid block. These limits bound queued bytes.
+They cannot prevent repeated invalid submissions or guarantee inclusion.
+
+[Relay policy](src/node/RELAY.md) · [Admission code](src/node/admission.rs) · [Tests](src/node/admission/tests.rs)
+
+</details>
+
+### What gets mined?
+
+`work alice` shows Alice's setting. `work alice 2` selects level 2 for
+new payments, including renewals and swaps. Reopening the wallet resets
+the setting to 0. Alice signs the fee and stamp together. A miner cannot
+raise either one.
+
+Each strand takes the median of its last 100 full block sizes, using
+the available history at startup, with a floor of **300,000 bytes**.
+That's the block baseline. The sender needs enough work for the band
+containing the payment's **last byte**. Count the master, ticket, slave
+headers, coinbase and all other overhead before the payment bytes.
+
+| Signed level | Block space through | At a 300,000-byte baseline | Expected SHAKE256 trials |
+|---:|---:|---:|---:|
+| 0 | 100% | 300,000 bytes | No search |
+| 1 | 110% | 330,000 bytes | 8,192 |
+| 2 | 120% | 360,000 bytes | 16,384 |
+| 3 | 130% | 390,000 bytes | 32,768 |
+| 5 | 150% | 450,000 bytes | 131,072 |
+| 10 | 200% | 600,000 bytes | 4,194,304 |
+
+Levels 1 through 10 require at least `12 + level` leading zero bits in
+the stamp digest. Each step after level 1 doubles the expected work.
+A larger median raises the byte limits. The standard block limit is
+twice the baseline, capped at 32 MiB. Expansion leaves the subsidy intact.
+
+Take three equally sized payments competing for a spot ending at byte
+345,000 in this example. **Level 2 is required.**
+
+| Fee | Level | What the local miner does |
+|---:|---:|---|
+| 100 atoms | 0 | Skips it. The fee cannot cover missing work. |
+| 7 atoms | 2 | Picks it. Highest eligible fee per byte. |
+| 3 atoms | 4 | Tries it later. Extra work confers no priority. |
+
+For unequal sizes, 8 atoms for 8,000 bytes beats 10 atoms for 15,000
+bytes when both qualify. Validators enforce work and fee bounds. Each
+miner chooses among the bids it has seen.
+
+Every five seconds, direct peers compare signed lists of public payments.
+Equal rates use peer agreement, then public age and transaction ID. Four
+votes from a panel of up to five peers can trigger a brief review of an
+omitted payment. Review covers at most a quarter of the payment budget.
+
+**One exception for crossing the horizon.** A block carrying just one
+complete renewal batch and its coinbase can reach 2 MiB even at level 0.
+Overhead must still fit the baseline. Every member's signed stamp is
+checked. Mixed blocks follow the standard rules.
+
+[All work levels and the wire format](src/transaction/WORK.md) · [Block packing](src/block/packing.rs) · [Fee ranking](src/node/templates.rs)
 
 ## Protocol
 
-### How one strand confirms another
+### ⛏️ Mining across eight strands
 
-Suppose block B83 references A100, and C95 then references B83. A history
-that replaces A100 must also replace B83, C95 and their descendants.
-The node compares the work on the competing branches after their common
-parents. It counts each master once, including additions that trigger a
-cut, and keeps the current tips on a tie. The work shown by `status` covers
-retained masters and can decrease when older history expires.
+- 🎟️ **Mining tickets** commit to all eight tips, a fresh public key, a nonce and any proposed renewal groups. The last three bits of the RandomX result select one of the eight strands, numbered 0 through 7. A winning miner signs the completed block with the ticket key.
+- 🎩📋 **Master blocks** handle the paperwork. Each signed master lists its slave blocks in order, with their hashes, payment counts and key images.
+- 📦🥵 **Slave blocks** do the heavy lifting. They carry the payments and proofs. The last one delivers the miner's paycheck, the coinbase. A slave normally fits in 64 KiB including its header. A bigger transaction needs a slave to itself and must still fit the master.
+- ⏱️ **Independent clocks** target one master every two minutes per strand. That's one every 15 seconds across all eight on average. The ticket must name the selected block's parent. The other seven strands can advance in the meantime.
+- 🪙 **Optional Monero merge mining** lets one RandomX calculation count toward two independent targets. XAD has its own currency. Its wallet cannot send or receive XMR.
 
-See [mining tickets](src/ticket.rs), [fork choice](src/node/choice.rs)
-and [Monero merge mining](src/ticket/monero.rs).
+The console starts with mining off. The [ticket API](src/ticket.rs)
+accepts an explicit nonce for each attempt. The [merge mining commands](src/app/mining.rs)
+accept Monero template data supplied to the console.
 
 ### Rewards and payments
 
-Each strand starts at height 0 with zero issuance. The final slave block
-of each master contains the coinbase. The miner receives the subsidy and
-validated fees. **One XAD equals 10,000 atoms**. Payments, renewals, swaps,
-fees and rewards all use four decimal places. The console reads bare integers
-as atoms. For example, `5` and `0.0005XAD` are equivalent. A fifth decimal
-place is rejected, even when it is zero.
+Each strand starts with a permanent, zero-issuance genesis. Its first 60
+masters carry only rewards. This startup rule happens once.
 
-Each non-genesis master must create **at least 16 outputs**. Count every
-payment output, including change and each of the 64 outputs in a complete
-renewal batch. For `P` such outputs, the single public coinbase has exactly
-`max(1, 16 − P)` outputs. No miner self-payments are required.
+| Schedule | Subsidy per master | XAD per day per strand at target | XAD per day across eight |
+|---|---:|---:|---:|
+| First 691,200 masters | 26.4000 XAD | 19,008 | 152,064 |
+| Every master thereafter | 0.6000 XAD | 432 | 3,456 |
 
-| Payment outputs | Coinbase outputs | Total outputs |
-| ---: | ---: | ---: |
+**Every master after genesis creates at least 16 outputs.** Count all
+payment outputs, including change. On the default network, if there are
+`P` of them, the single public coinbase creates exactly `max(1, 16 − P)`
+more. The [paid checkpoint network](#who-gets-paid-for-a-proof) uses a
+different split.
+
+| Payment outputs | Coinbase outputs | Total |
+|---:|---:|---:|
 | 0 | 16 | 16 |
 | 5 | 11 | 16 |
 | 15 | 1 | 16 |
 | 16 | 1 | 17 |
 | 64 | 1 | 65 |
 
-Divide the subsidy plus validated fees by the coinbase output count using
-integer atoms. Give one extra atom to each of the first slots until the
-remainder is exhausted. For example, 6,000 atoms split eleven ways give
-five outputs of 546 atoms and six of 545. Every node checks each slot.
+The miner divides the subsidy **plus the validated fees** as evenly as
+whole atoms allow. Five 1 → 1 payments paying one atom each bring a
+6,000-atom tail reward to 6,005 atoms. The first ten slots get 546 atoms
+each. The eleventh gets 545. Every node checks every slot.
 
-**691,200 is followed by 1.** Only genesis has number 0. The first
-691,200 masters pay 26.4000 XAD each. Every later master pays 0.6000 XAD
-before fees. With no payments, the miner receives 16 × 1.6500 XAD during
-the initial schedule or 16 × 0.0375 XAD thereafter. The public block
-number alone cannot identify an archived block.
+Empty mempool? The miner gets 16 × 1.6500 XAD during the initial schedule
+or 16 × 0.0375 XAD thereafter. A strand can keep going after a cut even
+if nobody renews. All the miner needs for the payout is an address.
 
-A strand can continue through a
-[period change](src/transaction/RENEWALS.md#rollover-and-availability)
-with an empty mempool. The miner needs only a payout address. Expiring
-funds still need a confirmed renewal before their deadline.
+### 🕸️ How one strand confirms another
 
-### When payments and miner rewards become spendable
+Suppose block B83 references A100, then C95 references B83. Both B83
+and C95 confirm A100. A fork replacing A100 must also replace the blocks
+that depend on it.
+[Fork choice](src/node/choice.rs) compares work on the competing branches
+and keeps the current tips on a tie.
 
-Current-period payments need **10 confirmations** and miner rewards need
-**60 confirmations**. The funding master counts as one. Later masters
-on any strand that depend on it directly or indirectly supply the rest.
-Each counts once regardless of difficulty or how many paths link it
-to the funding master. The spending ticket must commit to these confirmations.
-The spending master itself contributes zero.
+For **maturity**, each distinct confirming master counts once, whatever
+its difficulty. The funding master counts as one. Four later local
+masters and five dependent masters on other strands bring it to ten.
+The spending ticket must include those links in its history. The spending
+master itself adds zero.
 
-For outputs in the first master of a period after rollover, the earliest
-spend depends on which confirmations the spending ticket includes.
+For outputs created in the **first master after rollover**, count from
+the start of the new period.
 
-| Output | Local confirmations alone | Earliest spend with side confirmations |
-|---|---|---|
-| Renewal receipt | Master 11 | Master 2 with 9 side confirmations |
-| Miner reward | Master 61 | Master 2 with 59 side confirmations |
+| Output | Confirmations | Earliest spend with local blocks alone | Earliest spend with side confirmations |
+|---|---:|---|---|
+| Renewal receipt | 10 | Master 11 | Master 2 with 9 side confirmations |
+| Miner reward | 60 | Master 61 | Master 2 with 59 side confirmations |
 
-All 16 members of a ring must qualify. Only the initial 60 masters after
-genesis are reward-only, so the first spend there still waits until
-master 61. Older inputs submitted for batch renewal retain their local
-minimums of 10 masters for payments and 60 for rewards.
+The same 10-confirmation rule applies to other current payments and
+change. All 16 ring members must qualify. Old inputs used in a renewal
+batch still need 10 **local** confirmations for payments or 60 for rewards.
+`sides STRAND HEIGHT` previews eligibility at the current tips. A fork
+can change the answer. See [confirmation counting](src/node/MATURITY.md).
 
-Use `sides STRAND HEIGHT` to see the total including local confirmations,
-both targets and the minimum local ages for a ticket built on the
-current tips. The wallet preview can change after a fork. A miner using
-an earlier ticket can include only payments that qualify under that ticket.
+## ZeroSync across eight strands
 
-**Consensus change.** Upgrade nodes together. The final signed summary
-reuses the coinbase payment count byte for reward age. No block bytes
-are added. Older nodes reject blocks that use the new reward field.
-Blocks that used difficulty to release payments with fewer than ten
-confirmations are invalid under the new rule.
+**One receipt covers all eight tips.** Run `./zerosync/run.sh demo` to
+watch two local nodes check a 15-master development chain. The first
+checkpoint covers the view after eight masters. The second recursively
+verifies the first and commits to the view after seven more masters.
+A peer needs only the latest receipt to check both checkpoints.
 
-See [confirmations and maturity](src/node/MATURITY.md),
-[protocol constants](src/protocol.rs) and [block assembly](src/block.rs).
+1. **RandomX selects a strand.** The ticket references all eight tips.
+   Each node checks the ticket, signed master, slave blocks and payments.
+2. **SHA-256d links checkpoints.** The prover captures the eight tip IDs,
+   heights and period seals, combines them into one fingerprint and
+   mines a header linked to the previous checkpoint.
+3. **The recursive proof covers the headers.** The receiver checks the
+   receipt, then matches the final tips and their dependencies against
+   its own validated history. An empty node rejects the receipt until
+   it has synchronized the corresponding blocks.
 
-### Paying an offline recipient
+### What happens at a cut?
 
-Bob can give Alice the hex printed by `address bob` and disconnect.
-Alice can use `pay alice ADDRESS_HEX 2 1.0000XAD` or the
-`pay-offline` alias. Both commands also accept an open wallet name.
-The sender needs a local ledger to construct the payment. The commands
-submit to the selected node, and confirmation still requires mining.
-Bob can scan later without taking part in signing or relay.
+The default network uses version 2 (`XADpkt02`). It records eight period
+seals and adjusts difficulty every 16 checkpoints. A running node can
+carry its 320-bit SHA-256d work total through a cut, even as retained
+RandomX work falls. `zerosync sync` tries the peer offering the preferred
+verified receipt. A higher score can belong to an older compatible view.
+Only validated RandomX work counts toward [native fork choice](src/node/choice.rs).
 
-### Sender work and fees
+**Checkpoint and backup serve different purposes.** A receipt cannot
+restore balances, reconstruct discarded masters or verify their RandomX
+tickets. Use `save NAME` to store the native snapshot and validation pins.
+After a cut, a new node still needs an independently known boundary to
+authenticate its replay.
 
-Each sender chooses a public fee bid. The consensus minimum and wallet default are
-**one atom (0.0001 XAD)**. For example, `pay alice bob 2 1.0000XAD 5`
-pays Bob one XAD and bids five atoms. The last argument can also be
-`0.0005XAD`. The same optional final fee applies to `pay-offline`,
-`pay-funded`, `fund`, `claim` and `refund`. For [renewals](#renewing-a-balance),
-use the explicit suffix `fee FEE`.
+### How long does it take?
 
-**Normal capacity requires no payment proof of work.** Each strand uses
-the greater of 300,000 bytes and its median full block size over the last
-100 masters as the baseline. Each additional 10% of capacity requires
-another level of sender work. Level 10 reaches twice the baseline, subject
-to a 32 MiB cap. The single-batch exception is described below.
+On the 15-master example, version 2 captured the eight tips in **30 µs**
+(median of 101 runs). Nonce search and recursive proving took **about
+205 seconds** for the second checkpoint. Importing the **280,162-byte**
+packet took **32 ms** on a node that already had the blocks. Proving is
+manual. Masters mined during proving wait for the next checkpoint.
 
-`work NAME` shows the wallet setting. `work NAME LEVEL` sets it for new
-payments, including offline payments and renewals. Level 0 is the default
-on open and skips the nonce search. At levels 1 through 10, the sender
-finds a SHAKE256 digest with at least `12 + LEVEL` leading zero bits
-before signing with CLSAG. Expected trials range from 8,192 to 4,194,304.
-For example, `work alice 2` qualifies new payments for up to 120% of the
-baseline at 16,384 expected trials. Miners cannot raise a signed level.
-RandomX master tickets are independent. See [sender work](src/transaction/WORK.md)
-for the consensus rules and limitations.
+For comparison, version 1 (`XADpkt01`) used a fixed target and preferred
+advancing positions. On the same example, the second nonce search took
+1.08 seconds, CPU proving took 234 seconds and the 279,542-byte receipt
+took about 32 ms to import. Neither measurement estimates the time to
+restore 32 months of retained blocks.
 
-### Local relay policy
+Run `./zerosync/run.sh timings` to compare view capture, snapshot,
+restore and receipt import.
 
-Use `relay 2 15000` to estimate the minimum total bid for a 15,000-byte
-payment on strand 2 at level 0. Use `relay 2 410000 2` for a 410,000-byte
-batch at level 2. Supply the entire serialized size and the lowest member
-level for a batch. All 64 members must still pay at least one atom each.
-The command only reports an estimate. It does not sign, submit, raise a bid
-or change wallet settings.
+### Who gets paid for a proof?
 
-The node checks the existing miner fee against a minimum of one atom
-per started 16 KiB. Relay adds no separate charge. Each strand's public
-pool allows twice the block baseline without work, clamped to 2–28 MiB.
-Every additional work level opens another 10% of this allowance, up to
-twice the allowance. Under pressure a better fee per byte can displace
-cheaper payments. A higher bid cannot replace a conflicting spend.
-Private stems have a separate 8 MiB limit and stay out of public estimates.
+On the separate [paid checkpoint network](zerosync/PAID.md), a proof
+earns its beneficiary **one atom per newly covered master** across all
+eight strands. A single proof covering the first 691,200 masters on
+each strand would pay **552.96 XAD**. Genesis and repeated references
+earn nothing. SHA-256d difficulty affects checkpoint work only.
 
-This [relay policy](src/node/RELAY.md) is local. Other nodes may quote
-different bids, and admission does not guarantee inclusion in a block.
-The consensus rules and signed payment format are unchanged.
+For competing proofs extending the same settled checkpoint, nodes prefer
+the one covering more new masters. An already mined ticket can still
+settle the smaller proof first. Only the assigned strand pays, once.
+RandomX mining continues without a proof. Miners keep their full
+subsidy and fees in 16 outputs. A positive prover payment adds a 17th.
 
-### Payment selection and storage
+Run `./zerosync/run.sh paid-demo` to see both payments and the relay
+credit used to break ties in public mempool similarity. Use a fresh
+development chain for this network.
 
-The local miner prefers the **highest fee per serialized transaction byte**
-among eligible public payments that fit. Extra work beyond the threshold
-gives no ranking advantage. A higher fee cannot bypass the work requirement.
-For a renewal batch, the rate uses all 64 fees and the full encoded group size.
+[ZeroSync setup, console commands and independent header checks](zerosync/README.md)
 
-Every five seconds, direct peers compare signed lists of public payments.
-Equal fee rates use peer agreement, then public age and transaction ID
-as tie breakers. A payment reported by at least four of five selected
-peers can qualify for omission review. The review covers up to a quarter
-of the payment budget and applies only to selected payments. It cannot
-displace a higher fee rate. Selection is local policy and gives no
-guarantee of inclusion.
+## When outputs expire
 
-The node packs payments into slave blocks of up to 64 KiB including the
-header. A larger payment must fit alone in its slave. A master containing
-only one renewal batch and its coinbase has at least 2 MiB of space so a
-cutoff conversion can include the required extra range proofs. Mixed blocks
-retain the standard dynamic weight limit.
-Each node chooses how many recent slave bodies to store.
+✂️ A month on one strand is **21,600 masters**. A period lasts 16 such
+months, or **345,600 masters**. Each new period starts a fresh set of
+outputs. The previous period's outputs can cross the horizon only in
+renewal batches.
 
-| Console command | Effect |
-| --- | --- |
-| `window all 720` | Keep about one day of payment bodies per strand at the target rate. Older bodies are pruned immediately. |
-| `storage 2` | Inspect retained masters and local or pruned bodies on strand 2. |
-| `window 2 full` | Keep future bodies on strand 2. Previously pruned bodies stay absent. |
-| `audit 2` | Recheck the retained history. Missing bodies must be available from a connected peer. |
+When the strand has 32 months of retained history, it discards the older
+16. The surviving half already counts toward the next cut.
 
-Local pruning leaves consensus expiry unchanged. See [packing](src/block/packing.rs)
-and [ledger storage](src/ledger/storage.rs).
+| Months since launch | Block at the cut | Oldest surviving block | Next block |
+|---:|---:|---:|---:|
+| 32 | 691,200 | 345,601 | 1 |
+| 48 | 345,600 | 1 | 345,601 |
+| 64 | 691,200 | 345,601 | 1 |
 
-A local snapshot retains the records needed to check later spends.
-Rechecking the original signatures and proofs requires the full bodies.
-
-### When outputs expire
-
-Each strand counts a month as 21,600 master blocks. At the first cut it
-drops the oldest 345,600 heights. Each later cut removes another 345,600.
-After the cut, unspent outputs from the discarded history are gone.
-
-| Elapsed months from launch | Cut block number | First surviving number |
-| ---: | ---: | ---: |
-| 32 | 691,200 | 345,601 |
-| 48 | 345,600 | 1 |
-| 64 | 691,200 | 345,601 |
-
-The last two rows alternate indefinitely. The native ledger stores no count
-of elapsed months or cuts. See [bounded positions and accounting](src/ledger/LIVE_SUPPLY.md)
-for the phase encoding, period identities and rollover tests.
-
-The [public pools](src/ledger/pools.rs) reserve room for the next period's
-subsidies. If too little value expires at a cutoff, all surviving outputs
-share a proportional reduction, including renewed outputs. The strand ceiling
-is 184,467,440,737 atoms, rounded down from the earlier XAD limit.
-
-### Checking live supply after a cut
-
-Run `supply 2 live` to reconstruct the backing on strand 2 from the retained
-masters. The calculation works after local slave pruning. It adds the
-subsidies in that window and gross renewals from discarded history, then
-subtracts the reduction at the cut. A renewal between two retained periods
-only moves backing from one pool to the other. The command checks both
-pools and reports the minimum prior backing required by the imports.
-
-At each cut the node checks both periods before discarding the older one.
-The [accounting proof and tests](src/ledger/LIVE_SUPPLY.md) explain why the
-calculation needs no lifetime totals. A new node still needs an independently
-validated parent to authenticate the origin of imported funds. Use
-`supply 2` for retained subsidies, live balances and losses at the latest
-cut. Use `audit 2` to recheck retained transaction proofs.
-
-At the first cut the oldest surviving master is 345,601. Its parent
-is the sealed ID of master 345,600. A node that validated that seal can
-compare it with the ID shown by `audit 2` or `supply 2 live`. A fresh
-node that receives the ID and the retained history from the same peer
-can check their consistency. It cannot independently verify the old
-opening balance from that evidence alone.
+The last two rows repeat. The native ledger needs no running count of cuts.
+Each payment signs the ID of the last master before its period. That
+distinguishes two blocks numbered 1. Only the first starts the high
+subsidy schedule. The local relay clock keeps advancing through cuts.
 
 ### Renewing a balance
 
-Use `coins alice 2` to see the deadlines. To survive the first cut, a renewal
-must confirm between heights 345,601 and 691,200 inclusive. Allow time for
-inclusion and reorganizations. An unconfirmed submission cannot extend expiry.
+♻️ Say Alice mined an output in month 3 and left it untouched for the
+rest of the first period. From block 345,601 through 691,200 she can
+renew it to herself or pay Bob. **The batch must confirm by the cut.**
+If the output is still there when its history goes, so does the money.
+An archive cannot bring it back.
 
-**Renewals are batch-only.** Each signed 1 → 1 renewal sends the entire
-converted value of one old output, less the selected fee, to one
-address on the same strand. Omit the destination to renew to yourself.
-There is no amount argument or change output. A complete batch moves 64
-old outputs into 64 new ones and publishes the combined value before fees.
+Each renewal sends the entire converted value of **one** old output,
+less its fee, to **one** address on the same strand. There is no change
+output. If the converted value is 1.0000 XAD and Alice bids five atoms,
+Bob receives 0.9995 XAD.
 
-| Console command | What happens |
-| --- | --- |
-| `coins alice 2` | Find a potential batch input and its height and index. |
-| `address bob` | Print Bob's public address as hex. Bob can then go offline. |
-| `renew-share alice 2 HEIGHT INDEX` | Renew the selected output to Alice. |
-| `renew-share alice 2 HEIGHT INDEX bob` | Send the net value to the open wallet named Bob (`bob`). |
-| `renew-share alice 2 HEIGHT INDEX ADDRESS_HEX` | Send the net value to the supplied public address. |
-| `renew-share alice 2 HEIGHT INDEX fee 5` | Renew to Alice with a five-atom bid. |
-| `renew-share alice 2 HEIGHT INDEX bob fee 5` | Send to Bob with a five-atom bid. |
-| `renew-add HEX` | Verify one submission and display the directory ID and count. |
-| `renew-prefix 2 DIRECTORY` | After 63 submissions, give this digest to the last sender. |
-| `renew-lid carol 2 HEIGHT INDEX PREFIX [TO] [fee FEE]` | Sign the lid for the current parent. Keep the member ID and send the lid hex. |
-| `renew-close HEX` | Check the lid and close the batch before preparing work. |
-| `merge prepare SEED_HEX`, `merge load DIFF_HEX BLOCK HASHING`, `merge try NAME NONCE` | Include closed groups in the ticket. A win for a local group pauses assembly. |
-| `renew-request 2 DIRECTORY` | Give the winning ticket to the last sender. |
-| `renew-release carol MEMBER REQUEST` | Verify work locally and send back the masked reply. |
-| `renew-reply 2 DIRECTORY HEX` | Check the last share against the signed lid. |
-| `renew-submit 2 DIRECTORY` | Verify and relay the opened batch. |
-| `merge finish NAME` | Assemble the held win with eligible public payments. |
-| `renew-drop 2 DIRECTORY` | Discard a group locally. |
+| Who | Console command | Action |
+|---|---|---|
+| Alice | `coins alice 2` | Find a batch candidate, its height, index and deadline. |
+| Alice | `renew-share alice 2 HEIGHT INDEX` | Sign a renewal to herself at the default fee. |
+| Alice | `renew-share alice 2 HEIGHT INDEX ADDRESS_HEX fee 5` | Alternatively, sign a payment to Bob. An open wallet name works too. |
+| Collector | `renew-add HEX` | Check a signed submission and display its directory ID and count. |
+| Collector | `renew-prefix 2 DIRECTORY` | After 63 submissions, give this digest to the last sender. |
+| Last sender | `renew-lid carol 2 HEIGHT INDEX PREFIX [TO] [fee FEE]` | Sign the lid for the current parent. Keep the member ID and send the lid hex. |
+| Collector | `renew-close HEX` | Check the lid and close the batch before preparing work. |
+| Miner | `merge prepare SEED_HEX`, `merge load DIFF_HEX BLOCK HASHING`, `merge try NAME NONCE` | Include closed groups in the ticket. A win for a local group pauses assembly. |
+| Miner | `renew-request 2 DIRECTORY` | Give the winning ticket to the last sender. |
+| Last sender | `renew-release carol MEMBER REQUEST` | Verify work locally and send back the masked reply. |
+| Collector | `renew-reply 2 DIRECTORY HEX` | Check the last share against the signed lid. |
+| Collector | `renew-submit 2 DIRECTORY` | Verify and relay the opened batch. |
+| Miner | `merge finish NAME` | Assemble the held win with eligible public payments. |
+| Collector | `renew-drop 2 DIRECTORY` | Discard a group locally. |
 
 The first 63 senders can disconnect after submitting. Pick one
 destination per payment. The last sender must use `renew-lid` and
@@ -456,22 +465,20 @@ the last sender needs to sign again with the same prefix and the new
 parent. Close the group again with `renew-close` and prepare fresh work.
 Use `renew-forget carol MEMBER` to discard an old pending lid.
 
-For a prefix submission, give the collector only the signed hex. Check the
-destination and fee before signing. An output worth 1.0000 XAD after
-conversion delivers 0.9999 XAD at the default fee or 0.9995 XAD with
-a five-atom bid. Individual fees are public. Distinctive bids can link
-submissions. The usual maturity and ring rules apply after confirmation.
-
-Collection is in memory. Rewards, first outputs of two-output payments and
-other unlocked receipts use separate groups. Each group needs four complete
-rings of 16. An old balance marked as a candidate can still fail to renew
-if a required output has already been spent or a submission is missing.
-A one-atom balance cannot cover the fee and leave a positive receipt.
+A complete group needs **64 submissions**, arranged in four rings of
+16, one candidate per month in each ring. The wallet groups rewards,
+first outputs of two-output splits and other unlocked receipts separately.
+A missing submission, a spent source or an invalid share can prevent
+completion. One atom alone cannot cover the fee and leave a receipt.
+A candidate in `coins` is no promise of renewal.
 
 **Who learns what, and when?** The lid signs the ordered prefix, the
 latest strand parent and the next required difficulty. Its sender
 releases the last masked share only after verifying a winning ticket
-that commits to that batch. The recipient can stay offline.
+that commits to that batch. The recipient can stay offline. On the paid
+network, the wallet checks the exact ticket even if its node prefers a
+different ZeroSync receipt. The node checks the proof and its payment
+when validating the block.
 
 This depends on an independent lid sender who keeps the share private.
 A collector that obtains all 64 ordinary shares separately or controls
@@ -484,118 +491,162 @@ individual shares. Knowing 63 gross amounts and the total reveals
 the last amount. See the [renewal notes](src/transaction/RENEWALS.md)
 for the protocol, compatibility and privacy limits.
 
+### Checking live supply after a cut
+
+🔍 **How much XAD do the public pools hold?** `supply 2 live`
+rebuilds that figure from the retained masters, even after local slave
+pruning. The two public pools hold the previous and current periods'
+balances. A renewal debits the old pool and credits the new one by the
+same gross amount. The fee goes to the miner out of that amount. Counting
+it again as issuance would create money.
+
+```text
+live backing = retained subsidies
+             + gross renewals imported from discarded history
+             − reduction at the retained cut
+```
+
+Renewals between two periods still in view cancel out. At a cut, the
+unspent old balance expires. Each strand caps live backing at
+**18,446,744.0737 XAD** and reserves **207,360.0000 XAD** for the next
+345,600 tail subsidies. The paid network includes prover payments in
+retained subsidies and reserves an additional **1,935.3600 XAD** for a
+maximum-span proof. If expiry frees too little room, a proportional
+reduction applies to surviving outputs, including renewed ones. Each
+output rounds down to whole atoms. Live backing includes immature funds
+and can include rounding residue.
+
+**Can a brand-new node check everything from that number?** It can
+reconstruct the public balance and check how much prior backing the
+imports required. To authenticate the opening balance it still needs
+an independently validated parent. At the first cut that's the sealed
+ID of master 345,600. Getting a history and its opening ID from the same
+peer only shows that they agree.
+
+[Integer pool rules](src/ledger/pools.rs) · [Derivation, bounded numbering and replay tests](src/ledger/LIVE_SUPPLY.md)
+
+### 💾 Keeping fewer slave blocks
+
+A consensus cut expires money. Local pruning discards already verified
+bodies while keeping the masters and records needed for later spending
+and wallet scans. It leaves balances and deadlines alone.
+
+| Command | What it does |
+|---|---|
+| `window all 720` | Keep about a day of bodies per strand at the target rate. **Prunes older bodies immediately.** |
+| `storage 2` | Count retained masters, local slaves and pruned slaves. |
+| `window 2 full` | Keep future bodies on strand 2. Previously pruned bodies remain absent. |
+| `refill 2 HEIGHT` | Restore available bodies inside a widened window. |
+| `audit 2` | Recheck retained proofs. Missing bodies must be available from a connected peer. |
+
+New blocks require full bodies. Local validation pins let a node resume
+from its own checked snapshot. An independent audit needs the original
+proofs and enough history to check the relevant dependencies.
+
 ### Wallets and swaps
 
-The console reads `XAD_WALLET_PASSWORD` from its process environment.
-Use a disposable password for local experiments. Keep it out of shell
-history and source files. Wallet files and snapshots live under
-`.xad-expiry/` in the build checkout. Keep that directory private.
+Two funded wallets can use `offer`, `accept`, `fund` and `claim` to trade
+between strands. Each leg needs at least two atoms. A funding retry with
+no fee argument reuses the saved signed bid. The settlement fee must
+leave a positive receipt.
 
-The wallet saves encrypted data to an exclusive `.pending` file before
-replacing `.current`, with one `.previous` backup. An interrupted update
-can leave a staging file that blocks another save. Preserve these files
-for recovery. An older wallet can lack recent swap state. Legacy numbered
-files are left in place. Key-only vaults remain readable. A vault containing
-v7 swap sessions or a saved pre-v10 funding transaction needs the earlier
-software to open it. A vault holds up to 4,096 swap sessions subject
-to its 16 MiB size limit. Reaching the session limit blocks new offers
-and acceptances. The wallet keeps existing sessions for recovery.
+**Watch both clocks.** Each leg has its own refund height. A claim or
+`refund` must confirm in the lock's funding period. The wallet requires
+a 20-master refund margin before rollover. An unsettled lock cannot
+join a renewal batch. Delays and reorganizations can interfere with
+recovery. The shared swap condition links the two legs publicly.
+There is no background watcher.
 
-Two funded wallets can use `offer`, `accept`, `fund` and `claim` to exchange
-funds across strands. A funding retry with no fee argument uses the original
-signed bid. A conflicting fee is rejected. Each leg needs at least two atoms.
-The claim or refund fee must leave a positive receipt.
-Each leg has its own refund height. Claims and refunds
-must confirm within the same 16-month period as the lock. The wallet checks
-both calendars and reserves a 20-block margin before each rollover. An
-unsettled lock becomes unusable at rollover. Monitor both strands through
-settlement. The console has no background watcher, and
-delays or reorganizations can interfere with recovery. The shared swap
-condition links the legs publicly.
+<details>
+<summary>🔐 Wallet files, snapshots and recovery</summary>
 
-See [wallet storage](src/wallet/vault.rs) and [swap conditions](src/wallet/swap.rs).
+Keep `.xad-expiry/` in the build checkout private. The wallet stages
+encrypted data in `.pending` before replacing `.current` and keeps one
+`.previous` backup. An interrupted save can leave a staging file that
+blocks another save. Preserve all three files. A backup can lack recent
+swap state.
+
+Legacy numbered files stay in place. Key-only vaults remain readable.
+Use the earlier software for vaults containing v7 swap sessions or
+saved pre-v10 funding transactions. A vault holds up to 4,096 swap
+sessions within a 16 MiB limit. Existing sessions remain available for
+recovery when the session limit blocks new offers.
+
+[Wallet storage](src/wallet/vault.rs) · [Swap conditions](src/wallet/swap.rs)
+
+</details>
 
 ## Security disclaimer
 
-XAD is experimental and unaudited. It uses [Curve41417](src/crypto/curve.rs),
-an Edwards curve over the prime field of order 2⁴¹⁴ − 17. The 414-bit field
-size describes the arithmetic. It does not establish a security level for XAD.
+XAD is a research project. Its cryptography, parameters and combined
+privacy properties have not been independently audited.
 
 ### Ring privacy
 
-Every input has one real source and 15 decoys on the same strand.
-The [ring rules](src/protocol.rs) enforce one 16-month period across the
-entire transaction, including all decoys. Payments spend current outputs.
-Renewals spend older outputs. Every new output belongs to the current period.
-A swap claim or refund uses the period of the named lock.
+💍 **Are all 16 ring members equally likely?** The ledger can give clues.
+The wallet selects decoys locally, starting afresh in each period.
+Once the first reward of month 16 reaches 60 local confirmations,
+a ring must draw from 16 distinct months. Old rings keep that rule at
+rollover. Even a two-input payment cannot mix rings from opposite sides
+of the horizon.
 
-The [wallet](src/select.rs) starts decoy selection afresh within each period.
-Once the first reward in month 16 has 60 local confirmations, each ring
-must draw from 16 distinct months. An older ring keeps this rule during
-the next period.
+Public rewards, fees, tight amount bounds and overlapping rings can
+narrow the choices. In a full renewal batch, all 16 candidates in each
+of four rings have spent. Which old output funded which new one can
+still be uncertain. The strength of that privacy remains unproved.
 
-Rings alone do not guarantee anonymity. Public rewards, fees, narrow value
-bounds and other spending can identify a source. Each full renewal batch
-spends all 16 candidates in each of four rings. The assignment of inputs
-to owners can remain uncertain even when the spent set is known. Knowing
-all but one amount reveals the last one by subtraction.
+[Ring checks](src/protocol.rs) · [Wallet decoy selection](src/select.rs)
 
 ### Payment proofs
 
-Version 10 admits **1 → 1, 1 → 2, 2 → 1 and 2 → 2** for current payments,
-including change. A completed batch occupies a single group in the block
-and contains 64 independently verified 1 → 1 renewals.
+Each payment carries its evidence in the slave block. Validators
+[check it](src/transaction.rs) before accepting the master.
 
-[Validation](src/transaction.rs) checks CLSAG authorizations, key images,
-Curve41417 commitments, Bulletproofs+ ranges and the embedded amount proof.
-For current payments from unlocked sources, the [compact proof](src/transaction/fail_stop/funding/compact.rs)
-links the selected ledger credits to one-use serials and checks the sum
-against the new credits and public fee. The ledger derives bounds from all
-ring candidates. Where a single output cannot inherit a safe interval, the
-proof includes a range check for the new credits. Each batch member carries
-its own proof. The batch binds the combined amount to the debit from the
-old pool. Claims and refunds consume a named lock.
+| Check | What it covers |
+|---|---|
+| [CLSAG on Curve41417](src/crypto/clsag.rs) | Authorization within the ring. Key images let nodes reject repeated spends. |
+| [Commitments and Bulletproofs+](src/crypto/range.rs) | The committed amounts balance with the public fee and the values lie within range. |
+| [Compact BLS12-381 proofs](src/transaction/fail_stop/funding/compact.rs) | For unlocked inputs, link selected ledger credits to one-use serials and check their sum against the new credits plus the fee. Each renewal member carries its own proof. |
+| [Public accounting](src/ledger/pools.rs) | Enforce integer debits, carry, expiry, reductions and scheduled issuance. Neither pool may go negative. |
 
-The [public pools](src/ledger/pools.rs) check integer debits, carry, expiry
-and issuance separately. These checks do not prove that every confidential
-receipt remains backed if all cryptographic assumptions fail. The pairing
-parameters, combined privacy guarantees and failure detection are unaudited.
+A batch also binds its aggregate to the old pool debit. Swap claims and
+refunds consume a named lock. The public coinbase has an exact,
+independently checked allocation.
 
-#### Additional local checks
+For example, take a current credit of 10,000 atoms and a five-atom fee.
+The independently bound new credits must add up to **exactly 9,995**.
+The equality has no rounding tolerance. Proving that every confidential
+receipt stays backed throughout the whole system, even if all cryptographic
+assumptions fail together, remains an open problem.
 
-`pay` always includes the embedded proof. The older [detached proof](src/transaction/fail_stop/FUNDING.md)
-is available as an extra check on supported payments. In this example both
-wallets are open and Alice has mature current funds on strand 0.
+<details>
+<summary>🔎 Optional detached checks and historical measurements</summary>
+
+`pay` always includes the mandatory proof. For supported payments, an
+extra [detached proof](src/transaction/fail_stop/FUNDING.md) is available.
+Try the following with both wallets open and Alice funded on strand 0.
 
 ```text
 funding relay
-funding
-pay-funded Alice Bob 0 600 1
-funded Bob 0
+pay-funded alice bob 0 600 1
+funded bob 0
 ```
 
-A private offline invoice from `invoice Bob` can replace the wallet name.
-`funding miner` advertises verification. `funding off` disables the detached
-proof cache and relay. Neither setting changes block validation. Peers that
-carry the extra proof can see the opt-in. After confirmation, `funded` lists
-receipts whose extra proof was checked locally.
+Run `funded bob 0` again after confirmation to see locally checked,
+unspent receipts. A private single-use invoice from `invoice bob` can
+replace Bob's wallet name. `funding miner` advertises verification.
+`funding off` clears the optional cache and disables its relay. Peers
+carrying the extra proof can see the opt-in. The setting leaves block
+validation unchanged.
 
 ### Optional proof benchmarks
 
-Version 8 benchmarks predate the current sender work rules. Treat them
-as historical measurements.
+The [historical benchmark](src/transaction/fail_stop/funding/benchmark.rs)
+measured **version 6** at `256ce04`, before mandatory embedded proofs,
+four-place amounts and sender work. Keep the two byte columns separate.
+For v10 relay estimates use the actual serialized transaction.
 
-**Historical version 6 results.** The following numbers also predate
-four-place amounts and mandatory embedded proofs.
-
-The creator’s machine runs an **Intel Xeon E3-1270 v3 @ 3.50 GHz**
-(4 cores, 8 hardware threads). The [benchmark](src/transaction/fail_stop/funding/benchmark.rs)
-used one thread on x86-64 Linux, Rust 1.88.0 and a release build of
-XAD version 6 at `256ce04`. Each time is the median of five runs after
-one warm-up per case. Sizes are serialized bytes. Payment sizes show
-the observed range when the randomly selected decoys changed it.
-
-| Input source | Inputs → outputs | Create proof | Verify proof | Proof bytes | Payment bytes |
+| Input source | Inputs → outputs | Create proof | Verify proof | Detached bytes | Payment bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Bootstrap rewards | 1 → 1 | 0.298 s | 0.344 s | 8,512 | 3,456 |
 | Bootstrap rewards | 1 → 2 | 0.996 s | 1.064 s | 21,472 | 3,885 |
@@ -604,108 +655,88 @@ the observed range when the randomly selected decoys changed it.
 | Private receipts | 1 → 2 | 3.702 s | 4.083 s | 66,736 | 3,886–3,891 |
 | Private receipts | 2 → 2 | 5.118 s | 5.762 s | 94,528 | 5,908–5,911 |
 
-**Why the difference?** In a ring made entirely of public rewards,
-the verifier already knows the possible amounts. A ring containing a
-private receipt needs an independent range proof. For two inputs this
-adds 38,688 bytes to the detached proof. The payment itself still
-carries only the standard version 6 fields.
+One thread on the creator's Intel Xeon E3-1270 v3 @ 3.50 GHz, x86-64
+Linux, Rust 1.88.0, release build. Times are medians of five runs after
+one warm-up, for the detached proof alone. The tests used heights 61
+and 71 on strand 0, with zero fees for a single output and one atom for
+two outputs. Version 10 requires a positive fee in both cases.
 
-Creation includes encoding the proof and hashing it for the signed
-payment. Verification includes reading the proof bytes and checking
-all its equations. The benchmark separately builds, signs, decodes and
-validates each payment. These timings exclude that work, ledger setup,
-mining and network latency.
+</details>
 
-The test retains every slave body. It measures individual candidate
-payments at heights 61 and 71 on strand 0, before any history cut.
-In that test single-output transfers paid zero fees and two-output
-payments paid one atom.
-The historical version 6 test used the 16 mature rewards for 16 separate
-payments at height 61. It measured the two-input case separately. It
-confirmed the payments without attachments and used their mature outputs
-for the private cases. Later expiry conversions
-can require larger proofs.
+### 🕵️ What can slip through?
+
+The [funding trail](src/ledger/trail/mod.rs) checks whether distinct
+sources exist and whether they can cover public withdrawals. If two
+payments each need the same single eligible output, the node rejects
+the pair. These checks use existing records and add no payment bytes.
+
+Now imagine the amount bindings have failed. A payment has 100 atoms
+available after fees. Two people each see a receipt for 75. Each can
+imagine the other got 25. Together they have claims for 150, but neither
+can see the other receipt. This illustrates the limits of separate
+observations. It does not show how to construct a valid proof for those
+claims. A clean wallet scan cannot rule out hidden inflation.
+
+<details>
+<summary>How far can separate observations take you?</summary>
+
+In a simplified model, each of `k` recipients knows only the shared
+net budget `B` and their own receipts. If zero receipts are possible,
+each could see `B` and assume everyone else got zero. The largest
+excess consistent with those separate views is `(k − 1) × B`.
+The [integer tests](src/ledger/trail/tests.rs) check two views of a
+100-atom budget. This bound covers one hypothetical split. It gives
+no bound on repeated sales or on what the v10 proof system accepts.
+
+</details>
+
+The [wallet scanner](src/wallet/scan.rs) runs automatically for open
+wallets when the ledger changes. Private receipts and warnings stay local.
+
+| Command | What it checks |
+|---|---|
+| `supply 2` | Retained subsidies, live balances and losses at the latest cut. |
+| `trail 2` | Shared funding and distinct sources across retained payments. |
+| `spend-pool 2` | Spendable ceilings after allowing for maturity locks. |
+| `scan-for-scammers alice 2` | Alice's confirmed spending and receipt backing. |
+| `sale-bound 0 2 0.6XAD` | Bounds gross sales on strand 0 to two independent buyers at a minimum of 0.6 XAD per sale. This includes legitimate payments and assumes one buyer per sale and a scan at every height. |
 
 ### Reporting a verified failure
 
 The [safety verifier](src/safety.rs) accepts two kinds of evidence.
 
-- A wallet can prove that a confirmed input used its ordinary output's
-  key image even though the output was excluded from the possible sources.
-  The verifier looks up the earlier output and confirmed input in its own
-  retained history, including after local pruning. A valid spend using
-  copied credentials can look identical to an authorized spend. This
-  evidence cannot establish intent or identify a thief.
-- A Schnorr proof of knowledge for the fixed amount generator H signals
-  loss of trust in that generator. The verifier takes the public point
-  from the protocol. This does not establish that inflation occurred.
-  Knowledge kept private produces no alert.
+- A confirmed input used an output's key image even though the output was excluded from its possible sources. `prove-exclusion alice 2` searches retained history for such a contradiction.
+- A proof that someone knows the discrete logarithm of the fixed amount generator H. This signals a failure of a cryptographic assumption. It cannot establish that inflation occurred.
 
-Run `prove-exclusion NAME STRAND` to search locally for the first provable
-contradiction. **Sharing the resulting proof links the output to its key
-image.** The wallet never broadcasts this information automatically.
-Use `report-proof HEX` to submit evidence. Each connected simulated peer
-checks the proof against its own state before halting and forwarding it.
-Peers missing the relevant history may be unable to confirm it.
+**Sharing an exclusion proof publicly links the output to its key
+image.** The wallet never broadcasts it automatically. Spending with a
+copied key can look legitimate. A scan warning alone cannot identify a
+thief or halt a node.
 
-A halted node stops accepting payments, relaying transactions, assembling
-blocks and changing chain tips on all eight strands. Inspection and audits
-remain available. `status` displays the evidence. Snapshots saved after
-the halt retain it and verify it again on restore. An ordinary rejected
-transaction or a wallet warning cannot trigger a halt.
+`report-proof HEX` submits evidence. Each connected simulated peer checks
+it independently. A peer missing the relevant history may be unable to
+confirm it. A node that verifies the proof halts payment relay, block
+assembly and tip changes on **all eight strands**, then forwards the
+evidence. Inspection and audits remain available. `status` shows the
+proof. A snapshot saved after a halt retains it for verification on restore.
 
-### If amount commitments lose all binding
+### Reproduce the checks
 
-The [public pools](src/ledger/pools.rs) could still balance while confidential
-claims exceed the value available to pay them. This is **hidden inflation**.
+With dependencies cached, run the suite locally. This skips the benchmark
+and parameter generator.
 
-The node checks the [funding trail](src/ledger/trail/mod.rs) across retained
-masters. It rejects payments when the rings cannot supply distinct inputs
-or the possible sources cannot cover the public withdrawals. For example,
-if a single input can supply only 20 or 30 atoms, a previous-period debit
-of exactly 25 atoms is impossible. The [polynomial checks](src/ledger/trail/support.rs)
-find gaps like this using existing transaction fields.
+```sh
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+cargo test --release --locked --offline --all-targets --all-features -- \
+  --include-ignored --skip benchmark --skip generate_radix_parameters --test-threads=2
+```
 
-The [matching check](src/ledger/trail/network.rs) also accounts for the
-minimum contribution an input must make toward fees and migration. If two
-payments each require the same single eligible output, the node rejects
-the pair even when the total across all candidates could cover both.
-This check adds no bytes to payments and requires no new disclosures.
-
-The [wallet scanner](src/wallet/scan.rs) also checks its own receipts.
-Suppose two buyers each see 19.8 XAD and the only possible source holds
-26.4 XAD. Each buyer can account for their own receipt by assuming the
-other buyer got 6.6 XAD. Together the receipts exceed the backing by
-13.2 XAD, but neither buyer sees both amounts.
-
-For one payment with a known net budget of B atoms and k independent
-recipients, each recipient can rule out a personal total above B. If
-zero-valued outputs are allowed and the only information is this budget
-and each person's own receipts, each could see B and assign zero to the
-rest. Thus the largest excess consistent with these separate observations
-is (k − 1) × B. The [integer tests](src/ledger/trail/tests.rs) demonstrate
-the two-recipient case with 100 atoms. This bound concerns one split
-payment. It does not bound repeated sales or show that a cryptographic
-proof for those claims can be constructed.
-
-> **Detection is not guaranteed.** A clean scan cannot rule out hidden
-> inflation. A discrepancy can remain undetected indefinitely if the
-> private receipts never lead to a visible contradiction. A warning alone
-> cannot establish the cause or identify who was responsible.
-
-The [console](src/app/mod.rs) runs the wallet checks automatically for open
-wallets. Private receipts and wallet warnings stay local. The node enforces
-the public checks even when no wallet is open. Wallet scans and the
-optional `bodies` calculation use retained payment groups, fees and
-possible sources after local pruning. They still respect consensus
-expiry. A full cryptographic audit requires the original slave bodies.
-
-| Console command | What it checks |
-| --- | --- |
-| `trail 2` | Replays funding across retained payments on strand 2 and reports how often the calculation had to widen the range of possible totals. |
-| `spend-pool 2` | Shows how much backing could be spent in each period after allowing for funds that have yet to mature. |
-| `scan-for-scammers alice 2` | Reviews confirmed spending and payment backing for the open wallet `alice` on strand 2. |
-| `sale-bound 0 2 0.6XAD` | Bounds gross sales of at least 0.6 XAD to two independent buyers on strand 0, assuming one buyer per sale and a scan at every height. The total includes legitimate payments. |
+The [relay tests](src/node/admission/tests.rs) use real signed payments
+and reserve bytes to simulate a full queue. The [block tests](src/block/packing/tests.rs)
+check the last byte of each payment. The [renewal tests](src/transaction/renewal/tests.rs)
+use a synthetic period boundary and a simulated ticket hash to exercise
+signed batches, pruning and rollover. These checks do not simulate eight
+live strands mining through years of history.
 
 ## Monero donations
 
