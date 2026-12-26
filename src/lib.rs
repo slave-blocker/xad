@@ -25,6 +25,8 @@ mod select;
 pub mod ticket;
 pub mod transaction;
 pub mod wallet;
+#[cfg(feature = "zerosync")]
+pub mod zerosync;
 pub use ledger::Pins;
 
 pub use crypto::Hash;

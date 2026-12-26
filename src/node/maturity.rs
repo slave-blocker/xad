@@ -132,6 +132,26 @@ impl Node {
 }
 
 impl History {
+    /// A checkpoint must describe one possible past view. Looking up
+    /// eight independent IDs alone would allow omitting a side dependency.
+    #[cfg(feature = "zerosync")]
+    pub(crate) fn matches_checkpoint(&self, heights: &[u64; STRANDS], tips: &Tips) -> bool {
+        let Some(reached) = self.index.ancestors(self, tips) else {
+            return false;
+        };
+        Strand::all().into_iter().all(|s| {
+            let i = s.index();
+            let chain = self.ledger(s);
+            let rank = u64::from(reached[i]);
+            // Version one journals have monotone coordinates. Start a new
+            // sequence when any strand wraps its bounded height labels.
+            heights[i] <= chain.height()
+                && chain.block_id(heights[i]) == Some(tips[i])
+                && chain.rank(heights[i]) == Some(rank)
+                && rank >= self.locked_rank(s)
+        })
+    }
+
     pub(super) fn ticket_ages(&self, strand: Strand, at: u64, tips: Tips) -> SpendAges {
         let local = self.ledger(strand);
         let mut ages = local.inherited_ages(at);

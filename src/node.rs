@@ -62,6 +62,8 @@ pub struct Node {
     halt: Option<crate::SafetyProof>,
     funding_mode: FundingMode,
     funding: [FundingCache; STRANDS],
+    #[cfg(feature = "zerosync")]
+    pub(crate) checkpoint: Option<crate::zerosync::Checkpoint>,
 }
 
 /// One part of an atomic multichain replacement. An empty suffix rolls
@@ -88,6 +90,8 @@ impl Node {
             halt: None,
             funding_mode: FundingMode::Off,
             funding: Default::default(),
+            #[cfg(feature = "zerosync")]
+            checkpoint: None,
         }
     }
 
@@ -110,6 +114,10 @@ impl Node {
         proof.verify(self)?;
         self.halt.get_or_insert(proof);
         self.pools = std::array::from_fn(|_| Pool::default());
+        #[cfg(feature = "zerosync")]
+        {
+            self.checkpoint = None;
+        }
         Ok(())
     }
 
@@ -364,6 +372,8 @@ impl Node {
         let ancestor = self.ledger(strand).height();
         let before = Strand::all().map(|s| self.ledger(s).next_spend_ages());
         self.history.append(block, engine, now)?;
+        #[cfg(feature = "zerosync")]
+        self.retain_zerosync();
         for side in Strand::all() {
             if side != strand
                 && self
@@ -476,6 +486,8 @@ impl Node {
 
     pub(crate) fn install(&mut self, fork: Fork, next: History) {
         let previous = std::mem::replace(&mut self.history, next);
+        #[cfg(feature = "zerosync")]
+        self.retain_zerosync();
         for strand in Strand::all() {
             let old = previous.ledger(strand);
             if old.tip() == self.ledger(strand).tip() {

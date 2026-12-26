@@ -1,0 +1,8 @@
+[workspace]
+members = ["guest"]
+resolver = "3"
+
+[profile.guest]
+inherits = "release"
+overflow-checks = true
+lto = "thin"

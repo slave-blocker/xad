@@ -1,6 +1,8 @@
 mod files;
 mod mining;
 mod renewals;
+#[cfg(feature = "zerosync")]
+mod zerosync;
 
 use files::Unlocked;
 use std::collections::BTreeMap;
@@ -326,6 +328,8 @@ impl Console {
             "Retained work across all strands   {}",
             node.retained_work()?
         );
+        #[cfg(feature = "zerosync")]
+        zerosync::status(node);
         println!("strand   height   retained   difficulty   public pool");
         for s in Strand::all() {
             let chain = node.ledger(s);
@@ -672,9 +676,11 @@ impl Console {
                     if changed {
                         "Multichain updated"
                     } else {
-                        "No update"
+                        "No chain update"
                     }
                 );
+                #[cfg(feature = "zerosync")]
+                zerosync::status(self.network.node(self.selected)?);
             }
             ["save", name] => files::save(name, self.network.node(self.selected)?)?,
             ["restore", name, id] => {
@@ -1061,9 +1067,13 @@ impl Console {
             [] => Ok(()),
             ["help"] => {
                 println!("{PRIVACY_WARNING}\n{HELP}");
+                #[cfg(feature = "zerosync")]
+                zerosync::help();
                 Ok(())
             }
             ["status"] => self.status(),
+            #[cfg(feature = "zerosync")]
+            ["zerosync", rest @ ..] => self.zerosync(rest),
             ["prove-exclusion", name, s] => {
                 let chain = self.network.node(self.selected)?.ledger(strand(s)?);
                 let wallet = self.wallet(name)?;

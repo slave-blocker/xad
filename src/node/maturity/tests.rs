@@ -25,6 +25,27 @@ fn mine(node: &mut Node, strand: Strand, tips: Tips, time: u64, wallet: &Wallet)
     Ok(block)
 }
 
+#[cfg(feature = "zerosync")]
+#[test]
+fn checkpoint_cannot_omit_a_retained_ticket_dependency() -> Result<()> {
+    let mut node = Node::new();
+    let wallet = Wallet::new();
+    let genesis = node.tips();
+    mine(&mut node, Strand::new(0)?, genesis, 120, &wallet)?;
+    let prefix = node.tips();
+    let prefix_heights = node.history.heights();
+    mine(&mut node, Strand::new(1)?, prefix, 240, &wallet)?;
+    assert!(node.history.matches_checkpoint(&prefix_heights, &prefix));
+    let mut tips = node.tips();
+    let mut heights = node.history.heights();
+    assert!(node.history.matches_checkpoint(&heights, &tips));
+    // Both positions exist locally, but the second requires the first.
+    tips[0] = genesis[0];
+    heights[0] = 0;
+    assert!(!node.history.matches_checkpoint(&heights, &tips));
+    Ok(())
+}
+
 // Called by the signed 64-wallet test with a pruned first master.
 pub(crate) fn respend_renewal(ledger: Ledger, receiver: &Wallet, net: u64) -> Result<()> {
     let mut node = Node::new();

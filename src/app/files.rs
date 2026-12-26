@@ -83,6 +83,34 @@ pub fn import(name: &str) -> Result<Block> {
     Block::from_bytes(&read(&path("blocks", name)?, 32 * 1024 * 1024)?)
 }
 
+#[cfg(feature = "zerosync")]
+fn write_checkpoint(path: &Path, proof: &xad::zerosync::Checkpoint) -> Result<()> {
+    let mut file = create(path)?;
+    file.write_all(proof.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|_| Error("ZeroSync packet write failed"))
+}
+
+#[cfg(feature = "zerosync")]
+pub fn export_checkpoint(name: &str, proof: &xad::zerosync::Checkpoint) -> Result<()> {
+    write_checkpoint(&path("zerosync", name)?.with_extension("packet"), proof)
+}
+
+#[cfg(feature = "zerosync")]
+pub fn import_checkpoint(name: &str) -> Result<Vec<u8>> {
+    read(
+        &path("zerosync", name)?.with_extension("packet"),
+        xad::zerosync::MAX_PACKET_BYTES as u64,
+    )
+}
+
+#[cfg(feature = "zerosync-prover")]
+pub fn guest() -> Result<Vec<u8>> {
+    let guest = std::env::var_os("XAD_ZEROSYNC_GUEST")
+        .ok_or(Error("start the console with ./zerosync/run.sh shell"))?;
+    read(Path::new(&guest), 16 * 1024 * 1024)
+}
+
 pub fn save(name: &str, node: &Node) -> Result<()> {
     let location = path("nodes", name)?;
     let mut file = BufWriter::new(create(&location.with_extension("chain"))?);
@@ -94,14 +122,37 @@ pub fn save(name: &str, node: &Node) -> Result<()> {
     separate
         .write_all(&pins.bytes())
         .and_then(|_| separate.sync_all())
-        .map_err(|_| Error("pin write failed"))
+        .map_err(|_| Error("pin write failed"))?;
+    // The optional receipt is separate from the native checkpoint and pins.
+    #[cfg(feature = "zerosync")]
+    if let Some(proof) = node.zerosync()
+        && let Err(error) = write_checkpoint(&location.with_extension("zerosync"), proof)
+    {
+        eprintln!("Node saved without its ZeroSync receipt ({error})");
+    }
+    Ok(())
 }
 
 pub fn restore(name: &str, engine: &mut RandomX, now: u64) -> Result<Node> {
     let location = path("nodes", name)?;
     let pins = Pins::from_bytes(&read(&location.with_extension("pins"), 544)?)?;
     let mut file = BufReader::new(open(&location.with_extension("chain"))?);
-    Node::restore(&mut file, &pins, engine, now)
+    let node = Node::restore(&mut file, &pins, engine, now)?;
+    #[cfg(feature = "zerosync")]
+    let node = restore_checkpoint(node, &location.with_extension("zerosync"));
+    Ok(node)
+}
+
+#[cfg(feature = "zerosync")]
+fn restore_checkpoint(mut node: Node, file: &Path) -> Node {
+    if !matches!(file.try_exists(), Ok(false)) {
+        let result = read(file, xad::zerosync::MAX_PACKET_BYTES as u64)
+            .and_then(|packet| node.import_zerosync(&packet));
+        if let Err(error) = result {
+            eprintln!("Node restored. Ignored ZeroSync receipt ({error})");
+        }
+    }
+    node
 }
 
 fn password() -> Result<Zeroizing<String>> {

@@ -2,6 +2,8 @@
 //! canonical wire bytes. There are no public network endpoints or background
 //! workers. The caller drives the monotonic relay clock and synchronization.
 mod templates;
+#[cfg(feature = "zerosync")]
+mod zerosync;
 use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode};
 use crate::ledger::SegmentReport;
@@ -365,14 +367,7 @@ impl Network {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<bool> {
-        require(
-            self.links.contains_key(&(local, remote)),
-            "unconnected peer",
-        )?;
-        if self.node(local)?.ledger(strand).tip() == self.node(remote)?.ledger(strand).tip() {
-            return Ok(false);
-        }
-        self.sync_all_with(local, remote, engine, now)
+        self.sync_peer(local, remote, Some(strand), engine, now)
     }
 
     pub(crate) fn sync_all_with(
@@ -382,10 +377,41 @@ impl Network {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<bool> {
+        self.sync_peer(local, remote, None, engine, now)
+    }
+
+    fn sync_peer(
+        &mut self,
+        local: Peer,
+        remote: Peer,
+        strand: Option<Strand>,
+        engine: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<bool> {
         require(
             self.links.contains_key(&(local, remote)),
             "unconnected peer",
         )?;
+        let changed = match strand {
+            Some(s) if self.node(local)?.ledger(s).tip() == self.node(remote)?.ledger(s).tip() => {
+                false
+            }
+            _ => self.sync_blocks(local, remote, engine, now)?,
+        };
+        // A receipt can arrive after the last block. Its absence or
+        // rejection never changes native admission or the sync result.
+        #[cfg(feature = "zerosync")]
+        let _ = self.fetch_zerosync(local, remote);
+        Ok(changed)
+    }
+
+    fn sync_blocks(
+        &mut self,
+        local: Peer,
+        remote: Peer,
+        engine: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<bool> {
         let ours = self.node(local)?;
         ours.ensure_running()?;
         let theirs = self.node(remote)?;
