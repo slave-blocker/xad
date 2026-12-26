@@ -227,7 +227,7 @@ impl History {
         #[cfg(feature = "paid-checkpoints")]
         {
             if let Some(proof) = self.ledger(strand).resolve_checkpoint(block.master())? {
-                self.check_paid_master(block.master(), proof)?;
+                self.check_paid_master(block.master(), proof, false)?;
             }
         }
         let work = self.work()?;

@@ -136,7 +136,7 @@ impl History {
     /// eight independent IDs alone would allow omitting a side dependency.
     #[cfg(feature = "zerosync")]
     pub(crate) fn matches_checkpoint(&self, heights: &[u64; STRANDS], tips: &Tips) -> bool {
-        self.closed_view(heights, tips)
+        self.closed_view(heights, tips, false)
             && Strand::all().into_iter().all(|s| {
                 self.ledger(s)
                     .rank(heights[s.index()])
@@ -145,7 +145,7 @@ impl History {
     }
 
     #[cfg(feature = "zerosync")]
-    pub(crate) fn closed_view(&self, heights: &[u64; STRANDS], tips: &Tips) -> bool {
+    pub(crate) fn closed_view(&self, heights: &[u64; STRANDS], tips: &Tips, replay: bool) -> bool {
         let Some(reached) = self.index.ancestors(self, tips) else {
             return false;
         };
@@ -154,7 +154,8 @@ impl History {
             let chain = self.ledger(s);
             let rank = u64::from(reached[i]);
             // Retained rank, not numerical label order, survives a wrap.
-            chain.block_id(heights[i]) == Some(tips[i]) && chain.rank(heights[i]) == Some(rank)
+            chain.checkpoint_block_id(heights[i], replay) == Some(tips[i])
+                && chain.rank(heights[i]) == Some(rank)
         })
     }
 

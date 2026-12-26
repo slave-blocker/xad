@@ -127,6 +127,9 @@ impl Ledger {
 
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn settled_at(&self, h: u64) -> Option<&crate::zerosync::Checkpoint> {
+        if h != 0 && h == self.floor() {
+            return self.boundary()?.settled.as_deref();
+        }
         self.entry(h).and_then(|e| e.settled.as_deref())
     }
 
@@ -216,11 +219,47 @@ impl Ledger {
             .map(SignedMaster::parent)
     }
 
+    fn boundary(&self) -> Option<&Boundary> {
+        self.retained.as_deref().or_else(|| self.historical())
+    }
+
     pub(crate) fn floor(&self) -> u64 {
-        self.retained
-            .as_deref()
-            .or_else(|| self.historical())
-            .map_or(0, |b| b.height)
+        self.boundary().map_or(0, |b| b.height)
+    }
+
+    // Replay can use the authenticated parent at rank zero. Never put it in
+    // positions: the confirmation index has rows only for retained masters.
+    #[cfg(feature = "zerosync")]
+    pub(crate) fn checkpoint_block_id(&self, height: u64, replay: bool) -> Option<Hash> {
+        if (replay || self.replaying) && height != 0 && height == self.floor() {
+            // start_replay checked the seal. The first retained master
+            // preserves it after the ledger advances beyond that parent.
+            return Some(
+                self.entries
+                    .front()
+                    .map_or(self.tip, |e| e.block.master().parent()),
+            );
+        }
+        self.block_id(height)
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn checkpoint_position(&self, id: &Hash, replay: bool) -> Option<u64> {
+        self.position(id).or_else(|| {
+            let floor = self.floor();
+            (self.checkpoint_block_id(floor, replay) == Some(*id)).then_some(floor)
+        })
+    }
+
+    #[cfg(feature = "zerosync")]
+    pub(crate) fn checkpoint_time(&self, height: u64) -> Option<u64> {
+        if height == 0 {
+            return Some(0);
+        }
+        if height == self.floor() {
+            return self.boundary()?.history.last_timestamp();
+        }
+        self.master(height).map(SignedMaster::timestamp)
     }
 
     /// Position relative to the oldest independently validated parent.

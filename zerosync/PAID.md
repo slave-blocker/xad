@@ -201,9 +201,19 @@ strands can require a separate copy of the same receipt.
 The guest checks SHA-256d linkage, work and the committed view. Nodes still
 validate native ancestry, RandomX, signatures, payments and fees. A receipt
 cannot reconstruct the ledger. External replay of referenced proofs needs
-the other strands via `Replay::verify_against`. Cutoff boundaries retain
-a verified receipt. Restoring expired references requires independent
-local pins. The cutoff test
-uses a synthetic native height with a real receipt. A full production-length
-paid cutoff has not been run. A separate integer replay runs through two
-cutoffs and applies a 5,529,600-atom payment just after the first cut.
+the other strands via `Replay::verify_against`.
+
+At the first cut, the ticket for master 345,601 still names the seal at
+345,600. Replay checks that exact parent against the authenticated boundary
+and uses the settlement recorded there. The seal contributes zero new
+confirmations. A receipt ending at the seal uses its recorded timestamp.
+For older references outside the available history, independent replay
+still requires the missing history. Local snapshot restoration can use
+previously validated pins.
+
+The [replay regression](../src/ledger/replay.rs) uses a real genesis receipt,
+a signed first retained master, synthetic boundaries and simulated ticket
+work. It covers the first cut, a later cut and height rollover. A separate
+integer replay runs through two cuts and applies a 5,529,600-atom payment
+just after the first cut. A full production-length paid cutoff has not
+been run.

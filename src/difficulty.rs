@@ -74,6 +74,11 @@ fn median(values: &mut [u64]) -> u64 {
 }
 
 impl History {
+    #[cfg(feature = "zerosync")]
+    pub(crate) fn last_timestamp(&self) -> Option<u64> {
+        self.0.back().map(|sample| sample.timestamp)
+    }
+
     pub fn record(&mut self, sample: Sample) {
         if self.0.len() == WINDOW + LAG {
             self.0.pop_front();

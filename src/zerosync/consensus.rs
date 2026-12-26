@@ -80,6 +80,10 @@ impl History {
     }
 
     pub(crate) fn checkpoint_coverage(&self, tips: &Tips, proof: &Checkpoint) -> Result<u64> {
+        self.coverage_at(tips, proof, false)
+    }
+
+    fn coverage_at(&self, tips: &Tips, proof: &Checkpoint, replay: bool) -> Result<u64> {
         let labels = proof.heights().map(protocol::label);
         let mut heights = [0; STRANDS];
         let mut best: Option<&Checkpoint> = None;
@@ -87,8 +91,7 @@ impl History {
             let i = strand.index();
             let chain = self.ledger(strand);
             let h = chain
-                .position(&tips[i])
-                .or_else(|| (chain.block_id(0) == Some(tips[i])).then_some(0))
+                .checkpoint_position(&tips[i], replay)
                 .ok_or(Error("checkpoint ticket outside retained history"))?;
             heights[i] = h;
             if proof.checkpoints() != 1 {
@@ -106,11 +109,11 @@ impl History {
         }
 
         require(
-            self.closed_view(&heights, tips),
+            self.closed_view(&heights, tips, replay),
             "ticket omitted a dependency",
         )?;
         require(
-            proof.checkpoints() == 1 || proof.matches_history(self),
+            proof.checkpoints() == 1 || proof.matches_history(self, replay),
             "checkpoint outside ticket history",
         )?;
         require(
@@ -129,10 +132,11 @@ impl History {
         &self,
         master: &SignedMaster,
         proof: &Checkpoint,
+        replay: bool,
     ) -> Result<()> {
         let tips = Strand::all().map(|s| master.ticket_tip(s));
         require(
-            self.checkpoint_coverage(&tips, proof)? == master.checkpoint_coverage(),
+            self.coverage_at(&tips, proof, replay)? == master.checkpoint_coverage(),
             "wrong checkpoint coverage",
         )
     }
@@ -173,14 +177,51 @@ impl History {
         let expired = Strand::all().into_iter().any(|s| {
             let chain = self.ledger(s);
             chain.floor() != 0
-                && (chain.position(&master.ticket_tip(s)).is_none()
-                    || chain.position(&proof.tips()[s.index()]).is_none())
+                && (chain
+                    .checkpoint_position(&master.ticket_tip(s), true)
+                    .is_none()
+                    || (proof.checkpoints() != 1
+                        && chain
+                            .checkpoint_position(&proof.tips()[s.index()], true)
+                            .is_none()))
         });
         if expired && pinned {
             return Ok(());
         }
-        self.check_paid_master(master, proof)
+        self.check_paid_master(master, proof, true)
     }
+}
+
+#[test]
+fn paid_replay_checks_sealed_tip_time_anchor_and_settlement() -> Result<()> {
+    use crate::ledger::Ledger;
+    use crate::protocol::RETAIN;
+
+    // Exercise the history checks on a synthetic successor to the real
+    // genesis receipt. No synthetic statement is admitted to a node.
+    let mut history = History::new();
+    let strand = Strand::new(0)?;
+    let time = 1_800_000_000;
+    *history.ledger_mut(strand) = Ledger::test_paid_parent(RETAIN, time)?;
+    let tips = history.tips();
+    let mut proof = Checkpoint::verify(include_bytes!("../../tests/paid/next.packet"))?;
+    let view = &mut proof.state.last.view;
+    view.heights[0] = RETAIN;
+    view.tips[0] = tips[0];
+    view.anchors[0] = tips[0];
+    proof.state.last.header[68..76].copy_from_slice(&time.to_le_bytes());
+    assert_eq!(history.coverage_at(&tips, &proof, true)?, RETAIN);
+    proof.state.last.view.anchors[0][0] ^= 1;
+    assert!(history.coverage_at(&tips, &proof, true).is_err());
+    proof.state.last.view.anchors[0] = tips[0];
+    proof.state.last.header[4] ^= 1;
+    assert!(history.coverage_at(&tips, &proof, true).is_err());
+    proof.state.last.header[4] ^= 1;
+    for wrong in [time - 1, time + crate::difficulty::MAX_FUTURE + 1] {
+        proof.state.last.header[68..76].copy_from_slice(&wrong.to_le_bytes());
+        assert!(history.coverage_at(&tips, &proof, true).is_err());
+    }
+    Ok(())
 }
 
 #[test]

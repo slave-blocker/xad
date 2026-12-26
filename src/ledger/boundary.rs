@@ -285,6 +285,27 @@ fn boundary_authenticates_the_closing_reward_lock() -> Result<()> {
 }
 
 #[cfg(all(test, feature = "paid-checkpoints"))]
+impl Ledger {
+    // A real settled genesis receipt on a sparse strand with a known seal time.
+    pub(crate) fn test_paid_parent(height: u64, timestamp: u64) -> Result<Self> {
+        let first =
+            crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+        let strand = first.strand();
+        let parent = Self::test_parent_at_cut(strand, height, 0, BTreeMap::new())?;
+        let mut boundary = parent.pending.as_deref().unwrap().clone();
+        boundary.history.record(crate::difficulty::Sample {
+            timestamp,
+            difficulty: 1,
+            bytes: first.bytes().len(),
+        });
+        boundary.checkpoint = first.master().attachment.clone();
+        boundary.settled = boundary.checkpoint.clone();
+        let seal = boundary.seal();
+        Self::start_replay(strand, Some(boundary.into()), seal, RETAIN as usize)
+    }
+}
+
+#[cfg(all(test, feature = "paid-checkpoints"))]
 #[test]
 fn paid_boundary_commits_to_the_verified_watermark() -> Result<()> {
     // Synthetic native height, real recursive receipt. This exercises the

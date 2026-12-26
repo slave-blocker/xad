@@ -121,12 +121,13 @@ impl Checkpoint {
             return self.state.last.view == genesis().last.view;
         }
         let labels = self.heights().map(protocol::label);
-        node.history.matches_checkpoint(&labels, self.tips()) && self.matches_history(&node.history)
+        node.history.matches_checkpoint(&labels, self.tips())
+            && self.matches_history(&node.history, false)
     }
 
-    fn matches_history(&self, history: &crate::node::History) -> bool {
+    fn matches_history(&self, history: &crate::node::History, replay: bool) -> bool {
         let labels = self.heights().map(protocol::label);
-        if !history.closed_view(&labels, self.tips()) {
+        if !history.closed_view(&labels, self.tips(), replay) {
             return false;
         }
         let mut latest = 0;
@@ -135,16 +136,17 @@ impl Checkpoint {
             let chain = history.ledger(strand);
             let h = labels[i];
             let anchor = if h.is_multiple_of(protocol::PERIOD) {
-                chain.block_id(h)
+                chain.checkpoint_block_id(h, replay)
             } else {
                 chain.anchor_at(h)
             };
             if anchor != Some(self.anchors()[i]) {
                 return false;
             }
-            if let Some(master) = chain.master(h) {
-                latest = latest.max(master.timestamp());
-            }
+            let Some(time) = chain.checkpoint_time(h) else {
+                return false;
+            };
+            latest = latest.max(time);
         }
         // A previous checkpoint can have a slightly later time than
         // the current tips. Bound that skew by XAD's timestamp allowance.
