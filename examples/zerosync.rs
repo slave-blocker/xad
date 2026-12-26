@@ -135,6 +135,72 @@ fn timings() -> Result<()> {
     let verify = start.elapsed();
     ensure!(restored.zerosync().unwrap().is_current(&restored));
     println!("Native restore {restore:?}, separate receipt import {verify:?}");
+    #[cfg(feature = "paid-checkpoints")]
+    time_bootstrap(restored, &mut engine, now)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
+fn time_bootstrap(mut source: Node, engine: &mut RandomX, now: u64) -> Result<()> {
+    use std::time::Duration;
+    use xad::network::Network;
+    use xad::protocol::{STRANDS, Strand};
+    use xad::ticket::Candidate;
+    use xad::wallet::Wallet;
+
+    // Settle the saved successor, then mine one ordinary master on each
+    // remaining strand. Exclude all setup and mining from the measurement.
+    let miner = Wallet::new();
+    let payer = source.mining_checkpoint()?.paying_strand();
+    for count in 1..STRANDS {
+        let settle = count == 1;
+        let difficulties = source.difficulties()?;
+        let solution = loop {
+            let mut candidate = Candidate::new(source.tips(), &mut rand_core::OsRng);
+            if settle {
+                candidate.bind_checkpoint(&source)?;
+            }
+            if let Ok(solution) = candidate.attempt(0, &difficulties, engine)
+                && (!settle || solution.strand() == payer)
+                && source.ledger(solution.strand()).height() == 0
+            {
+                break solution;
+            }
+        };
+        let block = source.assemble(solution, now, &miner)?;
+        source.accept(block, engine, now)?;
+    }
+    ensure!(source.ledger(payer).audit_supply()?.prover_issued == 1);
+    ensure!(
+        Strand::all()
+            .into_iter()
+            .all(|s| source.ledger(s).height() == 1)
+    );
+    let mut network = Network::default();
+    network.add(0, source)?;
+    let mut samples = [Duration::ZERO; 5];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let local = (i + 1) as xad::relay::Peer;
+        network.add(local, Node::new())?;
+        network.connect(local, 0)?;
+        let start = Instant::now();
+        ensure!(network.synchronize_zerosync(local, engine, now)? == Some(0));
+        *sample = start.elapsed();
+        ensure!(network.node(local)?.tips() == network.node(0)?.tips());
+        ensure!(
+            network
+                .node(local)?
+                .ledger(payer)
+                .audit_supply()?
+                .prover_issued
+                == 1
+        );
+    }
+    samples.sort_unstable();
+    println!(
+        "5 fresh nodes, one peer, 8 masters, warm RandomX, median ZeroSync bootstrap {:?}",
+        samples[2]
+    );
     Ok(())
 }
 

@@ -18,6 +18,14 @@ pub(super) fn help() {
 }
 
 pub(super) fn status(node: &Node) {
+    #[cfg(feature = "paid-checkpoints")]
+    if let Some(settled) = node.settled_checkpoint() {
+        println!(
+            "Settled checkpoint {}   cumulative SHA-256d work 0x{}",
+            mining::hex(&settled.id()),
+            mining::hex(settled.chainwork()),
+        );
+    }
     if let Some(proof) = node.zerosync() {
         let position = if proof.is_current(node) {
             "current"
@@ -48,13 +56,17 @@ impl Console {
         match words {
             [] => (),
             ["sync"] => {
-                if let Some(peer) = self.network.heaviest_zerosync_peer(local)? {
-                    self.network.synchronize_all(
-                        local,
-                        peer,
-                        super::engine(&mut self.engine)?,
-                        super::now()?,
-                    )?;
+                #[cfg(feature = "paid-checkpoints")]
+                if self.network.node(local)?.retained_work()? == 0 {
+                    println!(
+                        "After a cut, sync trusts the strongest available settled SHA-256d history for discarded data and rechecks retained blocks."
+                    );
+                }
+                if let Some(peer) = self.network.synchronize_zerosync(
+                    local,
+                    super::engine(&mut self.engine)?,
+                    super::now()?,
+                )? {
                     println!("Checked peer {peer}");
                 } else {
                     println!("No preferred checkpoint offered");

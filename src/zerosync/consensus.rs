@@ -46,6 +46,16 @@ fn new_masters(previous: &[u64; STRANDS], current: &[u64; STRANDS]) -> Result<u6
 }
 
 impl Checkpoint {
+    /// Resolve logical heights only after checking the exact eight tips,
+    /// their period seals, dependency closure and timestamp on the replay.
+    pub(crate) fn bootstrap_heights(&self, history: &History) -> Result<[u64; STRANDS]> {
+        require(
+            self.checkpoints() > 1 && self.matches_history(history, true),
+            "checkpoint does not authenticate retained history",
+        )?;
+        Ok(self.heights().map(protocol::label))
+    }
+
     /// The ordinal, independent of the nonce, assigns exactly one paying
     /// strand. Competing claims for this ordinal must share a native fork.
     pub fn paying_strand(&self) -> Strand {
@@ -143,6 +153,11 @@ impl History {
 }
 
 impl Node {
+    /// The on-chain watermark, excluding locally preferred unpaid offers.
+    pub fn settled_checkpoint(&self) -> Option<&Checkpoint> {
+        self.history.watermark()
+    }
+
     /// New masters and one-time subsidy if the paying strand settles now.
     pub fn paid_terms(&self) -> Result<(u64, u64)> {
         self.checkpoint_terms(self.mining_checkpoint()?)
@@ -170,10 +185,10 @@ impl History {
         &self,
         master: &SignedMaster,
         proof: &Checkpoint,
-        pinned: bool,
+        authenticated: bool,
     ) -> Result<()> {
-        // A trusted snapshot commits to the complete tip vector. A receipt
-        // close to an old cut may name a parent that has since expired.
+        // Only a local pin or a master inside the authenticated prefix
+        // can cover a parent that has since expired.
         let expired = Strand::all().into_iter().any(|s| {
             let chain = self.ledger(s);
             chain.floor() != 0
@@ -185,7 +200,7 @@ impl History {
                             .checkpoint_position(&proof.tips()[s.index()], true)
                             .is_none()))
         });
-        if expired && pinned {
+        if expired && authenticated {
             return Ok(());
         }
         self.check_paid_master(master, proof, true)
@@ -211,8 +226,10 @@ fn paid_replay_checks_sealed_tip_time_anchor_and_settlement() -> Result<()> {
     view.anchors[0] = tips[0];
     proof.state.last.header[68..76].copy_from_slice(&time.to_le_bytes());
     assert_eq!(history.coverage_at(&tips, &proof, true)?, RETAIN);
+    assert_eq!(proof.bootstrap_heights(&history)?, history.heights());
     proof.state.last.view.anchors[0][0] ^= 1;
     assert!(history.coverage_at(&tips, &proof, true).is_err());
+    assert!(proof.bootstrap_heights(&history).is_err());
     proof.state.last.view.anchors[0] = tips[0];
     proof.state.last.header[4] ^= 1;
     assert!(history.coverage_at(&tips, &proof, true).is_err());
@@ -220,6 +237,62 @@ fn paid_replay_checks_sealed_tip_time_anchor_and_settlement() -> Result<()> {
     for wrong in [time - 1, time + crate::difficulty::MAX_FUTURE + 1] {
         proof.state.last.header[68..76].copy_from_slice(&wrong.to_le_bytes());
         assert!(history.coverage_at(&tips, &proof, true).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn paid_bootstrap_binds_the_replayed_prefix_and_requires_a_later_settlement() -> Result<()> {
+    use crate::ledger::Ledger;
+    use crate::protocol::{HISTORY_LIMIT, MAX_HEIGHT, RETAIN};
+    use crate::ticket::{VerifyWork, test_solution_for};
+    use crate::wallet::Wallet;
+
+    struct Work(Strand);
+    impl VerifyWork for Work {
+        fn digest(&mut self, _: Option<crate::Hash>, _: &[u8]) -> crate::Hash {
+            let mut digest = [0; 32];
+            digest[31] = self.0.index() as u8;
+            digest
+        }
+    }
+
+    // Exercise the post-replay checks with sparse periods and simulated
+    // ticket work. The altered guest view exists only inside this test.
+    let miner = Wallet::new();
+    let strand = Strand::new(0)?;
+    let ledgers = |node: &Node| Strand::all().map(|s| node.ledger(s).clone());
+    for floor in [RETAIN, HISTORY_LIMIT, MAX_HEIGHT] {
+        let mut node = Node::new();
+        *node.history.ledger_mut(strand) = Ledger::test_paid_parent(floor, 100)?;
+        let seal = node.tips()[0];
+        let first = node.assemble(test_solution_for(node.tips(), strand), 120, &miner)?;
+        node.accept_with(first, &mut Work(strand), 120)?;
+
+        let mut proof = Checkpoint::verify(include_bytes!("../../tests/paid/next.packet"))?;
+        proof.state.last.view.heights[0] = floor + 1;
+        proof.state.last.view.tips[0] = node.tips()[0];
+        proof.state.last.view.anchors[0] = seal;
+        proof.state.last.header[68..76].copy_from_slice(&120u64.to_le_bytes());
+        assert_eq!(
+            proof.bootstrap_heights(&node.history)?,
+            node.history.heights()
+        );
+        assert!(History::from_checkpoint(ledgers(&node), &proof).is_err());
+
+        let payer = proof.paying_strand();
+        node.checkpoint = Some(proof.clone());
+        let mut solution = test_solution_for(node.tips(), payer);
+        solution.candidate.bind_checkpoint(&node)?;
+        let settlement = node.assemble(solution, 130, &miner)?;
+        assert_eq!(settlement.master().prover_reward(), floor + 1);
+        node.accept_with(settlement, &mut Work(payer), 130)?;
+        let checked = History::from_checkpoint(ledgers(&node), &proof)?;
+        assert_eq!(checked.tips(), node.tips());
+        assert!(checked.locked_above(strand, floor));
+        assert!(!checked.locked_above(payer, 0));
+        proof.state.last.view.anchors[0][0] ^= 1;
+        assert!(History::from_checkpoint(ledgers(&node), &proof).is_err());
     }
     Ok(())
 }

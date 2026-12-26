@@ -39,7 +39,7 @@ impl History {
         }
     }
 
-    pub fn from_ledgers(ledgers: [Ledger; STRANDS], pins: Option<(Heights, Hash)>) -> Result<Self> {
+    fn indexed(ledgers: [Ledger; STRANDS]) -> Result<Self> {
         require(
             ledgers
                 .iter()
@@ -54,6 +54,11 @@ impl History {
             older: Arc::default(),
         };
         history.index = ConfirmationIndex::build(&history)?;
+        Ok(history)
+    }
+
+    pub fn from_ledgers(ledgers: [Ledger; STRANDS], pins: Option<(Heights, Hash)>) -> Result<Self> {
+        let mut history = Self::indexed(ledgers)?;
         if let Some((floors, digest)) = pins {
             history.floors = floors;
             history.refresh_older();
@@ -73,31 +78,82 @@ impl History {
                 "missing side confirmation pins",
             )?;
         }
-        history.work()?;
-        for chain in &history.chains {
-            for master in chain.masters() {
-                require(history.ready(master), "unknown ticket side reference")?;
+        history.validate_links([if pins.is_some() { usize::MAX } else { 0 }; STRANDS])?;
+        Ok(history)
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn from_checkpoint(
+        ledgers: [Ledger; STRANDS],
+        proof: &crate::zerosync::Checkpoint,
+    ) -> Result<Self> {
+        let mut history = Self::indexed(ledgers)?;
+        let heights = proof.bootstrap_heights(&history)?;
+        let mut covered = [0; STRANDS];
+        for s in Strand::all() {
+            let i = s.index();
+            covered[i] = history
+                .ledger(s)
+                .rank(heights[i])
+                .ok_or(Error("checkpoint outside retained history"))?
+                as usize;
+        }
+        let payer = proof.paying_strand();
+        require(
+            history
+                .watermark()
+                .is_some_and(|p| p.id() == proof.id() && p.chainwork() == proof.chainwork())
+                && history
+                    .ledger(payer)
+                    .masters()
+                    .skip(covered[payer.index()])
+                    .any(|m| m.checkpoint_id() == proof.id() && m.prover_reward() > 0),
+            "missing checkpoint settlement after covered tips",
+        )?;
+        if history.chains.iter().any(|c| c.floor() != 0) {
+            // Discarded tickets can lock dependencies on other strands.
+            // Pin the authenticated prefixes locally, never a peer's floors.
+            history.floors = std::array::from_fn(|i| if covered[i] > 0 { heights[i] } else { 0 });
+            history.collect_older(covered);
+            require(
+                Strand::all()
+                    .into_iter()
+                    .all(|s| history.older[s.index()].is_empty() || history.ledger(s).floor() != 0),
+                "unknown side reference on uncut strand",
+            )?;
+            history.validate_links(covered)?;
+        } else {
+            history.validate_links([0; STRANDS])?;
+        }
+        Ok(history)
+    }
+
+    fn validate_links(&mut self, authenticated: [usize; STRANDS]) -> Result<()> {
+        self.work()?;
+        for chain in &self.chains {
+            for (index, master) in chain.masters().enumerate() {
+                let covered = index < authenticated[chain.strand().index()];
+                require(self.ready(master), "unknown ticket side reference")?;
                 #[cfg(feature = "paid-checkpoints")]
                 if master.checkpoint_id() != [0; 32] {
                     let proof = chain
                         .checkpoint_at(master.height())
                         .ok_or(Error("missing checkpoint"))?;
-                    history.check_restored_checkpoint(master, proof, pins.is_some())?;
+                    self.check_restored_checkpoint(master, proof, covered)?;
                 }
-                if let Err(error) = history.check_spend_ages(master) {
-                    // The separate, locally produced side digest also binds
-                    // past releases whose confirmations have been discarded.
+                if let Err(error) = self.check_spend_ages(master) {
+                    // Confirmations can expire before the spend they authorized.
                     if error != TOO_FEW_CONFIRMATIONS
-                        || pins.is_none()
-                        || !history.chains.iter().any(|c| c.needs_side_pins())
+                        || !covered
+                        || !self.chains.iter().any(|c| c.needs_side_pins())
                     {
                         return Err(error);
                     }
                 }
             }
         }
-        history.refresh_ages();
-        Ok(history)
+        self.refresh_ages();
+        Ok(())
     }
 
     pub fn ledger(&self, strand: Strand) -> &Ledger {
@@ -148,12 +204,20 @@ impl History {
         master.side_links().all(|(s, id)| self.knows(s, &id))
     }
 
-    // Derive only from previously verified links during a cut, or check
-    // against the separate local pin before allowing a snapshot to open.
+    // At a cut all retained links have already been checked.
     fn refresh_older(&mut self) {
+        self.collect_older([usize::MAX; STRANDS]);
+    }
+
+    fn collect_older(&mut self, authenticated: [usize; STRANDS]) {
         let mut older: [BTreeSet<Hash>; STRANDS] = Default::default();
         for chain in &self.chains {
-            for (s, id) in chain.masters().flat_map(SignedMaster::side_links) {
+            let count = authenticated[chain.strand().index()];
+            for (s, id) in chain
+                .masters()
+                .take(count)
+                .flat_map(SignedMaster::side_links)
+            {
                 let target = self.ledger(s);
                 if target.position(&id).is_none() && !target.recognizes_past(&id) {
                     older[s.index()].insert(id);

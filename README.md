@@ -352,29 +352,46 @@ one atom to the prover. Both nodes check the same payout.
 The default network uses version 3 receipts (`XADpkt03`). Each receipt
 records eight period seals. Difficulty adjusts every 16 checkpoints.
 A running node can carry its 320-bit SHA-256d work total through a cut,
-even as retained RandomX work falls. `zerosync sync` tries the peer
-offering the preferred verified receipt. An older compatible view can
-have a higher score.
-Only validated RandomX work counts toward [native fork choice](src/node/choice.rs).
+even as retained RandomX work falls.
+
+On an empty node, [`zerosync sync`](src/network/zerosync/bootstrap.rs)
+compares the settled receipts available from direct peers by verified
+cumulative SHA-256d work. The node replays all eight retained strands,
+matches the receipt's tips and period seals, and checks the paying master
+and subsequent blocks before installing the result. A pending proof
+cannot authorize a cut. Only validated RandomX work counts toward
+[native fork choice](src/node/choice.rs).
 
 **Checkpoint and backup serve different purposes.** A receipt cannot
 restore balances, reconstruct discarded masters or verify their RandomX
 tickets. Use `save NAME` to store the native snapshot and validation pins.
-After a cut, a new node still needs an independently known boundary to
-authenticate its replay.
+After a cut, [ZeroSync bootstrap](zerosync/PAID.md#fresh-node-bootstrap)
+assumes the strongest available settled checkpoint represents honest
+history. A node isolated from honest peers cannot establish that from the
+receipt alone. Ordinary `sync ID` still requires a known boundary.
 
 ### How long does it take?
 
-On two CPU threads the [paid checkpoint example](zerosync/PAID.md#timing-and-limits)
-took about **203 seconds** for the nonce search and recursive proof
-covering one new master. A separate run captured the eight tips in
-**354 µs** (median of 101 runs) and imported the **280,460-byte**
-receipt in **34 ms**. Proving is manual. Masters mined during proving
-wait for the next checkpoint.
+**Median sync time was 2.25 seconds for eight masters, one per strand.**
+Five fresh nodes each used one local peer and a warm RandomX engine. The receipt
+covered the first master on strand 0. Strand 1 paid the prover one atom,
+then the remaining six strands each added one master.
 
-Run `./zerosync/run.sh timings` to measure tip capture, snapshot encoding,
-restore and receipt import separately. The [older 15-master measurement](zerosync/README.md#measured-example)
-uses version 2. Neither example measures a 32-month restore.
+The [version 3 benchmark](examples/zerosync.rs) also timed the one-master
+history before the successor settled. Its snapshot used 285,787 bytes plus 512 bytes
+for the validation pins.
+
+| One-master operation | Time | Sample |
+|---|---:|---|
+| Capture all eight tips for proving | 354 µs | Median of 101 runs |
+| Encode the native snapshot in RAM | 8.63 ms | Median of 101 runs |
+| Restore and validate the snapshot | 283 ms | Single run |
+| Import and verify the successor receipt | 33.3 ms | Single run |
+
+Run `./zerosync/run.sh timings` to repeat these measurements.
+The timers exclude mining and [proof generation](zerosync/PAID.md#timing-and-limits).
+This short history measures startup before the first cut. A post-cut
+node still has to replay every retained master and its slaves.
 
 ### Who gets paid for a proof?
 
@@ -514,10 +531,10 @@ and can include rounding residue.
 
 **Can a brand-new node check everything from that number?** It can
 reconstruct the public balance and check how much prior backing the
-imports required. To authenticate the opening balance it still needs
-an independently validated parent. At the first cut that's the sealed
-ID of master 345,600. Getting a history and its opening ID from the same
-peer only shows that they agree.
+imports required. The opening balance depends on the sealed parent,
+master 345,600 at the first cut. A known parent ID can authenticate it
+directly. A fresh node can also use [ZeroSync bootstrap](zerosync/PAID.md#fresh-node-bootstrap)
+under the assumption that the strongest available settlement is honest.
 
 [Integer pool rules](src/ledger/pools.rs) · [Derivation, bounded numbering and replay tests](src/ledger/LIVE_SUPPLY.md)
 
@@ -616,7 +633,7 @@ receipt stays backed throughout the whole system, even if all cryptographic
 assumptions fail together, remains an open problem.
 
 <details>
-<summary>🔎 Optional detached checks and historical measurements</summary>
+<summary>🔎 Optional detached checks</summary>
 
 `pay` always includes the mandatory proof. For supported payments, an
 extra [detached proof](src/transaction/fail_stop/FUNDING.md) is available.
@@ -635,27 +652,8 @@ replace Bob's wallet name. `funding miner` advertises verification.
 carrying the extra proof can see the opt-in. The setting leaves block
 validation unchanged.
 
-### Optional proof benchmarks
-
-The [historical benchmark](src/transaction/fail_stop/funding/benchmark.rs)
-measured **version 6** at `256ce04`, before mandatory embedded proofs,
-four-place amounts and sender work. Keep the two byte columns separate.
-For v10 relay estimates use the actual serialized transaction.
-
-| Input source | Inputs → outputs | Create proof | Verify proof | Detached bytes | Payment bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Bootstrap rewards | 1 → 1 | 0.298 s | 0.344 s | 8,512 | 3,456 |
-| Bootstrap rewards | 1 → 2 | 0.996 s | 1.064 s | 21,472 | 3,885 |
-| Bootstrap rewards | 2 → 2 | 2.940 s | 3.357 s | 55,840 | 5,902 |
-| Private receipts | 1 → 1 | 1.447 s | 1.626 s | 27,856 | 3,458–3,459 |
-| Private receipts | 1 → 2 | 3.702 s | 4.083 s | 66,736 | 3,886–3,891 |
-| Private receipts | 2 → 2 | 5.118 s | 5.762 s | 94,528 | 5,908–5,911 |
-
-One thread on the creator's Intel Xeon E3-1270 v3 @ 3.50 GHz, x86-64
-Linux, Rust 1.88.0, release build. Times are medians of five runs after
-one warm-up, for the detached proof alone. The tests used heights 61
-and 71 on strand 0, with zero fees for a single output and one atom for
-two outputs. Version 10 requires a positive fee in both cases.
+For relay size estimates, measure the serialized payment and its
+optional detached proof separately.
 
 </details>
 

@@ -35,7 +35,8 @@ r0vm. For a manual session use `./zerosync/run.sh shell`, create a
 wallet with `wallet new NAME`, then run `zerosync prove NAME` to start
 the checkpoint chain. The first receipt covers genesis even if mining has
 already started. After settlement, the same command proves the latest
-eight tips. `zerosync` displays the new coverage, paying strand and
+eight tips. `zerosync` shows the settled checkpoint and its cumulative
+work separately from the preferred offer, its paying strand and the
 claimable amount. Proving is manual. Receiving a packet never starts a prover.
 
 ## From proof to payment
@@ -160,6 +161,42 @@ Disconnecting clears the link. A forwarder can earn relay credit without
 being the prover. Only the address committed by the proof receives the
 prover payment. Peer scores never enter block validation or fork choice.
 
+## Fresh node bootstrap
+
+Use `zerosync sync` on an empty node in the isolated development network.
+The [receiver](../src/network/zerosync/bootstrap.rs) independently verifies
+the receipt packets offered as settled by its direct peers. It ranks
+non-genesis settlements by 320-bit cumulative SHA-256d work and breaks
+ties by smaller checkpoint ID. A pending receipt can earn a future
+payment but cannot anchor discarded history.
+
+For the same winning receipt, observed checkpoint service and public
+mempool similarity order the sources. The receiver can fetch missing
+slaves from any connected peer. If every source for that receipt fails,
+the node stays empty. It never silently downgrades to a weaker receipt.
+Without an advanced settlement, ordinary replay from genesis remains
+available when the whole history is present.
+
+The node decodes each opening boundary, checks its witnesses and replays
+every retained master with its slaves, including RandomX and signatures.
+The signed parent links and recomputed period seals connect each opening
+boundary to the exact tip in the receipt. The eight tips must form a
+dependency-closed view with a compatible timestamp. A later master on
+the assigned strand must settle that receipt with the correct reward.
+The node checks the remaining blocks before installing any strand.
+If a covered tip predates its strand's opening boundary, bootstrap needs
+a newer settlement or a locally pinned snapshot. Ordinary mining can
+continue during that gap.
+
+**Trust after a cut.** The strongest available settled history is assumed
+honest for the discarded portion. The receipt cannot prove discarded
+RandomX tickets or establish that a stronger history is unavailable
+elsewhere. Only the covered prefixes can rely on expired side references
+and confirmation evidence. The node locally pins those prefixes after a
+cut, which can prevent a reorg below the checkpoint. It copies no peer
+validation pins. Initialized nodes keep native fork choice and ordinary
+`sync ID` still requires a known common ancestor.
+
 ## Timing and limits
 
 These two-thread CPU measurements use the same guest. Both successors
@@ -173,11 +210,18 @@ steady-state average.
 | One new master | 1.28 s | 201.96 s | 280,460 |
 | Two new masters | 0.08 s | 204.65 s | 280,462 |
 
-In a separate `./zerosync/run.sh timings` run with one master and a
-settled genesis receipt, median capture of the eight tips took 354 µs
-and snapshot encoding took 8.63 ms over 101 runs. A single restore
-took 286 ms and importing the successor took 34 ms. These timings
-exclude generation of the new proof.
+The [version 3 benchmark](../examples/zerosync.rs) runs with
+`./zerosync/run.sh timings`. With one master and a settled genesis receipt,
+median capture of the eight tips took 354 µs and snapshot encoding took
+8.63 ms over 101 runs. A single restore took 283 ms and importing the
+successor took 33.3 ms.
+
+The second stage settles that successor on strand 1 and mines six more
+masters, leaving one master per strand. Five fresh receivers each connected
+to one local source. Median bootstrap took **2.254 s** with a warm RandomX
+engine, including receipt verification and replay through all eight tips.
+The benchmark checks the tips and prover issuance after each run. It
+excludes setup, mining and proof generation. No cutoff occurs in this run.
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
 The target can change every 16 checkpoints. A span below 2,250 seconds
@@ -211,6 +255,11 @@ For older references outside the available history, independent replay
 still requires the missing history. Local snapshot restoration can use
 previously validated pins.
 
+The [network test](../tests/paid_checkpoint.rs) uses real receipts and
+RandomX on a short history. It checks pending versus settled offers,
+rejection of a future-dated tail and retry with another source. The
+[bootstrap checks](../src/zerosync/consensus.rs) use a synthetic receipt
+view over sparse periods to exercise the first cut, later cut and rollover.
 The [replay regression](../src/ledger/replay.rs) uses a real genesis receipt,
 a signed first retained master, synthetic boundaries and simulated ticket
 work. It covers the first cut, a later cut and height rollover. A separate

@@ -10,7 +10,7 @@ from the repository root.
 | Command | Default network (version 3) |
 |---|---|
 | `./zerosync/run.sh demo` | Check two saved receipts and the separate miner and prover payments on two nodes. |
-| `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore and receipt import. |
+| `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore, receipt import and eight-strand bootstrap. |
 | `./zerosync/run.sh test` | Check settlements, wallet accounting, replay and reorgs. |
 | `./zerosync/run.sh shell` | Open the CPU prover console. Use `zerosync prove WALLET` with an open wallet. |
 | `./zerosync/run.sh prove-demo` | Generate a genesis receipt and a paid successor with disposable wallets. |
@@ -21,6 +21,11 @@ The default Cargo feature `paid-checkpoints` includes the verifier.
 Proof generation requires `zerosync-prover` and the matching guest.
 The previous `paid-*` commands still work. Start a fresh chain when
 switching from version 2. Genesis IDs, masters and receipts differ.
+
+On an empty version 3 node, connect peers and run `zerosync sync` for
+[checkpoint bootstrap](PAID.md#fresh-node-bootstrap). This relies on
+the strongest available settled SHA-256d history for discarded data.
+Keep the retained slave bodies available on at least one linked node.
 
 ## Run it
 

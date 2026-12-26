@@ -181,6 +181,36 @@ impl Replay {
 }
 
 impl Ledger {
+    /// Build an untrusted candidate from wire data. Only the eight-strand
+    /// checkpoint check can authenticate its opening seal and side links.
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn stage_retained(
+        &self,
+        window: u64,
+        mut fetch: impl FnMut(&SignedMaster) -> Result<Block>,
+        engine: &mut impl VerifyWork,
+        now: u64,
+    ) -> Result<Self> {
+        let boundary = self
+            .retained
+            .as_deref()
+            .map(|b| Boundary::from_bytes(&b.bytes()).map(Arc::new))
+            .transpose()?;
+        let parent = self
+            .masters()
+            .next()
+            .map_or_else(|| Self::genesis(self.strand), SignedMaster::parent);
+        let mut staged = Self::start_replay(self.strand, boundary, parent, self.entries.len())?;
+        staged.set_slave_window(window)?;
+        for master in self.masters() {
+            staged.append_confirmed(fetch(master)?, engine, now)?;
+        }
+        staged.finish_branch(self.height())?;
+        require(staged.tip() == self.tip(), "bootstrap tip mismatch")?;
+        staged.check_supply()?;
+        Ok(staged)
+    }
+
     pub(super) fn start_replay(
         strand: Strand,
         boundary: Option<Arc<Boundary>>,

@@ -133,6 +133,84 @@ fn the_proof_binds_the_payee_and_the_ticket_binds_its_checkpoint() -> Result<()>
 }
 
 #[test]
+fn fresh_zerosync_requires_settlement_and_checks_the_native_tail_atomically() -> Result<()> {
+    let mut rx = RandomX::new()?;
+    let mut net = Network::default();
+    let miner = Wallet::new();
+    let mut pending = Node::new();
+    pending.accept(Block::from_bytes(FIRST)?, &mut rx, NOW)?;
+    pending.accept(Block::from_bytes(SECOND)?, &mut rx, NOW + 120)?;
+    assert!(pending.import_zerosync(WIDER)?);
+    assert_eq!(pending.settled_checkpoint().unwrap().checkpoints(), 1);
+    net.add(1, pending)?;
+
+    let mut settled = Node::new();
+    let first = Block::from_bytes(FIRST)?;
+    let strand = first.strand();
+    settled.accept(first, &mut rx, NOW)?;
+    assert!(settled.import_zerosync(NEXT)?);
+    let proof = Checkpoint::verify(NEXT)?;
+    let payer = proof.paying_strand();
+    let payment = mine_on(
+        &settled,
+        &mut rx,
+        NOW + 120,
+        &miner,
+        Some(payer.index()),
+        true,
+    )?;
+    settled.accept(payment.clone(), &mut rx, NOW + 120)?;
+    let later = NOW + 7_500;
+    let tail = mine_on(&settled, &mut rx, later, &miner, Some(2), false)?;
+    settled.accept(tail, &mut rx, later)?;
+    net.add(2, settled)?;
+
+    let mut fresh = Node::new();
+    fresh.set_slave_window(strand, 0)?;
+    let genesis = fresh.tips();
+    net.add(0, fresh)?;
+    net.connect(0, 1)?;
+    net.connect(0, 2)?;
+    // The wider pending offer wins ordinary relay ranking, but cannot
+    // supersede a settled anchor even when that source fails replay.
+    assert_eq!(net.heaviest_zerosync_peer(0)?, Some(1));
+    assert_eq!(
+        net.synchronize_zerosync(0, &mut rx, NOW),
+        Err(Error("block too far in future"))
+    );
+    assert_eq!(net.node(0)?.tips(), genesis);
+    assert!(net.node(0)?.zerosync().is_none());
+    assert_eq!(net.checkpoint_service(0, 2), (0, 0));
+
+    assert_eq!(net.synchronize_zerosync(0, &mut rx, later)?, Some(2));
+    let local = net.node(0)?;
+    assert_eq!(local.tips(), net.node(2)?.tips());
+    assert_eq!(local.retained_work()?, net.node(2)?.retained_work()?);
+    assert_eq!(local.ledger(strand).slave_window(), 0);
+    assert_eq!(local.ledger(payer).audit_supply()?.issued, 264001);
+    assert_eq!(local.mining_checkpoint()?.id(), proof.id());
+    assert_eq!(net.checkpoint_service(0, 2), (1, 0));
+    assert_eq!(net.synchronize_zerosync(0, &mut rx, later)?, None);
+
+    // At the earlier local time another supplier can still provide the
+    // same settlement without the future-dated tail.
+    let mut alternate = Node::new();
+    alternate.accept(Block::from_bytes(FIRST)?, &mut rx, NOW)?;
+    alternate.accept(payment, &mut rx, NOW + 120)?;
+    net.add(3, alternate)?;
+    net.add(4, Node::new())?;
+    net.connect(4, 2)?;
+    net.connect(4, 3)?;
+    assert_eq!(net.synchronize_zerosync(4, &mut rx, NOW)?, Some(3));
+    assert_eq!(net.node(4)?.tips(), net.node(3)?.tips());
+    assert_eq!(net.checkpoint_service(4, 2), (0, 0));
+    assert_eq!(net.checkpoint_service(4, 3), (1, 0));
+    assert!(net.synchronize_all(4, 2, &mut rx, later)?);
+    assert_eq!(net.node(4)?.tips(), net.node(2)?.tips());
+    Ok(())
+}
+
+#[test]
 fn only_checked_advances_earn_relay_credit() -> Result<()> {
     let mut rx = RandomX::new()?;
     let mut net = Network::default();

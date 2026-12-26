@@ -1,6 +1,9 @@
 //! Direct links carry the same bounded packet as an offline import.
+#[cfg(feature = "paid-checkpoints")]
+mod bootstrap;
 use super::Network;
 use crate::relay::Peer;
+use crate::ticket::RandomX;
 use crate::zerosync::Checkpoint;
 use crate::{Result, require};
 use std::collections::{BTreeSet, VecDeque};
@@ -18,6 +21,26 @@ pub(super) struct Deliveries {
 const IDLE_MS: u64 = 3_600_000;
 
 impl Network {
+    /// An empty paid node can use the strongest settled receipt to anchor
+    /// discarded history. Initialized nodes always use native fork choice.
+    pub fn synchronize_zerosync(
+        &mut self,
+        local: Peer,
+        engine: &mut RandomX,
+        now: u64,
+    ) -> Result<Option<Peer>> {
+        self.node(local)?.ensure_running()?;
+        #[cfg(feature = "paid-checkpoints")]
+        if let Some(peer) = self.bootstrap(local, engine, now)? {
+            return Ok(Some(peer));
+        }
+        let Some(peer) = self.heaviest_zerosync_peer(local)? else {
+            return Ok(None);
+        };
+        self.synchronize_all(local, peer, engine, now)?;
+        Ok(Some(peer))
+    }
+
     pub(super) fn record_delivery(&mut self, local: Peer, remote: Peer, work: [u8; 40]) {
         let entry = self.deliveries.entry((local, remote)).or_default();
         if entry.best.is_some_and(|old| old >= work) {
