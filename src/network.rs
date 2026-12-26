@@ -401,7 +401,9 @@ impl Network {
         // A receipt can arrive after the last block. Its absence or
         // rejection never changes native admission or the sync result.
         #[cfg(feature = "zerosync")]
-        let _ = self.fetch_zerosync(local, remote);
+        if self.fetch_zerosync(local, remote) == Ok(true) {
+            let _ = self.relay_zerosync(local);
+        }
         Ok(changed)
     }
 

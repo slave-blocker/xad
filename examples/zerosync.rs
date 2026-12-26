@@ -101,6 +101,12 @@ fn main() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no checked receipt"))?;
     ensure!(proof.is_current(receiver));
     ensure!(proof.checkpoints() == 2);
+    let work = u64::from_be_bytes(proof.chainwork()[32..].try_into()?);
+    ensure!(proof.chainwork()[..32] == [0; 32] && work == 2 << 20);
+    println!(
+        "SHA-256d work {work}, next difficulty {} bits",
+        proof.next_difficulty_bits()
+    );
     ensure!(receiver.tips() == network.node(1)?.tips());
     ensure!(receiver.retained_work()? == 15);
     println!(

@@ -143,10 +143,8 @@ impl History {
             let i = s.index();
             let chain = self.ledger(s);
             let rank = u64::from(reached[i]);
-            // Version one journals have monotone coordinates. Start a new
-            // sequence when any strand wraps its bounded height labels.
-            heights[i] <= chain.height()
-                && chain.block_id(heights[i]) == Some(tips[i])
+            // Retained rank, not numerical label order, survives a wrap.
+            chain.block_id(heights[i]) == Some(tips[i])
                 && chain.rank(heights[i]) == Some(rank)
                 && rank >= self.locked_rank(s)
         })

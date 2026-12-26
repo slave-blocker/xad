@@ -6,6 +6,7 @@ use xad::{Error, Result};
 pub(super) fn help() {
     println!(
         "  zerosync                           Show the verified eight-strand checkpoint
+  zerosync sync                      Sync from the peer with the most verified SHA-256d work
   zerosync fetch ID                  Check a linked peer's receipt against local history
   zerosync export NAME | zerosync import NAME
                                      Save or check a .xad-expiry/zerosync/NAME.packet"
@@ -19,8 +20,14 @@ pub(super) fn status(node: &Node) {
         let position = if proof.is_current(node) {
             "current"
         } else {
-            "retained prefix"
+            "earlier checkpoint"
         };
+        println!(
+            "SHA-256d work 0x{}   bits {}   next {}",
+            mining::hex(proof.chainwork()),
+            proof.difficulty_bits(),
+            proof.next_difficulty_bits()
+        );
         println!(
             "ZeroSync verified ({position})   checkpoints {}   heights {:?}   {} bytes",
             proof.checkpoints(),
@@ -35,17 +42,31 @@ pub(super) fn status(node: &Node) {
 impl Console {
     pub(super) fn zerosync(&mut self, words: &[&str]) -> Result<()> {
         let local = self.selected;
+        let before = self.network.node(local)?.zerosync().map(|p| p.id());
         match words {
             [] => (),
+            ["sync"] => {
+                if let Some(peer) = self.network.heaviest_zerosync_peer(local)? {
+                    self.network.synchronize_all(
+                        local,
+                        peer,
+                        super::engine(&mut self.engine)?,
+                        super::now()?,
+                    )?;
+                    println!("Checked peer {peer}");
+                } else {
+                    println!("No preferred checkpoint offered");
+                }
+            }
             ["fetch", id] => {
                 if !self.network.fetch_zerosync(local, amount(id)?)? {
-                    println!("No newer receipt offered");
+                    println!("No preferred checkpoint offered");
                 }
             }
             ["import", name] => {
                 let wire = files::import_checkpoint(name)?;
                 if !self.network.node_mut(local)?.import_zerosync(&wire)? {
-                    println!("Verified receipt does not advance this view");
+                    println!("Kept the preferred checkpoint");
                 }
             }
             ["export", name] => {
@@ -62,6 +83,11 @@ impl Console {
             #[cfg(not(feature = "zerosync-prover"))]
             ["prove"] => return Err(Error("start the CPU prover with ./zerosync/run.sh shell")),
             _ => return Err(Error("invalid zerosync command, type help")),
+        }
+        if !matches!(words, ["sync"])
+            && before != self.network.node(local)?.zerosync().map(|p| p.id())
+        {
+            self.network.relay_zerosync(local)?;
         }
         let node = self.network.node(local)?;
         status(node);

@@ -6,21 +6,23 @@
 mod protocol;
 #[cfg(feature = "zerosync-prover")]
 mod prover;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "zerosync-prover")]
 pub use prover::{ProvingReport, ProvingRequest};
 
 use crate::codec::{Decode, Reader};
 use crate::node::Node;
-use crate::protocol::{GENESIS_BLOCKS, STRANDS};
+use crate::protocol::{GENESIS_BLOCKS, STRANDS, Strand};
 use crate::{Error, Hash, Result, require};
 use bincode::Options;
 use protocol::{JOURNAL_LEN, State};
 use risc0_zkvm::{Digest, InnerReceipt, Receipt, ReceiptClaim, SuccinctReceipt, digest};
 
-const MAGIC: &[u8; 8] = b"XADpkt01";
+const MAGIC: &[u8; 8] = b"XADpkt02";
 const ENVELOPE: usize = 16;
 pub const MAX_PACKET_BYTES: usize = ENVELOPE + (1 << 20);
-const IMAGE: Digest = digest!("d78ef523b5fba00f9a840c4b940d901c7225520b5ee7ff07bf53aba9e329c470");
+const IMAGE: Digest = digest!("bfb835a32558307f3a1f5ac341cccee124b9a1cc10b739955beff5a9c8702360");
 const _: () =
     assert!(STRANDS == protocol::STRANDS && crate::protocol::MAX_HEIGHT == protocol::MAX_HEIGHT);
 
@@ -29,10 +31,12 @@ fn genesis() -> State {
 }
 
 /// A fully verified checkpoint packet. The sender's bytes are never
-/// interpreted as an XAD snapshot, a balance, or a cumulative work score.
+/// interpreted as a native snapshot or credited towards RandomX work.
 pub struct Checkpoint {
     state: State,
     wire: Box<[u8]>,
+    // Only the local node can mark a previously checked tip as discarded.
+    discarded: [bool; STRANDS],
 }
 
 impl Checkpoint {
@@ -43,6 +47,7 @@ impl Checkpoint {
         Ok(Self {
             state,
             wire: wire.into(),
+            discarded: [false; STRANDS],
         })
     }
 
@@ -66,23 +71,60 @@ impl Checkpoint {
         &self.state.last.view.tips
     }
 
+    pub fn anchors(&self) -> &[Hash; STRANDS] {
+        &self.state.last.view.anchors
+    }
+
+    /// Big-endian SHA-256d work. Never added to native RandomX work.
+    pub fn chainwork(&self) -> &[u8; 40] {
+        &self.state.work
+    }
+
+    pub fn difficulty_bits(&self) -> u32 {
+        self.state.last.bits()
+    }
+
+    pub fn next_difficulty_bits(&self) -> u32 {
+        self.state.next_bits()
+    }
+
     pub fn is_current(&self, node: &Node) -> bool {
-        self.tips() == &node.tips() && self.heights() == &node.history.heights()
+        self.tips() == &node.tips() && self.heights().map(protocol::label) == node.history.heights()
     }
 
     fn retained_by(&self, node: &Node) -> bool {
-        node.history.matches_checkpoint(self.heights(), self.tips())
+        let labels = self.heights().map(protocol::label);
+        if !node.history.matches_checkpoint(&labels, self.tips()) {
+            return false;
+        }
+        let mut latest = 0;
+        for strand in Strand::all() {
+            let i = strand.index();
+            let chain = node.ledger(strand);
+            let h = labels[i];
+            let anchor = if h.is_multiple_of(protocol::PERIOD) {
+                chain.block_id(h)
+            } else {
+                chain.anchor_at(h)
+            };
+            if anchor != Some(self.anchors()[i]) {
+                return false;
+            }
+            if let Some(master) = chain.master(h) {
+                latest = latest.max(master.timestamp());
+            }
+        }
+        // A previous checkpoint can have a slightly later time than
+        // the current tips. Bound that skew by XAD's timestamp allowance.
+        (latest..=latest.saturating_add(crate::difficulty::MAX_FUTURE))
+            .contains(&self.state.last.timestamp())
     }
 
-    /// An announcement can be skipped on positions alone. Admission also
-    /// requires the proof, exact IDs and dependencies in local history.
-    pub(crate) fn advances(&self, prior: &Self) -> bool {
-        self.heights() != prior.heights()
-            && self
-                .heights()
-                .iter()
-                .zip(prior.heights())
-                .all(|(a, b)| a >= b)
+    // Work decides between compatible checkpoint chains. A deterministic
+    // tie break keeps peers from oscillating between equal-work headers.
+    pub(crate) fn preferred_to(&self, prior: &Self) -> bool {
+        self.chainwork() > prior.chainwork()
+            || (self.chainwork() == prior.chainwork() && self.id() < prior.id())
     }
 }
 
@@ -127,8 +169,7 @@ impl Node {
         self.checkpoint.as_ref()
     }
 
-    /// Verify before replacing anything. A duplicate, earlier or incomparable
-    /// view cannot evict the node's current evidence.
+    /// Compare work only after checking the proof and local chain.
     pub fn import_zerosync(&mut self, wire: &[u8]) -> Result<bool> {
         self.ensure_running()?;
         let next = Checkpoint::verify(wire)?;
@@ -136,7 +177,10 @@ impl Node {
             next.retained_by(self),
             "ZeroSync tips outside local history",
         )?;
-        if self.zerosync().is_some_and(|prior| !next.advances(prior)) {
+        if self
+            .zerosync()
+            .is_some_and(|prior| !next.preferred_to(prior))
+        {
             return Ok(false);
         }
         self.checkpoint = Some(next);
@@ -144,11 +188,24 @@ impl Node {
     }
 
     pub(crate) fn retain_zerosync(&mut self) {
-        if self
-            .zerosync()
-            .is_some_and(|proof| !proof.retained_by(self))
-        {
-            self.checkpoint = None;
+        let Some(mut proof) = self.checkpoint.take() else {
+            return;
+        };
+        // A cut makes a verified ancestor final. A competing branch
+        // displacing a still-live tip must instead invalidate the proof.
+        for strand in Strand::all() {
+            let i = strand.index();
+            let chain = self.ledger(strand);
+            let id = proof.tips()[i];
+            let height = protocol::label(proof.heights()[i]);
+            if proof.discarded[i] || chain.block_id(height) == Some(id) {
+                continue;
+            }
+            if !chain.recognizes_past(&id) {
+                return;
+            }
+            proof.discarded[i] = true;
         }
+        self.checkpoint = Some(proof);
     }
 }

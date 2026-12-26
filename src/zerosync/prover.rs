@@ -17,7 +17,7 @@ const _: () = assert!(super::protocol::MAX_BATCH >= 1);
 /// state, slave body or live node reference is needed while proving.
 pub struct ProvingRequest {
     view: View,
-    timestamp: u32,
+    timestamp: u64,
     previous: Option<Box<[u8]>>,
 }
 
@@ -32,11 +32,18 @@ pub struct ProvingReport {
 impl Node {
     pub fn zerosync_request(&self) -> crate::Result<ProvingRequest> {
         self.ensure_running()?;
-        let view = View {
+        let prior = self.zerosync();
+        let mut view = View {
             heights: self.history.heights(),
             tips: self.tips(),
+            anchors: Strand::all().map(|s| self.ledger(s).period_anchor()),
         };
-        let prior = self.zerosync();
+        if let Some(previous) = prior {
+            for (height, &old) in view.heights.iter_mut().zip(previous.heights()) {
+                *height = super::protocol::advance(old, *height)
+                    .ok_or(crate::Error("invalid ZeroSync height transition"))?;
+            }
+        }
         crate::require(
             prior.map_or([0; 8], |p| *p.heights()) != view.heights,
             "no new masters to checkpoint",
@@ -48,9 +55,7 @@ impl Node {
                 let tip = chain
                     .master(chain.height())
                     .ok_or(crate::Error("missing local tip"))?;
-                let seconds = u32::try_from(tip.timestamp())
-                    .map_err(|_| crate::Error("timestamp outside ZeroSync range"))?;
-                timestamp = timestamp.max(seconds);
+                timestamp = timestamp.max(tip.timestamp());
             }
         }
         Ok(ProvingRequest {
@@ -61,11 +66,12 @@ impl Node {
     }
 }
 
-fn mine(base: &State, view: View, timestamp: u32) -> Result<Record> {
+fn mine(base: &State, view: View, timestamp: u64) -> Result<Record> {
     let mut header = base.template(&view, timestamp)?;
-    for nonce in 0..(64u32 << 20) {
-        header[76..].copy_from_slice(&nonce.to_le_bytes());
-        if meets_target(&sha256d(&header)) {
+    let bits = base.next_bits();
+    for nonce in 0..=u32::MAX {
+        header[80..].copy_from_slice(&nonce.to_le_bytes());
+        if meets_target(&sha256d(&header), bits) {
             return Ok(Record { header, view });
         }
     }

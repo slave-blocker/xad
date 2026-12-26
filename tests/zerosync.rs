@@ -17,8 +17,8 @@ use xad::{Error, Hash, Result};
 
 const FIRST: &[u8] = include_bytes!("zerosync/first.packet");
 const SECOND: &[u8] = include_bytes!("zerosync/second.packet");
-const HEADER: usize = 16 + 80;
-const VIEW: usize = HEADER + 80;
+const HEADER: usize = 16 + 128;
+const VIEW: usize = HEADER + 84;
 const COUNT: usize = 16 + 72;
 
 fn double_sha(bytes: &[u8]) -> Hash {
@@ -27,7 +27,7 @@ fn double_sha(bytes: &[u8]) -> Hash {
 
 #[test]
 fn independent_header_and_eight_strand_fingerprints() -> Result<()> {
-    let mut network = b"XADroot1".to_vec();
+    let mut network = b"XADroot2".to_vec();
     for genesis in GENESIS_BLOCKS {
         network.extend_from_slice(&genesis.id());
     }
@@ -42,16 +42,24 @@ fn independent_header_and_eight_strand_fingerprints() -> Result<()> {
         assert_eq!(proof.checkpoints(), count);
         assert_eq!(*proof.heights(), heights);
         let header = &wire[HEADER..VIEW];
-        assert_eq!(&header[..4], b"XAD1");
+        assert_eq!(&header[..4], b"XAD2");
         assert_eq!(header[4..36], previous);
-        let mut bytes = b"XADview1".to_vec();
+        let mut bytes = b"XADview2".to_vec();
         bytes.extend_from_slice(&network);
-        for (height, tip) in heights.iter().zip(proof.tips()) {
+        let anchors = GENESIS_BLOCKS.map(|g| g.id());
+        assert_eq!(*proof.anchors(), anchors);
+        for ((height, tip), anchor) in heights.iter().zip(proof.tips()).zip(anchors) {
             bytes.extend_from_slice(&height.to_le_bytes());
             bytes.extend_from_slice(tip);
+            bytes.extend_from_slice(&anchor);
         }
         assert_eq!(header[36..68], double_sha(&bytes));
-        assert_eq!(header[72..76], 0x1e0f_ffffu32.to_le_bytes());
+        assert_eq!(header[76..80], 20u32.to_le_bytes());
+        assert_eq!(proof.difficulty_bits(), 20);
+        assert_eq!(proof.next_difficulty_bits(), 20);
+        let mut work = [0; 40];
+        work[32..].copy_from_slice(&(count << 20).to_be_bytes());
+        assert_eq!(proof.chainwork(), &work);
         previous = double_sha(header);
         assert_eq!(previous, proof.id());
         assert_eq!(previous[30..], [0, 0]);
@@ -62,7 +70,7 @@ fn independent_header_and_eight_strand_fingerprints() -> Result<()> {
 
 #[test]
 fn rejects_partial_unsealed_oversize_and_noncanonical_packets() {
-    for size in [0, 7, 8, 12, 16, VIEW, VIEW + 320, SECOND.len() - 1] {
+    for size in [0, 7, 8, 12, 16, VIEW, VIEW + 576, SECOND.len() - 1] {
         assert!(Checkpoint::verify(&SECOND[..size]).is_err());
     }
     for offset in [0, 8, 12, 16, 24, 56] {
@@ -87,10 +95,11 @@ fn the_receipt_binds_the_count_header_and_every_position() {
         wire[COUNT..COUNT + 8].copy_from_slice(&count.to_le_bytes());
         assert!(Checkpoint::verify(&wire).is_err());
     }
-    for offset in [0, 4, 36, 68, 72, 76]
+    for offset in [0, 4, 36, 68, 72, 76, 80]
         .map(|n| HEADER + n)
         .into_iter()
-        .chain((0..8).flat_map(|i| [VIEW + 40 * i, VIEW + 40 * i + 8]))
+        .chain([16 + 80, 16 + 119, 16 + 120])
+        .chain((0..8).flat_map(|i| [VIEW + 72 * i, VIEW + 72 * i + 8, VIEW + 72 * i + 40]))
         .chain([SECOND.len() / 2, SECOND.len() - 1])
     {
         let mut wire = SECOND.to_vec();
@@ -101,7 +110,7 @@ fn the_receipt_binds_the_count_header_and_every_position() {
         );
     }
     let mut wire = SECOND.to_vec();
-    wire[16..VIEW + 320].copy_from_slice(&FIRST[16..VIEW + 320]);
+    wire[16..VIEW + 576].copy_from_slice(&FIRST[16..VIEW + 576]);
     assert!(Checkpoint::verify(&wire).is_err());
 }
 
@@ -131,6 +140,13 @@ fn native_sync_recognizes_prefix_then_recursive_receipt() -> Result<()> {
     replay(net.node_mut(1)?, &mut verifier, rest)?;
     assert!(!net.node(1)?.zerosync().unwrap().is_current(net.node(1)?));
     assert!(net.node_mut(1)?.import_zerosync(SECOND)?);
+    net.add(3, Node::new())?;
+    net.connect(3, 2)?;
+    net.connect(3, 1)?;
+    assert_eq!(net.heaviest_zerosync_peer(3)?, Some(1));
+    assert_eq!(net.heaviest_zerosync_peer(1)?, None);
+    assert_eq!(net.relay_zerosync(1)?, 0);
+    assert!(net.node(3)?.zerosync().is_none());
     // The second node only has the older receipt. No new packet is due
     // when the first node polls it, even though their receipt IDs differ.
     assert!(!net.fetch_zerosync(1, 2)?);
@@ -161,6 +177,9 @@ fn a_delayed_proof_can_arrive_without_changing_a_single_block() -> Result<()> {
     net.connect(1, 2)?;
     assert!(net.synchronize_all(2, 1, &mut verifier, NOW)?);
     assert!(net.node(2)?.zerosync().is_none());
+    net.add(3, Node::new())?;
+    net.connect(2, 3)?;
+    assert!(net.synchronize_all(3, 2, &mut verifier, NOW)?);
     let mut before = Vec::new();
     let pins = net.node(2)?.snapshot(&mut before)?;
     assert!(net.node_mut(1)?.import_zerosync(FIRST)?);
@@ -169,6 +188,8 @@ fn a_delayed_proof_can_arrive_without_changing_a_single_block() -> Result<()> {
     assert!(net.node_mut(1)?.import_zerosync(SECOND)?);
     assert!(!net.synchronize(2, 1, Strand::new(0)?, &mut verifier, NOW)?);
     assert_eq!(net.node(2)?.zerosync().unwrap().as_bytes(), SECOND);
+    assert_eq!(net.node(3)?.zerosync().unwrap().as_bytes(), SECOND);
+    assert_eq!(net.relay_zerosync(1)?, 0);
     let mut after = Vec::new();
     let after_pins = net.node(2)?.snapshot(&mut after)?;
     assert_eq!(pins.bytes(), after_pins.bytes());
