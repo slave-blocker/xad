@@ -117,6 +117,37 @@ checks the compiled image before starting. An intentional image change
 requires reviewing the new statement, updating the pin and regenerating
 both test receipts.
 
+## Check the sample headers with sha256sum
+
+Run this in Bash from the repository root with GNU `dd` and `xxd` installed.
+The 80-byte header starts at byte offset 96 in each version one packet.
+The second SHA-256 pass takes the first digest as 32 raw bytes.
+
+```bash
+xad_checkpoint_id() {
+    local digest
+    digest=$(dd if="$1" bs=1 skip=96 count=80 status=none | sha256sum)
+    digest=$(xxd -r -p <<< "${digest%% *}" | sha256sum)
+    printf '%s\n' "${digest%% *}"
+}
+first=$(xad_checkpoint_id tests/zerosync/first.packet)
+second=$(xad_checkpoint_id tests/zerosync/second.packet)
+printf '%s\n' "$first" "$second"
+parent=$(xxd -p -c 32 -s 100 -l 32 tests/zerosync/second.packet)
+test "$parent" = "$first" && echo "Checkpoint link matches"
+```
+
+The two IDs appear in the same byte order as the XAD console.
+
+```text
+1f5a9158f8ee119d86b74f6b41e6366619931ab461b7cc12c2855d7492090000
+366dee5ba2dc98792350163f368524113cb427105cc165ee310231701a0e0000
+Checkpoint link matches
+```
+
+This checks the header IDs and the second header's parent field. Run
+`./zerosync/run.sh demo` to verify the receipts and the native XAD history.
+
 ## Measured example
 
 These are individual local runs on two CPU cores with the release build.
