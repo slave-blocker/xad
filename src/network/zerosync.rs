@@ -53,8 +53,11 @@ impl Network {
             let Ok(proof) = Checkpoint::verify(offer.as_bytes()) else {
                 continue;
             };
-            let prior = best.as_ref().map(|(_, p)| p).or(receiver.zerosync());
-            if prior.is_none_or(|p| proof.preferred_to(p)) {
+            if receiver.prefers_offer(&proof)
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, p)| proof.preferred_offer_to(p))
+            {
                 best = Some((peer, proof));
             }
         }
@@ -101,10 +104,7 @@ impl Network {
         let Some(offer) = sender.zerosync() else {
             return Ok(false);
         };
-        if receiver
-            .zerosync()
-            .is_some_and(|ours| !offer.preferred_to(ours))
-        {
+        if !receiver.prefers_offer(offer) {
             return Ok(false);
         }
         let packet = offer.as_bytes().to_vec();

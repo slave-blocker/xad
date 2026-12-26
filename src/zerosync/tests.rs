@@ -146,3 +146,60 @@ fn work_outranks_count() {
     assert!(short.preferred_to(&long));
     assert!(!long.preferred_to(&short));
 }
+
+#[cfg(feature = "paid-checkpoints")]
+#[test]
+fn paid_siblings_rank_by_total_coverage_before_id() {
+    // Use synthetic statements to make the ID tie-break disagree with
+    // coverage and to exercise sums beyond u64. No receipt is imported.
+    let mut a = Checkpoint {
+        state: initial(),
+        wire: Default::default(),
+        discarded: [false; 8],
+    };
+    a.state.count = 2;
+    let mut b = a.clone();
+    b.state.last.header[80] ^= 1;
+    if b.id() < a.id() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.state.last.view.heights = [u64::MAX - 1000; 8];
+    b.state.last.view.heights = a.state.last.view.heights;
+    a.state.last.view.heights[0] += 100;
+    b.state.last.view.heights[1] += 100;
+    assert!(a.preferred_offer_to(&b));
+    assert!(!b.preferred_offer_to(&a));
+    b.state.last.view.heights[7] += 400;
+    assert!(b.preferred_offer_to(&a));
+    assert!(!a.preferred_offer_to(&b));
+    // Settled history and unrelated parents retain the work/ID rule.
+    assert!(a.preferred_to(&b));
+    b.state.last.header[4] ^= 1;
+    assert_eq!(b.preferred_offer_to(&a), b.preferred_to(&a));
+    b.state.last.header[4] ^= 1;
+    b.state.work[39] -= 1;
+    assert!(a.preferred_offer_to(&b));
+}
+
+#[cfg(feature = "paid-checkpoints")]
+#[test]
+fn paid_cut_drops_pending_offer_without_forgetting_settlement() -> crate::Result<()> {
+    use crate::{
+        block::Block, codec::Decode, ledger::Ledger, node::Node, protocol::Strand, ticket::RandomX,
+    };
+    let mut node = Node::new();
+    let first = Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+    let root = first.master().checkpoint_id();
+    node.accept(first, &mut RandomX::new()?, 1_800_000_000)?;
+    assert!(node.import_zerosync(include_bytes!("../../tests/paid/next.packet"))?);
+    assert_eq!(node.paid_terms()?, (1, 1));
+    // Advance a side strand to a synthetic cut. The pending proof names
+    // its original genesis tip, which is now outside the retained view.
+    let side = Strand::new(2)?;
+    *node.history.ledger_mut(side) =
+        Ledger::test_parent_at_cut(side, crate::protocol::HISTORY_LIMIT, 0, Default::default())?;
+    node.retain_zerosync();
+    assert!(node.checkpoint.is_some());
+    assert_eq!(node.zerosync().unwrap().id(), root);
+    Ok(())
+}

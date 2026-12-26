@@ -131,7 +131,9 @@ fn prove(
         eprintln!("{error:#}");
         Error("ZeroSync proving failed")
     })?;
-    node.import_zerosync(&wire)?;
+    if !node.import_zerosync(&wire)? {
+        println!("Kept the preferred checkpoint");
+    }
     println!(
         "Nonce search {:?}   CPU proof {:?}",
         report.search, report.proving

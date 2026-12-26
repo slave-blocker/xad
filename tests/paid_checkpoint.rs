@@ -12,6 +12,8 @@ use xad::{Error, Result};
 
 const FIRST: &[u8] = include_bytes!("paid/first.block");
 const NEXT: &[u8] = include_bytes!("paid/next.packet");
+const SECOND: &[u8] = include_bytes!("paid/second.block");
+const WIDER: &[u8] = include_bytes!("paid/wider.packet");
 const NOW: u64 = 1_800_000_000;
 
 fn mine_on(
@@ -279,5 +281,67 @@ fn delayed_claim_keeps_its_value_and_a_reorg_removes_the_payment() -> Result<()>
     net.connect(0, 1)?;
     assert!(net.synchronize_all(0, 1, &mut rx, NOW + 360)?);
     assert_eq!(net.node(0)?.ledger(s).audit_supply()?.prover_issued, 0);
+    Ok(())
+}
+
+#[test]
+fn wider_sibling_wins_locally_until_a_paying_master_settles() -> Result<()> {
+    let mut rx = RandomX::new()?;
+    let miner = Wallet::new();
+    let mut net = Network::default();
+    let narrow = Checkpoint::verify(NEXT)?;
+    let wide = Checkpoint::verify(WIDER)?;
+    assert_eq!(narrow.chainwork(), wide.chainwork());
+    assert_eq!(narrow.checkpoints(), wide.checkpoints());
+    assert_eq!(narrow.paying_strand(), wide.paying_strand());
+    let payer = wide.paying_strand();
+    for (peer, receipt, amount) in [(0, NEXT, 1), (1, WIDER, 2)] {
+        let mut node = Node::new();
+        node.accept(Block::from_bytes(FIRST)?, &mut rx, NOW)?;
+        node.accept(Block::from_bytes(SECOND)?, &mut rx, NOW + 120)?;
+        assert!(node.import_zerosync(receipt)?);
+        assert_eq!(node.paid_terms()?, (amount, amount));
+        net.add(peer, node)?;
+    }
+    net.connect(0, 1)?;
+    let old_ticket = mine_on(
+        net.node(0)?,
+        &mut rx,
+        NOW + 240,
+        &miner,
+        Some(payer.index()),
+        true,
+    )?;
+    assert_eq!(net.heaviest_zerosync_peer(0)?, Some(1));
+    assert_eq!(net.heaviest_zerosync_peer(1)?, None);
+    assert_eq!(net.relay_zerosync(1)?, 1);
+    assert_eq!(net.checkpoint_service(0, 1), (0, 0));
+    for peer in [0, 1] {
+        let node = net.node_mut(peer)?;
+        assert!(!node.import_zerosync(NEXT)?);
+        assert_eq!(node.mining_checkpoint()?.id(), wide.id());
+        assert_eq!(node.paid_terms()?, (2, 2));
+    }
+
+    // One node receives the already signed narrow claim first. Preference
+    // must not turn local receipt arrival order into a consensus rule.
+    let a = net.node_mut(0)?;
+    a.accept(old_ticket, &mut rx, NOW + 240)?;
+    assert_eq!(a.ledger(payer).audit_supply()?.prover_issued, 1);
+    assert!(!a.import_zerosync(WIDER)?);
+    assert_eq!(a.mining_checkpoint()?.id(), narrow.id());
+    assert_eq!(a.paid_terms()?, (0, 0));
+    assert_eq!(net.heaviest_zerosync_peer(0)?, None);
+    assert!(!net.fetch_zerosync(0, 1)?);
+
+    // From the same parents a fresh ticket chooses the wider proof.
+    let b = net.node_mut(1)?;
+    let claim = mine_on(b, &mut rx, NOW + 240, &miner, Some(payer.index()), true)?;
+    assert_eq!(claim.master().checkpoint_id(), wide.id());
+    assert_eq!(claim.master().prover_reward(), 2);
+    b.accept(claim, &mut rx, NOW + 240)?;
+    assert_eq!(b.ledger(payer).audit_supply()?.prover_issued, 2);
+    assert!(!b.import_zerosync(NEXT)?);
+    assert_eq!(b.paid_terms()?, (0, 0));
     Ok(())
 }

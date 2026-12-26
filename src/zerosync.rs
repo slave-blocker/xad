@@ -152,11 +152,34 @@ impl Checkpoint {
             .contains(&self.state.last.timestamp())
     }
 
-    // Work decides between compatible checkpoint chains. A deterministic
-    // tie break keeps peers from oscillating between equal-work headers.
+    // Keep settled history independent of the local choice of pending proof.
     pub(crate) fn preferred_to(&self, prior: &Self) -> bool {
         self.chainwork() > prior.chainwork()
             || (self.chainwork() == prior.chainwork() && self.id() < prior.id())
+    }
+
+    /// Local mining and relay policy. Only siblings have the same baseline
+    /// for the payment, so comparing their height sums cancels the parent.
+    pub(crate) fn preferred_offer_to(&self, prior: &Self) -> bool {
+        #[cfg(feature = "paid-checkpoints")]
+        if self.chainwork() == prior.chainwork()
+            && self.state.last.header[4..36] == prior.state.last.header[4..36]
+        {
+            // Eight logical u64 heights fit in u128 even after rollover.
+            let total = |proof: &Self| {
+                proof
+                    .heights()
+                    .iter()
+                    .copied()
+                    .map(u128::from)
+                    .sum::<u128>()
+            };
+            let (new, old) = (total(self), total(prior));
+            if new != old {
+                return new > old;
+            }
+        }
+        self.preferred_to(prior)
     }
 }
 
@@ -216,7 +239,13 @@ impl Node {
                     .into_iter()
                     .filter_map(|s| self.ledger(s).active_checkpoint()),
             ) {
-                if proof.follows(committed) && best.is_none_or(|old| proof.preferred_to(old)) {
+                // An unpaid receipt may outlive one of its native tips.
+                // Keep the settled watermark, but only offer usable successors.
+                if proof.follows(committed)
+                    && best.is_none_or(|old| proof.preferred_offer_to(old))
+                    && proof.retained_by(self)
+                    && self.checkpoint_terms(proof).is_ok()
+                {
                     best = Some(proof);
                 }
             }
@@ -226,7 +255,22 @@ impl Node {
         self.checkpoint.as_ref()
     }
 
-    /// Compare work only after checking the proof and local chain.
+    /// Once the paying strand settles, no sibling can displace its receipt.
+    /// A peer with more work may still be a source of missing native blocks.
+    pub(crate) fn prefers_offer(&self, next: &Checkpoint) -> bool {
+        #[cfg(feature = "paid-checkpoints")]
+        if self
+            .history
+            .watermark()
+            .is_some_and(|p| next.chainwork() <= p.chainwork())
+        {
+            return false;
+        }
+        self.zerosync()
+            .is_none_or(|prior| next.preferred_offer_to(prior))
+    }
+
+    /// Compare offers only after checking the proof and local chain.
     pub fn import_zerosync(&mut self, wire: &[u8]) -> Result<bool> {
         self.ensure_running()?;
         let next = Checkpoint::verify(wire)?;
@@ -234,14 +278,11 @@ impl Node {
             next.retained_by(self),
             "ZeroSync tips outside local history",
         )?;
-        if self
-            .zerosync()
-            .is_some_and(|prior| !next.preferred_to(prior))
-        {
+        if !self.prefers_offer(&next) {
             return Ok(false);
         }
         #[cfg(feature = "paid-checkpoints")]
-        self.history.checkpoint_coverage(&self.tips(), &next)?;
+        self.checkpoint_terms(&next)?;
         self.checkpoint = Some(next);
         Ok(true)
     }

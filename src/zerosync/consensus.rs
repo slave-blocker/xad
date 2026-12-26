@@ -141,7 +141,10 @@ impl History {
 impl Node {
     /// New masters and one-time subsidy if the paying strand settles now.
     pub fn paid_terms(&self) -> Result<(u64, u64)> {
-        let proof = self.mining_checkpoint()?;
+        self.checkpoint_terms(self.mining_checkpoint()?)
+    }
+
+    pub(super) fn checkpoint_terms(&self, proof: &Checkpoint) -> Result<(u64, u64)> {
         let covered = self.history.checkpoint_coverage(&self.tips(), proof)?;
         let payer = self.ledger(proof.paying_strand());
         let amount = payer.claim_amount(proof, covered);

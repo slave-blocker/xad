@@ -23,8 +23,10 @@ Run from the repository root with the [local toolchain](README.md#run-it).
 
 The demo uses a real signed master and two saved receipts. Two nodes
 synchronize, advance the checkpoint and check a new master. The tests
-include replay, payout redirection, reorganization, snapshot restore, a
-synthetic cutoff boundary and the mempool ranking rule.
+include competing receipts, replay, payout redirection, reorganization,
+snapshot restore, a synthetic cutoff boundary and the mempool ranking
+rule. The competing receipts cover one and two masters from the same
+settled genesis receipt.
 
 `./zerosync/run.sh paid-prove` makes both proofs again with disposable
 wallets and verifies what each wallet received. It uses the local CPU and
@@ -33,8 +35,7 @@ wallet with `wallet new NAME`, then run `zerosync prove NAME` to start
 the checkpoint chain. The first receipt covers genesis even if mining has
 already started. After settlement, the same command proves the latest
 eight tips. `zerosync` displays the new coverage, paying strand and
-claimable amount.
-Proving is manual. Receiving a packet never starts a prover.
+claimable amount. Proving is manual. Receiving a packet never starts a prover.
 
 ## From proof to payment
 
@@ -81,6 +82,23 @@ much work the checkpoint adds to the chain. The payment goes to the prover
 for extending verified coverage. Difficulty, nonce attempts, proof time
 and distance from the latest tips have no effect on the payout. Masters
 mined while the prover runs remain available for the next proof.
+
+## Competing proofs
+
+Before settlement, nodes check that a pending receipt still fits the
+retained history and that the paying strand can fund the claim. A cut
+can make an unpaid receipt ineligible. The last settled checkpoint
+remains the starting point for the next proof.
+
+When two eligible proofs extend the same settled checkpoint, their
+SHA-256d work is equal. Miners and relays prefer the proof covering more
+new masters across all eight strands. For example, 500 new masters beat
+100 even when the smaller proof has the lower ID. Equal coverage goes to
+the lower checkpoint ID. Equal-work replacements earn no extra relay credit.
+
+This preference guides new tickets. A valid ticket already bound to the
+smaller proof can still settle it first. Once either proof settles, the
+other cannot replace it on that branch. Native fork choice is unchanged.
 
 ## Issuance in atoms
 
@@ -143,15 +161,16 @@ prover payment. Peer scores never enter block validation or fork choice.
 
 ## Timing and limits
 
-These two-thread CPU measurements use the same guest. The successor
-covered one new master on strand 0. Replaying it under the one-atom
-rule pays one atom on strand 1.
-The two samples do not establish a steady-state average.
+These two-thread CPU measurements use the same guest. Both successors
+start from the same genesis receipt and cover masters on strand 0.
+The winning proof pays on strand 1. These samples do not establish a
+steady-state average.
 
 | Receipt | SHA-256d search | Recursive proving | Packet bytes |
 |---|---:|---:|---:|
 | Genesis | 3.13 s | 144.50 s | 280,462 |
-| First successor | 1.28 s | 201.96 s | 280,460 |
+| One new master | 1.28 s | 201.96 s | 280,460 |
+| Two new masters | 0.08 s | 204.65 s | 280,462 |
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
 The target can change every 16 checkpoints. A span below 2,250 seconds
@@ -175,9 +194,9 @@ strands can require a separate copy of the same receipt.
 The guest checks SHA-256d linkage, work and the committed view. Nodes still
 validate native ancestry, RandomX, signatures, payments and fees. A receipt
 cannot reconstruct the ledger. External replay of referenced proofs needs
-the other strands via
-`Replay::verify_against`. Cutoff boundaries retain a verified receipt and
-restoring expired references requires independent local pins. The cutoff test
+the other strands via `Replay::verify_against`. Cutoff boundaries retain
+a verified receipt. Restoring expired references requires independent
+local pins. The cutoff test
 uses a synthetic native height with a real receipt. A full production-length
 paid cutoff has not been run. A separate integer replay runs through two
 cutoffs and applies a 5,529,600-atom payment just after the first cut.
