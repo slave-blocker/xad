@@ -102,8 +102,9 @@ impl Console {
             println!("SHA-256d checkpoint ID   {}", mining::hex(&proof.id()));
             #[cfg(feature = "paid-checkpoints")]
             match node.paid_terms() {
-                Ok((lag, slots)) => println!(
-                    "Checkpoint lag {lag} masters, prover receives {slots} of 16 reward outputs"
+                Ok((covered, atoms)) => println!(
+                    "New coverage {covered} masters, claimable {atoms} atoms on strand {}",
+                    proof.paying_strand().index()
                 ),
                 Err(error) => println!("No eligible checkpoint ({error})"),
             }

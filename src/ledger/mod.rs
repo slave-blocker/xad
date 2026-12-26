@@ -36,7 +36,9 @@ pub use storage::Pins;
 #[derive(Clone)]
 struct Entry {
     #[cfg(feature = "paid-checkpoints")]
-    checkpoint: crate::zerosync::ReceiptRef,
+    checkpoint: Option<crate::zerosync::ReceiptRef>,
+    #[cfg(feature = "paid-checkpoints")]
+    settled: Option<crate::zerosync::ReceiptRef>,
     block: Stored,
     id: Hash,
     sample: Sample,
@@ -102,17 +104,20 @@ impl Ledger {
 
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn checkpoint_at(&self, h: u64) -> Option<&crate::zerosync::Checkpoint> {
-        self.entry(h).map(|e| e.checkpoint.as_ref())
+        self.entry(h).and_then(|e| e.checkpoint.as_deref())
     }
 
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn current_receipt(&self) -> Option<&crate::zerosync::ReceiptRef> {
-        self.entries.back().map(|e| &e.checkpoint).or_else(|| {
-            self.retained
-                .as_deref()
-                .or_else(|| self.historical())
-                .and_then(|b| b.checkpoint.as_ref())
-        })
+        self.entries
+            .back()
+            .and_then(|e| e.checkpoint.as_ref())
+            .or_else(|| {
+                self.retained
+                    .as_deref()
+                    .or_else(|| self.historical())
+                    .and_then(|b| b.checkpoint.as_ref())
+            })
     }
 
     #[cfg(feature = "paid-checkpoints")]
@@ -121,12 +126,53 @@ impl Ledger {
     }
 
     #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn settled_at(&self, h: u64) -> Option<&crate::zerosync::Checkpoint> {
+        self.entry(h).and_then(|e| e.settled.as_deref())
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn settled(&self) -> Option<&crate::zerosync::ReceiptRef> {
+        self.entries
+            .back()
+            .and_then(|e| e.settled.as_ref())
+            .or_else(|| {
+                self.retained
+                    .as_deref()
+                    .or_else(|| self.historical())
+                    .and_then(|b| b.settled.as_ref())
+            })
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn claim_amount(&self, proof: &crate::zerosync::Checkpoint, covered: u64) -> u64 {
+        if self.strand == proof.paying_strand()
+            && self
+                .settled()
+                .is_none_or(|old| old.checkpoints() < proof.checkpoints())
+        {
+            covered
+        } else {
+            0
+        }
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn resolve_checkpoint<'a>(
         &'a self,
         block: &'a SignedMaster,
-    ) -> Result<&'a crate::zerosync::ReceiptRef> {
+    ) -> Result<Option<&'a crate::zerosync::ReceiptRef>> {
+        let id = block.checkpoint_id();
+        if id == [0; 32] {
+            require(
+                block.attachment.is_none()
+                    && block.checkpoint_coverage() == 0
+                    && block.prover_reward() == 0,
+                "invalid empty checkpoint",
+            )?;
+            return Ok(None);
+        }
         let old = self.current_receipt();
-        let same = old.is_some_and(|prior| prior.id() == block.checkpoint_id());
+        let same = old.is_some_and(|prior| prior.id() == id);
         require(
             same == block.attachment.is_none(),
             "missing or redundant checkpoint proof",
@@ -135,15 +181,21 @@ impl Ledger {
             .attachment
             .as_ref()
             .or(old)
-            .ok_or(Error("missing paid checkpoint"))?;
-        require(proof.id() == block.checkpoint_id(), "wrong paid checkpoint")?;
-        if let Some(old) = old {
+            .ok_or(Error("missing checkpoint receipt"))?;
+        require(proof.id() == id, "wrong checkpoint ID")?;
+        if let Some(settled) = self.settled() {
             require(
-                same || proof.chainwork() > old.chainwork(),
-                "checkpoint work must increase",
+                settled.id() == id
+                    || proof.checkpoints() > settled.checkpoints()
+                        && proof.chainwork() > settled.chainwork(),
+                "checkpoint already superseded",
             )?;
         }
-        Ok(proof)
+        require(
+            self.claim_amount(proof, block.checkpoint_coverage()) == block.prover_reward(),
+            "wrong checkpoint issuance",
+        )?;
+        Ok(Some(proof))
     }
 
     pub fn strand(&self) -> Strand {
@@ -462,10 +514,14 @@ impl Ledger {
         block.verify(self.tip, difficulty, verifier)?;
         #[cfg(feature = "paid-checkpoints")]
         {
-            let proof = self.resolve_checkpoint(block)?;
-            stored
-                .miner_slave()
-                .check_prover(block.paid_ticket(), proof, self.next_scale())?;
+            if let Some(proof) = self.resolve_checkpoint(block)? {
+                stored.miner_slave().check_prover(
+                    block.paid_ticket(),
+                    proof,
+                    self.next_scale(),
+                    block.prover_reward(),
+                )?;
+            }
         }
         let ages = block.spend_ages();
         require(
@@ -502,13 +558,21 @@ impl Ledger {
             .extend(effects.locks.into_iter().map(|id| (id, self.height)));
         self.tip = block.master().raw_id();
         #[cfg(feature = "paid-checkpoints")]
-        let checkpoint = self
+        let referenced = self
             .resolve_checkpoint(block.master())
-            .expect("validated checkpoint")
-            .clone();
+            .expect("validated checkpoint");
+        #[cfg(feature = "paid-checkpoints")]
+        let settled = referenced
+            .filter(|p| p.paying_strand() == self.strand)
+            .or_else(|| self.settled())
+            .cloned();
+        #[cfg(feature = "paid-checkpoints")]
+        let checkpoint = referenced.or_else(|| self.current_receipt()).cloned();
         self.entries.push_back(Entry {
             #[cfg(feature = "paid-checkpoints")]
             checkpoint,
+            #[cfg(feature = "paid-checkpoints")]
+            settled,
             block,
             id: self.tip,
             sample,

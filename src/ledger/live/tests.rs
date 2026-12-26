@@ -4,6 +4,9 @@ use crate::ledger::PoolLedger;
 use crate::protocol::{LOOP_START, SPEND_AGE, TAIL_SUBSIDY};
 
 const INITIAL: u64 = RETAIN * INITIAL_SUBSIDY;
+// These fixtures omit checkpoint rewards. The reserve also budgets for
+// potential future prover issuance on the paid network.
+const MINER_TAIL: u64 = RETAIN * TAIL_SUBSIDY;
 const EARLY: u64 = 128;
 
 // Generate public integer statements only. No private amounts or claims
@@ -14,6 +17,8 @@ fn pool(h: u64, slots: &[(u64, u64)], fees: u64) -> MasterPool {
     credit.encode(&mut bytes);
     ((1u32 << 31) | slots.len() as u32).encode(&mut bytes);
     fees.encode(&mut bytes);
+    #[cfg(feature = "paid-checkpoints")]
+    0u64.encode(&mut bytes);
     for (height, amount) in slots {
         height.encode(&mut bytes);
         amount.encode(&mut bytes);
@@ -83,23 +88,23 @@ fn live_state_repeats_without_carrying_a_lifetime_counter() {
     assert!(Window::new(MAX_HEIGHT + 1).is_err());
 
     let live = LiveSupply {
-        subsidies: RESERVE,
+        subsidies: MINER_TAIL,
         imported: RETAINED_LIMIT,
         required_opening: RETAINED_LIMIT,
-        opening_floor: RESERVE,
-        reduction: RESERVE,
+        opening_floor: MINER_TAIL,
+        reduction: MINER_TAIL,
         previous: RETAINED_LIMIT,
         current: 0,
     };
     let mut balance = RETAINED_LIMIT;
     for _ in 0..1000 {
-        live.check_transition(balance, live.remaining(), 0, RESERVE)
+        live.check_transition(balance, live.remaining(), 0, MINER_TAIL)
             .unwrap();
         balance = live.remaining();
     }
     assert_eq!(balance, RETAINED_LIMIT);
     assert!(
-        live.check_transition(balance, balance + 1, 0, RESERVE)
+        live.check_transition(balance, balance + 1, 0, MINER_TAIL)
             .is_err()
     );
 }
@@ -145,8 +150,8 @@ fn surviving_masters_agree_with_genesis_replay_through_successive_cuts() {
                 assert_eq!(live.imported, INITIAL);
                 assert_eq!(live.reduction, 2 * INITIAL - RETAINED_LIMIT);
             }
-            _ if h == 3 * RETAIN => assert_eq!(live.reduction, RESERVE),
-            _ if h == 4 * RETAIN => assert_eq!(live.previous, RESERVE + 40_000),
+            _ if h == 3 * RETAIN => assert_eq!(live.reduction, MINER_TAIL),
+            _ if h == 4 * RETAIN => assert_eq!(live.previous, MINER_TAIL + 40_000),
             _ if h < HISTORY_LIMIT => assert_eq!(live.imported, 0),
             _ => {
                 assert_eq!(live.imported, 40_000);
@@ -174,6 +179,8 @@ fn snapshot(height: u64, remaining: u64, expired: u64, reduced: u64) -> Result<P
     let mut bytes = Vec::new();
     expired.encode(&mut bytes);
     reduced.encode(&mut bytes);
+    #[cfg(feature = "paid-checkpoints")]
+    0u64.encode(&mut bytes);
     bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
     remaining.encode(&mut bytes);
     PoolLedger::read(height, &mut Reader::new(&bytes))
@@ -185,22 +192,26 @@ fn snapshots_require_an_admissible_prior_opening() {
     let kept = INITIAL;
     let expired = INITIAL;
     snapshot(h, kept, expired, 0).unwrap();
-    for wrong in [expired - 1, expired + 1, u64::MAX] {
+    for wrong in [
+        expired - 1,
+        expired + crate::amount::INITIAL_PROVER_ROOM + 1,
+        u64::MAX,
+    ] {
         assert!(snapshot(h, kept, wrong, 0).is_err());
     }
     assert!(snapshot(h, kept, expired - 1, 1).is_err());
     assert!(snapshot(h, RETAINED_LIMIT, 0, maximum_reduction(h) + 1).is_err());
     // At 3N the preceding period paid initial rewards. At 7N it paid tail rewards.
-    let tail = RESERVE;
-    assert!(snapshot(LOOP_START, tail, RESERVE, 0).is_err());
-    snapshot(MAX_HEIGHT, tail, RESERVE, 0).unwrap();
+    let tail = MINER_TAIL;
+    assert!(snapshot(LOOP_START, tail, MINER_TAIL, 0).is_err());
+    snapshot(MAX_HEIGHT, tail, MINER_TAIL, 0).unwrap();
     assert!(snapshot(MAX_HEIGHT, tail, RETAINED_LIMIT + 1, 0).is_err());
-    assert!(snapshot(MAX_HEIGHT + RETAIN, tail, RESERVE, 0).is_err());
+    assert!(snapshot(MAX_HEIGHT + RETAIN, tail, MINER_TAIL, 0).is_err());
 }
 
 #[test]
 fn rollover_preserves_old_backing_until_the_next_cut() {
-    let initial = RESERVE + 40_000;
+    let initial = MINER_TAIL + 40_000;
     let mut full = opening(MAX_HEIGHT - RETAIN, initial).unwrap();
     let mut window = Window::new(LOOP_START + 11).unwrap();
     let apply = |p: &mut PoolLedger, h, m: &MasterPool| {
@@ -239,18 +250,18 @@ fn rollover_preserves_old_backing_until_the_next_cut() {
     }
     let live = window.finish().unwrap();
     full.check_live(LOOP_START + 11, live).unwrap();
-    assert_eq!(live.opening_floor, RESERVE);
+    assert_eq!(live.opening_floor, MINER_TAIL);
     assert_eq!(live, reconstruct(4 * RETAIN + 11));
     assert_eq!(full.pool_balance(MAX_HEIGHT), Some(live.previous));
     assert_eq!(full.pool_balance(LOOP_START), Some(live.previous));
-    assert_eq!(full.supply().issued, RESERVE + 11 * TAIL_SUBSIDY);
+    assert_eq!(full.supply().issued, MINER_TAIL + 11 * TAIL_SUBSIDY);
     for h in LOOP_START + 12..=MAX_HEIGHT {
         apply(&mut full, h, &statement(h, 40_000)).unwrap();
         if h == LOOP_START + RETAIN {
             assert_eq!(full.pool_balance(MAX_HEIGHT), None);
             assert_eq!(full.pool_balance(LOOP_START), None);
-            assert_eq!(full.supply().expired, RESERVE);
-            assert_eq!(full.supply().issued, RESERVE);
+            assert_eq!(full.supply().expired, MINER_TAIL);
+            assert_eq!(full.supply().issued, MINER_TAIL);
         }
     }
     assert_eq!(full, sealed);
@@ -259,10 +270,10 @@ fn rollover_preserves_old_backing_until_the_next_cut() {
 #[test]
 fn a_quiet_boundary_needs_only_its_retained_subsidies() {
     assert_eq!(
-        snapshot(3 * RETAIN, RESERVE - 1, INITIAL, 0),
+        snapshot(3 * RETAIN, MINER_TAIL - 1, INITIAL, 0),
         Err(Error("boundary omits retained subsidies"))
     );
-    opening(3 * RETAIN, RESERVE).unwrap();
+    opening(3 * RETAIN, MINER_TAIL).unwrap();
 }
 
 #[test]
@@ -292,7 +303,7 @@ fn periods_without_payments_expire_only_the_previous_issuance() -> Result<()> {
 #[test]
 fn old_residual_cancels_but_the_origin_of_imports_still_matters() {
     let boundary = 3 * RETAIN;
-    let gross = RESERVE + 100_000;
+    let gross = MINER_TAIL + 100_000;
     let mut insufficient = opening(boundary, gross - 1).unwrap();
     let mut exact = opening(boundary, gross).unwrap();
     let mut surplus = opening(boundary, gross + 1).unwrap();
@@ -322,7 +333,7 @@ fn old_residual_cancels_but_the_origin_of_imports_still_matters() {
     let live = window.finish().unwrap();
     assert_eq!(live.required_opening, gross);
     assert!(live.required_opening > live.opening_floor);
-    assert_eq!(live.remaining(), RESERVE + gross);
+    assert_eq!(live.remaining(), MINER_TAIL + gross);
     assert_eq!(
         live.check_cut(low, exact.supply()),
         Err(Error("insufficient opening balance"))
@@ -403,9 +414,14 @@ fn a_renewal_must_leave_locked_subsidies_even_without_old_bodies() {
     let h = RETAIN + 1;
     let max = INITIAL - (REWARD_AGE - 1) * INITIAL_SUBSIDY;
     let mut window = Window::new(HISTORY_LIMIT).unwrap();
+    let above_limit = pool(
+        h,
+        &[(RETAIN, max + crate::amount::INITIAL_PROVER_ROOM + 1)],
+        BATCH_FEES,
+    );
     let too_much = pool(h, &[(RETAIN, max + 1)], BATCH_FEES);
     assert_eq!(
-        feed(&mut window, h, &too_much),
+        feed(&mut window, h, &above_limit),
         Err(Error("impossible opening balance"))
     );
     let mut pinned = opening(RETAIN, INITIAL).unwrap();

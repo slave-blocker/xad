@@ -37,6 +37,8 @@ fn side_marker() -> Hash {
 #[derive(Clone)]
 pub(super) struct Boundary {
     #[cfg(feature = "paid-checkpoints")]
+    pub(super) settled: Option<crate::zerosync::ReceiptRef>,
+    #[cfg(feature = "paid-checkpoints")]
     pub(super) checkpoint: Option<crate::zerosync::ReceiptRef>,
     pub strand: Strand,
     pub height: u64,
@@ -70,6 +72,8 @@ impl Boundary {
         hashes.sort_unstable();
         Self {
             #[cfg(feature = "paid-checkpoints")]
+            settled: ledger.settled().cloned(),
+            #[cfg(feature = "paid-checkpoints")]
             checkpoint: ledger.current_receipt().cloned(),
             strand: ledger.strand(),
             height: ledger.height(),
@@ -90,7 +94,10 @@ impl Boundary {
         self.pools.encode(out);
         self.raw_tip.encode(out);
         #[cfg(feature = "paid-checkpoints")]
-        crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
+        {
+            crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
+            crate::zerosync::write_attachment(self.settled.as_ref(), out);
+        }
         (self.hashes.len() as u64).encode(out);
     }
 
@@ -165,9 +172,16 @@ impl Decode for Boundary {
         pools.closing_advance = advance as u8;
         let raw_tip = input.array()?;
         #[cfg(feature = "paid-checkpoints")]
-        let checkpoint = Some(
-            crate::zerosync::read_attachment(input)?.ok_or(Error("missing boundary watermark"))?,
-        );
+        let checkpoint = crate::zerosync::read_attachment(input)?;
+        #[cfg(feature = "paid-checkpoints")]
+        let settled = crate::zerosync::read_attachment(input)?;
+        #[cfg(feature = "paid-checkpoints")]
+        if let Some(proof) = &settled {
+            require(
+                proof.paying_strand() == strand && checkpoint.is_some(),
+                "invalid settlement boundary",
+            )?;
+        }
         let count = u64::decode(input)? as usize;
         require(count <= input.remaining() / 32, "invalid boundary size")?;
         let mut hashes = Vec::with_capacity(count);
@@ -182,6 +196,8 @@ impl Decode for Boundary {
         let mut result = Self {
             #[cfg(feature = "paid-checkpoints")]
             checkpoint,
+            #[cfg(feature = "paid-checkpoints")]
+            settled,
             strand,
             height,
             history,
@@ -222,6 +238,8 @@ impl Ledger {
         use crate::protocol::subsidy;
         let mut bytes = (RETAIN * subsidy(height - RETAIN)).bytes();
         0u64.encode(&mut bytes);
+        #[cfg(feature = "paid-checkpoints")]
+        0u64.encode(&mut bytes);
         bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
         (RETAIN * subsidy(height) + imported).encode(&mut bytes);
         let mut hashes = witnesses
@@ -231,12 +249,9 @@ impl Ledger {
         hashes.sort_unstable();
         let boundary = Boundary {
             #[cfg(feature = "paid-checkpoints")]
-            checkpoint: Some(
-                crate::zerosync::Checkpoint::verify(include_bytes!(
-                    "../../tests/paid/next.packet"
-                ))?
-                .into(),
-            ),
+            settled: None,
+            #[cfg(feature = "paid-checkpoints")]
+            checkpoint: None,
             strand,
             height,
             history: History::default(),
@@ -280,14 +295,21 @@ fn paid_boundary_commits_to_the_verified_watermark() -> Result<()> {
         0,
         BTreeMap::new(),
     )?;
-    let proof = chain.active_checkpoint().unwrap();
-    assert_eq!(proof.checkpoints(), 2);
     let mut boundary = chain.pending.as_deref().unwrap().clone();
-    assert_eq!(boundary.seal(), chain.tip());
+    assert!(chain.active_checkpoint().is_none());
     let first = crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
     boundary.checkpoint = first.master().attachment.clone();
-    assert_ne!(boundary.seal(), chain.tip());
-    boundary.checkpoint = None;
-    assert!(Boundary::from_bytes(&boundary.bytes()).is_err());
+    boundary.settled = boundary.checkpoint.clone();
+    let seal = boundary.seal();
+    let parsed = Boundary::from_bytes(&boundary.bytes())?;
+    let restored =
+        Ledger::start_replay(first.strand(), Some(parsed.into()), seal, RETAIN as usize)?;
+    assert_eq!(
+        restored.settled().unwrap().id(),
+        first.master().checkpoint_id()
+    );
+    assert_eq!(restored.claim_amount(restored.settled().unwrap(), 10), 0);
+    boundary.settled = None;
+    assert_ne!(boundary.seal(), seal);
     Ok(())
 }

@@ -33,6 +33,7 @@ impl MasterPool {
         }
         let mut pool = Self {
             created: 0,
+            prover: 0,
             entries,
             fees,
         };

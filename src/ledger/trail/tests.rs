@@ -29,7 +29,7 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     for n in 1..=61 {
         if n == 61 {
             // Explicitly spend the first mature share. The recipient and
-            // change outputs leave 14 slots for the subsidy and one-atom fee.
+            // change affect the miner split only on the default network.
             let tx = wallet
                 .send(node.ledger(strand), wallet.address(), 500, 1)
                 .unwrap();
@@ -41,7 +41,7 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
             .unwrap();
         if n == 61 {
             assert_eq!(block.transactions().count(), 1);
-            assert_eq!(block.master().reward_outputs(), 14);
+            assert_eq!(block.master().reward_outputs(), coinbase_outputs(2));
             assert_eq!(block.master().reward(), INITIAL_SUBSIDY + 1);
             marker = block
                 .transactions()
@@ -104,11 +104,18 @@ fn only_a_contradictory_history_accepts_the_wallet_report() {
     );
     for chain in [node.ledger(strand), clean.ledger(strand)] {
         let frame = frame_at(&chain.trail.frames, 61).unwrap();
-        assert_eq!(frame.miner(0), Some(18_858));
-        assert_eq!(frame.miner(2), Some(18_858));
-        assert_eq!(frame.miner(3), Some(18_857));
-        assert_eq!(frame.miner(13), Some(18_857));
-        assert_eq!(frame.miner(14), None);
+        if cfg!(feature = "paid-checkpoints") {
+            assert_eq!(frame.miner(0), Some(16_501));
+            assert_eq!(frame.miner(1), Some(16_500));
+            assert_eq!(frame.miner(15), Some(16_500));
+            assert_eq!(frame.miner(16), None);
+        } else {
+            assert_eq!(frame.miner(0), Some(18_858));
+            assert_eq!(frame.miner(2), Some(18_858));
+            assert_eq!(frame.miner(3), Some(18_857));
+            assert_eq!(frame.miner(13), Some(18_857));
+            assert_eq!(frame.miner(14), None);
+        }
     }
 
     // Simulate an inconsistent accepted input in the test's private copy
@@ -192,6 +199,7 @@ fn reward(height: u64, share: u64) -> Frame {
     Frame {
         ages: crate::protocol::SpendAges::default(),
         height,
+        prover: 0,
         reward: share * coinbase_outputs(0) as u64,
         bodies: Bodies::Local(Arc::new([])),
         groups: vec![],
@@ -226,6 +234,8 @@ fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
     // At a one-atom shortfall every positive share here loses one atom.
     let mut bytes = 0u64.bytes();
     1u64.encode(&mut bytes);
+    #[cfg(feature = "paid-checkpoints")]
+    1u64.encode(&mut bytes);
     bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
     RETAINED_LIMIT.encode(&mut bytes);
     let pools = crate::ledger::PoolLedger::read(MAX_HEIGHT, &mut Reader::new(&bytes))?;
@@ -237,7 +247,16 @@ fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
     });
     let mut frame = payment_frame(MAX_HEIGHT, payments.into());
     frame.reward = TAIL_SUBSIDY + 3;
-    assert_eq!(frame.reward_outputs(), 11);
+    let slots = if cfg!(feature = "paid-checkpoints") {
+        16
+    } else {
+        11
+    };
+    assert_eq!(frame.reward_outputs(), slots);
+    if cfg!(feature = "paid-checkpoints") {
+        frame.prover = 1;
+    }
+    let adjusted_prover = frame.prover.saturating_sub(1);
     let mut trail = Trail::default();
     trail.frames.push_back(Arc::new(frame));
     let pool = trail.spend_pool(
@@ -245,7 +264,10 @@ fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
         crate::protocol::SpendAges::default(),
         &pools,
     )?;
-    assert_eq!(pool.locked_rewards, TAIL_SUBSIDY + 3 - 11);
+    assert_eq!(
+        pool.locked_rewards,
+        TAIL_SUBSIDY + 3 - slots as u64 + adjusted_prover
+    );
     assert_eq!(pool.previous_ceiling, RETAINED_LIMIT - pool.locked_rewards);
     assert_eq!(pool.current_ceiling, 0);
     Ok(())

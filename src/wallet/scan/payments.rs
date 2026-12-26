@@ -18,7 +18,7 @@ fn early_limits(
     period: &mut Period,
 ) -> Option<(u128, u64)> {
     period.bootstrap_inputs += inputs;
-    let mature = mature_rewards as usize * BOOTSTRAP_OUTPUTS;
+    let mature = mature_rewards as usize * BOOTSTRAP_OUTPUTS + period.mature_provers;
     if period.bootstrap_inputs > mature {
         return None;
     }

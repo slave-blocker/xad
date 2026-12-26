@@ -143,6 +143,15 @@ impl SpendAges {
     }
 }
 pub const MIN_BLOCK_OUTPUTS: usize = 16;
+/// One atom per newly covered master. A single guest step can advance
+/// each strand by at most MAX_HEIGHT, even across a label rollover.
+pub const MAX_PROVER_REWARD: u64 = if cfg!(feature = "paid-checkpoints") {
+    STRANDS as u64 * MAX_HEIGHT
+} else {
+    0
+};
+
+pub const PROVER_INDEX: u32 = MIN_BLOCK_OUTPUTS as u32;
 // Before the first subsidy matures, the coinbase supplies all outputs.
 pub const BOOTSTRAP_HEIGHTS: u64 = REWARD_AGE;
 pub const BOOTSTRAP_OUTPUTS: usize = MIN_BLOCK_OUTPUTS;

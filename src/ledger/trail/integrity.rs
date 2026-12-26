@@ -6,6 +6,7 @@ use crate::{Result, require};
 fn same_totals(a: &Frame, b: &Frame) -> bool {
     if a.height != b.height
         || a.reward != b.reward
+        || a.prover != b.prover
         || a.debit != b.debit
         || a.groups.len() != b.groups.len()
     {

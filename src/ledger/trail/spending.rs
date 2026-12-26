@@ -123,7 +123,7 @@ impl Trail {
                     frame.reward,
                     frame.reward_outputs(),
                     scale,
-                )?
+                )? + DecimalScale::at_height(frame.height).value_at(frame.prover, scale)?
             } else {
                 0
             };

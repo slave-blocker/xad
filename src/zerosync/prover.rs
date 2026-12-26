@@ -52,12 +52,21 @@ impl Node {
                     .ok_or(crate::Error("invalid ZeroSync height transition"))?;
             }
         }
+        #[cfg(feature = "paid-checkpoints")]
+        if prior.is_none() {
+            // The first recursive statement always roots at native genesis,
+            // even if the native network has already produced masters.
+            return Ok(ProvingRequest {
+                payee: crate::codec::Encode::bytes(&address)
+                    .try_into()
+                    .map_err(|_| crate::Error("invalid payout address"))?,
+                view: genesis().last.view,
+                timestamp: 0,
+                previous: None,
+            });
+        }
         crate::require(
-            if cfg!(feature = "paid-checkpoints") && prior.is_none() {
-                view.heights == [0; 8]
-            } else {
-                prior.map_or([0; 8], |p| *p.heights()) != view.heights
-            },
+            prior.map_or([0; 8], |p| *p.heights()) != view.heights,
             "no new masters to checkpoint",
         )?;
         let mut timestamp = prior.map_or(0, |p| p.state.last.timestamp());

@@ -9,15 +9,21 @@ use xad::ticket::{Candidate, RandomX};
 use xad::wallet::Wallet;
 
 fn mine(node: &mut Node, rx: &mut RandomX, time: u64) -> Result<Block> {
-    let mut ticket = Candidate::new(node.tips(), &mut rand_core::OsRng);
-    ticket.bind_checkpoint(node)?;
-    let solution = ticket
-        .attempt(0, &node.difficulties()?, rx)
-        .map_err(|_| anyhow::anyhow!("expected development difficulty one"))?;
+    let target = node.mining_checkpoint()?.paying_strand();
+    let solution = loop {
+        let mut ticket = Candidate::new(node.tips(), &mut rand_core::OsRng);
+        ticket.bind_checkpoint(node)?;
+        let solution = ticket
+            .attempt(0, &node.difficulties()?, rx)
+            .map_err(|_| anyhow::anyhow!("expected development difficulty one"))?;
+        if solution.strand() == target {
+            break solution;
+        }
+    };
     let miner = Wallet::new();
     let block = node.assemble(solution, time, miner.address())?;
     node.accept(Block::from_bytes(&block.bytes())?, rx, time)?;
-    ensure!(miner.balance(node.ledger(block.strand()))?.total == 132_000);
+    ensure!(miner.balance(node.ledger(block.strand()))?.total == 264_000);
     Ok(block)
 }
 
@@ -56,8 +62,16 @@ fn main() -> Result<()> {
     ensure!(node.zerosync().unwrap().beneficiary() == payee.address());
     std::fs::File::create_new(path)?.write_all(&wire)?;
     println!("Verified paid checkpoint {} bytes {report:?}", wire.len());
+    let (covered, amount) = node.paid_terms()?;
+    ensure!((covered, amount) == if rest.is_empty() { (0, 0) } else { (1, 1) });
     let paid = mine(&mut node, &mut rx, 1_800_000_120)?;
-    ensure!(payee.balance(node.ledger(paid.strand()))?.total == 132_000);
-    println!("Fresh proof, miner and prover each received 132000 atoms");
+    let ledger = node.ledger(paid.strand());
+    ensure!(payee.balance(ledger)?.total == amount.into());
+    ensure!(payee.scan_for_scammers(ledger)?.is_none());
+    ensure!(ledger.audit_supply()?.prover_issued == amount);
+    ensure!(ledger.audit_supply()?.issued == 264000 + amount);
+    println!(
+        "Verified full miner payment 264000 atoms plus separate prover payment {amount} atoms"
+    );
     Ok(())
 }

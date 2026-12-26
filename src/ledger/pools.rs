@@ -12,11 +12,13 @@ use crate::protocol::{
 use crate::{Error, Result, require};
 use std::collections::VecDeque;
 
-/// All four amounts count atoms. Issuance covers the retained masters.
+/// All amounts count atoms. Issuance covers the retained masters.
 /// Losses cover only the most recent cut and are zero before the first cut.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Supply {
+    /// Miner subsidies plus separately minted checkpoint outputs.
     pub issued: u64,
+    pub prover_issued: u64,
     pub remaining: u64,
     pub expired: u64,
     pub reduced: u64,
@@ -32,10 +34,17 @@ fn retained_issuance(height: u64) -> u64 {
 }
 
 impl Supply {
-    fn check(&self, height: u64, wrapped: bool) -> Result<()> {
-        require(self.remaining <= CAPACITY, "supply exceeds strand capacity")?;
+    fn check(&self, height: u64, wrapped: bool, opening_prover: u64) -> Result<()> {
         require(
-            self.issued == retained_issuance(height),
+            self.remaining <= CAPACITY - crate::amount::mining_reserve(height),
+            "supply consumes mining reserve",
+        )?;
+        require(
+            opening_prover <= self.prover_issued
+                && opening_prover <= CAPACITY
+                && self.prover_issued
+                    <= (height + 1 - first_retained(height)) * crate::protocol::MAX_PROVER_REWARD
+                && self.issued == retained_issuance(height) + self.prover_issued,
             "incorrect issuance",
         )?;
         let cut = last_cutoff(height);
@@ -48,10 +57,11 @@ impl Supply {
 
         let kept = self
             .remaining
-            .checked_sub((height - cut) * TAIL_SUBSIDY)
+            .checked_sub((height - cut) * TAIL_SUBSIDY + (self.prover_issued - opening_prover))
             .ok_or(Error("missing tail rewards"))?;
         require(
-            kept >= opening_floor(cut),
+            kept.checked_add(self.reduced)
+                .is_some_and(|gross| gross >= opening_floor(cut) + opening_prover),
             "boundary omits retained subsidies",
         )?;
         require(
@@ -69,16 +79,18 @@ impl Supply {
             cut - RETAIN
         };
         let maximum = if prior == RETAIN {
-            RETAIN * INITIAL_SUBSIDY
+            RETAIN * INITIAL_SUBSIDY + crate::amount::INITIAL_PROVER_ROOM
         } else {
             RETAINED_LIMIT
         };
-        let imported = kept + self.reduced - RETAIN * subsidy(cut);
+        let imported = kept + self.reduced - RETAIN * subsidy(cut) - opening_prover;
         let opening = imported
             .checked_add(self.expired)
             .ok_or(Error("opening balance overflow"))?;
         require(
-            (opening_floor(prior)..=maximum).contains(&opening),
+            (opening_floor(prior)..=maximum).contains(&opening)
+                && opening_prover <= CAPACITY - RETAIN * subsidy(cut)
+                && opening <= CAPACITY - RETAIN * subsidy(cut) - opening_prover,
             "invalid prior opening",
         )
     }
@@ -95,6 +107,8 @@ pub struct PoolLedger {
     wrapped: bool,
     balances: VecDeque<u64>,
     supply: Supply,
+    // Proof issuance in the latest completed period, dropped at the next cut.
+    opening_prover: u64,
     immature: Immature,
     // At a period seal, record how much of the 60-height reward queue
     // was already released. The boundary authenticates this value.
@@ -126,13 +140,26 @@ impl Default for Immature {
 }
 
 impl Immature {
+    #[cfg(test)]
     pub(super) fn advance(
+        self,
+        height: u64,
+        credit: u64,
+        moved: u64,
+        fees: u64,
+        ages: SpendAges,
+    ) -> Result<Self> {
+        self.advance_paid(height, credit, moved, fees, ages, 0)
+    }
+
+    pub(super) fn advance_paid(
         mut self,
         height: u64,
         credit: u64,
         moved: u64,
         fees: u64,
         ages: SpendAges,
+        prover: u64,
     ) -> Result<Self> {
         require(
             ages.valid()
@@ -159,7 +186,7 @@ impl Immature {
         // Even if all fees came from migration, at least this much
         // must be in payment outputs. The reward also locks the fees.
         let payments = moved.saturating_sub(fees);
-        let reward = u128::from(subsidy(height)) + u128::from(fees);
+        let reward = u128::from(subsidy(height)) + u128::from(fees) + u128::from(prover);
         let required = u128::from(self.total) + reward + u128::from(payments);
         require(
             required <= u128::from(credit),
@@ -215,6 +242,11 @@ impl Ledger {
         Ok(entry.block.master().pool().fees())
     }
 
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn prover_room(&self) -> u64 {
+        self.pools.prover_room()
+    }
+
     /// Remaining atoms as of the confirmed tip, including immature funds.
     pub fn pool_balance(&self, height: u64) -> Option<u64> {
         self.pools.pool_balance(height)
@@ -254,6 +286,12 @@ impl PoolLedger {
         self.supply
     }
 
+    pub(crate) fn prover_room(&self) -> u64 {
+        CAPACITY
+            .saturating_sub(self.supply.remaining)
+            .saturating_sub(crate::amount::mining_reserve(self.tip))
+    }
+
     pub fn pool_balance(&self, height: u64) -> Option<u64> {
         // Deductions address the old pool by the nominal previous period.
         // An external query may also use its original master label.
@@ -289,7 +327,7 @@ impl PoolLedger {
             "incorrect pool count",
         )?;
         require(self.sum()? == self.supply.remaining, "pool total mismatch")?;
-        self.supply.check(height, self.wrapped)
+        self.supply.check(height, self.wrapped, self.opening_prover)
     }
 
     pub(super) fn apply(&mut self, stored: &Stored) -> Result<()> {
@@ -301,12 +339,13 @@ impl PoolLedger {
                 "wrong opening reward lock",
             )?;
         }
-        self.apply_amounts_with_ages(
+        self.apply_issuance(
             master.height(),
             pool.created(),
             pool.fees(),
             pool.deductions(),
             master.spend_ages(),
+            master.prover_reward(),
         )
     }
 
@@ -357,11 +396,29 @@ impl PoolLedger {
         deductions: impl IntoIterator<Item = (u64, u64)>,
         ages: SpendAges,
     ) -> Result<()> {
+        self.apply_issuance(height, credit, fees, deductions, ages, 0)
+    }
+
+    /// Replay public amounts. The native validator separately checks the
+    /// checkpoint ordinal, paying strand, coverage, beneficiary and receipt.
+    pub fn apply_issuance(
+        &mut self,
+        height: u64,
+        credit: u64,
+        fees: u64,
+        deductions: impl IntoIterator<Item = (u64, u64)>,
+        ages: SpendAges,
+        prover: u64,
+    ) -> Result<()> {
+        require(
+            prover <= crate::protocol::MAX_PROVER_REWARD && prover <= self.prover_room(),
+            "invalid or unfunded checkpoint subsidy",
+        )?;
         require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
         let first = first_retained(height - 1);
         require(
             next_height(self.tip) == height
-                && self.supply.issued == retained_issuance(self.tip)
+                && self.supply.issued == retained_issuance(self.tip) + self.supply.prover_issued
                 && self.balances.len() as u64 == height - first,
             "nonconsecutive pool height",
         )?;
@@ -410,10 +467,12 @@ impl PoolLedger {
         let withdrawn = self.supply.remaining - supply.remaining;
         require(fees <= withdrawn, "unfunded miner fees")?;
         require(
-            withdrawn.checked_add(subsidy(height)) == Some(credit),
+            withdrawn.checked_add(subsidy(height) + prover) == Some(credit),
             "incorrect master pool balance",
         )?;
-        let immature = self.immature.advance(height, credit, moved, fees, ages)?;
+        let immature = self
+            .immature
+            .advance_paid(height, credit, moved, fees, ages, prover)?;
         let closing_advance = if height.is_multiple_of(RETAIN) {
             (REWARD_AGE - ages.reward) as u8
         } else {
@@ -423,10 +482,23 @@ impl PoolLedger {
             .remaining
             .checked_add(credit)
             .ok_or(Error("supply overflow"))?;
-        supply.issued = retained_issuance(height);
+        supply.prover_issued += prover;
+        if discard != 0 {
+            supply.prover_issued = supply
+                .prover_issued
+                .checked_sub(self.opening_prover)
+                .ok_or(Error("checkpoint issuance underflow"))?;
+        }
+        let opening_prover = if height.is_multiple_of(RETAIN) {
+            supply.prover_issued
+        } else {
+            self.opening_prover
+        };
+        supply.issued = retained_issuance(height) + supply.prover_issued;
         if discard == 0 {
             let wrapped = self.wrapped || self.tip == MAX_HEIGHT;
-            supply.check(height, wrapped)?;
+            supply.check(height, wrapped, opening_prover)?;
+            self.opening_prover = opening_prover;
             for (index, balance) in changes {
                 self.balances[index] = balance;
             }
@@ -448,6 +520,7 @@ impl PoolLedger {
         next.balances.push_back(credit);
         next.tip = height;
         next.supply = supply;
+        next.opening_prover = opening_prover;
         next.immature = immature;
         next.closing_advance = closing_advance;
         next.cut(height, discard)?;
@@ -497,6 +570,8 @@ impl PoolLedger {
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         self.supply.expired.encode(out);
         self.supply.reduced.encode(out);
+        #[cfg(feature = "paid-checkpoints")]
+        self.opening_prover.encode(out);
         for balance in &self.balances {
             balance.encode(out);
         }
@@ -512,14 +587,27 @@ impl PoolLedger {
             wrapped: false,
             supply: Supply {
                 issued: retained_issuance(height),
+                prover_issued: 0,
                 expired: u64::decode(input)?,
                 reduced: u64::decode(input)?,
                 remaining: 0,
             },
+            opening_prover: 0,
             balances: VecDeque::new(),
             immature: Immature::default(),
             closing_advance: 0,
         };
+        #[cfg(feature = "paid-checkpoints")]
+        {
+            let prover = u64::decode(input)?;
+            require(
+                prover <= CAPACITY - RETAIN * subsidy(height),
+                "invalid checkpoint issuance at cut",
+            )?;
+            result.opening_prover = prover;
+            result.supply.prover_issued = prover;
+            result.supply.issued += prover;
+        }
         for _ in first_retained(height)..=height {
             result.balances.push_back(u64::decode(input)?);
         }
@@ -531,4 +619,93 @@ impl PoolLedger {
         )?;
         Ok(result)
     }
+}
+
+#[cfg(all(test, feature = "paid-checkpoints"))]
+#[test]
+fn paid_public_issuance_survives_two_cuts_and_rejects_excess_credit() -> Result<()> {
+    use crate::protocol::MAX_PROVER_REWARD;
+    let mut pools = PoolLedger::default();
+    let ages = SpendAges::default();
+    let max = MAX_PROVER_REWARD;
+    assert!(
+        pools
+            .apply_issuance(1, INITIAL_SUBSIDY + max + 1, 0, [], ages, max + 1)
+            .is_err()
+    );
+    assert!(
+        pools
+            .apply_issuance(1, INITIAL_SUBSIDY + 1, 0, [], ages, 0)
+            .is_err()
+    );
+    assert!(
+        pools
+            .apply_issuance(1, INITIAL_SUBSIDY, 0, [], ages, 1)
+            .is_err()
+    );
+    assert_eq!(pools.supply(), Supply::default());
+    // With no earlier prover issuance, the first advancing proof can
+    // cover the full initial schedule on every strand at once.
+    let first = crate::protocol::HISTORY_LIMIT * crate::protocol::STRANDS as u64;
+    assert_eq!(first, 5_529_600);
+    let mut carry = 0;
+    for h in 1..=3 * RETAIN {
+        let payment = if h == 2 * RETAIN + 1 { first } else { 0 };
+        let incoming = (carry != 0).then_some((h - 1, carry));
+        carry += subsidy(h) + payment;
+        pools.apply_issuance(h, carry, 0, incoming, ages, payment)?;
+        let expected = if h > 2 * RETAIN { first } else { 0 };
+        assert_eq!(pools.supply().prover_issued, expected);
+        if h.is_multiple_of(RETAIN) {
+            assert_eq!(pools.supply().issued, carry);
+            assert_eq!(pools.supply().remaining, carry);
+            let mut bytes = Vec::new();
+            pools.encode(&mut bytes);
+            pools = PoolLedger::read(h, &mut Reader::new(&bytes))?;
+            assert_eq!(pools.supply().prover_issued, expected);
+            carry = 0;
+        }
+    }
+    assert_eq!(pools.supply().expired, RETAIN * INITIAL_SUBSIDY);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "paid-checkpoints"))]
+#[test]
+fn paid_claims_leave_the_full_mining_schedule_available() -> Result<()> {
+    use crate::protocol::{HISTORY_LIMIT, MAX_PROVER_REWARD};
+    let mut pools = PoolLedger::default();
+    let ages = SpendAges::default();
+    let mut carry = 0;
+    let mut h = 1;
+    // Numerical stress case, independent of receipt arrival or mining rates.
+    while pools.prover_room() > 0 {
+        let amount = pools.prover_room().min(MAX_PROVER_REWARD);
+        let incoming = (carry != 0).then_some((h - 1, carry));
+        carry += INITIAL_SUBSIDY + amount;
+        pools.apply_issuance(h, carry, 0, incoming, ages, amount)?;
+        h += 1;
+    }
+    assert_eq!(
+        pools.supply().prover_issued,
+        crate::amount::INITIAL_PROVER_ROOM
+    );
+    let incoming = [(h - 1, carry)];
+    assert!(
+        pools
+            .apply_issuance(h, carry + INITIAL_SUBSIDY + 1, 0, incoming, ages, 1)
+            .is_err()
+    );
+    assert_eq!(pools.prover_room(), 0);
+    for height in h..=HISTORY_LIMIT {
+        if height == RETAIN + 1 {
+            carry = 0;
+        }
+        let incoming = (carry != 0).then_some((height - 1, carry));
+        carry += INITIAL_SUBSIDY;
+        pools.apply_issuance(height, carry, 0, incoming, ages, 0)?;
+    }
+    assert!(pools.prover_room() >= MAX_PROVER_REWARD);
+    assert_eq!(pools.supply().prover_issued, 0);
+    Ok(())
 }

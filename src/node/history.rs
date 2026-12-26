@@ -78,7 +78,7 @@ impl History {
             for master in chain.masters() {
                 require(history.ready(master), "unknown ticket side reference")?;
                 #[cfg(feature = "paid-checkpoints")]
-                {
+                if master.checkpoint_id() != [0; 32] {
                     let proof = chain
                         .checkpoint_at(master.height())
                         .ok_or(Error("missing checkpoint"))?;
@@ -226,8 +226,9 @@ impl History {
         require(self.ready(block.master()), "unknown ticket side reference")?;
         #[cfg(feature = "paid-checkpoints")]
         {
-            let proof = self.ledger(strand).resolve_checkpoint(block.master())?;
-            self.check_paid_master(block.master(), proof)?;
+            if let Some(proof) = self.ledger(strand).resolve_checkpoint(block.master())? {
+                self.check_paid_master(block.master(), proof)?;
+            }
         }
         let work = self.work()?;
         if work > u128::MAX - u128::from(u64::MAX) {

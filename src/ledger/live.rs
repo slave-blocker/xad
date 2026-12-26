@@ -38,7 +38,8 @@ pub struct LiveSupply {
 pub(super) fn maximum_reduction(height: u64) -> u64 {
     match height {
         0 | RETAIN => 0,
-        HISTORY_LIMIT => (HISTORY_LIMIT * INITIAL_SUBSIDY).saturating_sub(RETAINED_LIMIT),
+        HISTORY_LIMIT => (HISTORY_LIMIT * INITIAL_SUBSIDY + crate::amount::INITIAL_PROVER_ROOM)
+            .saturating_sub(RETAINED_LIMIT),
         _ => RESERVE,
     }
 }
@@ -173,7 +174,7 @@ impl Window {
         if self.seen < RETAIN {
             live.imported = add(live.imported, moved)?;
             let limit = if boundary == RETAIN {
-                RETAIN * INITIAL_SUBSIDY
+                RETAIN * INITIAL_SUBSIDY + crate::amount::INITIAL_PROVER_ROOM
             } else {
                 RETAINED_LIMIT
             };
@@ -261,18 +262,23 @@ impl Window {
             self.renew(boundary, height, moved)?;
         }
         let live = &mut self.live;
-        let issued = subsidy(height);
+        let issued = subsidy(height) + pool.prover_reward();
         let withdrawn = add(carry, moved)?;
         require(
-            pool.fees() <= withdrawn && reward == add(issued, pool.fees())?,
+            pool.fees() <= withdrawn && reward == add(subsidy(height), pool.fees())?,
             "incorrect live reward",
         )?;
         live.subsidies = add(live.subsidies, issued)?;
         live.current = add(withdrawn, issued)?;
         require(pool.created() == live.current, "incorrect live credit")?;
-        self.immature = self
-            .immature
-            .advance(height, live.current, moved, pool.fees(), ages)?;
+        self.immature = self.immature.advance_paid(
+            height,
+            live.current,
+            moved,
+            pool.fees(),
+            ages,
+            pool.prover_reward(),
+        )?;
         if height.is_multiple_of(RETAIN) {
             // Only the newly completed period survives. At N there has
             // been no cut yet, and the first period fits without reduction.

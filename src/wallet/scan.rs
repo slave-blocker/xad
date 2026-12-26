@@ -305,7 +305,8 @@ impl Observations {
                     reward.reward(),
                     reward.reward_outputs(),
                     chain.next_scale(),
-                )?;
+                )? + DecimalScale::at_height(reward_height)
+                    .value_at(reward.prover_reward(), chain.next_scale())?;
                 // Held receipts and reversed migrations already account for
                 // the wallet's own slots, even if it owns only part of a split.
                 let own = self
@@ -338,7 +339,8 @@ struct Period {
     wallet: u128,
     locked: u128,
     own_locked: u128,
-    rewards: VecDeque<(u64, usize, u128)>,
+    rewards: VecDeque<(u64, usize, u128, u64)>,
+    mature_provers: usize,
     bootstrap_inputs: usize,
     // One ceiling per height in this period, starting just after its boundary.
     unseen: Vec<u64>,
@@ -364,12 +366,31 @@ impl Period {
         }
     }
 
+    #[cfg(test)]
     fn advance_rewards(&mut self, height: u64, age: u64, reward: u64, outputs: usize, mined: u128) {
+        self.advance_with_prover(height, age, reward, outputs, mined, 0)
+    }
+
+    fn advance_with_prover(
+        &mut self,
+        height: u64,
+        age: u64,
+        reward: u64,
+        outputs: usize,
+        mined: u128,
+        prover: u64,
+    ) {
         // One ticket can release multiple past masters. Remove each once,
         // including every share of a split coinbase in the funding bounds.
         while self.rewards.len() >= age as usize {
-            let (total, count, own) = self.rewards.pop_front().expect("nonempty reward window");
-            self.locked -= u128::from(total);
+            let (total, count, own, bonus) =
+                self.rewards.pop_front().expect("nonempty reward window");
+            self.locked -= u128::from(total) + u128::from(bonus);
+            if bonus > 0 {
+                self.mature_provers += 1;
+                self.denominations.mature(height, bonus);
+                self.maturity.add(bonus, 1);
+            }
             self.own_locked -= own;
             for slot in 0..count as u32 {
                 let amount = reward_share(total, count, slot).expect("validated reward slot");
@@ -377,20 +398,21 @@ impl Period {
                 self.maturity.add(amount, 1);
             }
         }
-        self.rewards.push_back((reward, outputs, mined));
-        self.locked += u128::from(reward);
+        self.rewards.push_back((reward, outputs, mined, prover));
+        self.locked += u128::from(reward) + u128::from(prover);
         self.own_locked += mined;
     }
 
     fn check(&mut self, master: &SignedMaster, change: Changes) -> Option<ScanWarning> {
         let height = master.height();
         let credit = master.pool().created();
-        self.advance_rewards(
+        self.advance_with_prover(
             height,
             master.spend_ages().reward,
             master.reward(),
             master.reward_outputs(),
             change.mined,
+            master.prover_reward(),
         );
         if self.locked > u128::from(credit) {
             return warning(height, "fees exceed potentially mature backing");
@@ -470,8 +492,13 @@ mod tests {
         assert_eq!(period.locked, 2 * u128::from(TAIL_SUBSIDY));
         assert_eq!(period.own_locked, 2 * u128::from(share));
 
-        // Both prior rewards mature. The new coinbase splits 6,007 atoms
-        // into one share of 547 and ten shares of 546.
+        // The default split has eleven slots. The paid network keeps
+        // sixteen miner slots even when ordinary payments are included.
+        let (largest, pair) = if cfg!(feature = "paid-checkpoints") {
+            (376, 752)
+        } else {
+            (547, 1093)
+        };
         let activity = maturity::Activity {
             inputs: 3,
             payments: 3,
@@ -479,14 +506,14 @@ mod tests {
             moved: 0,
             fees: 7,
         };
-        period.advance_rewards(first + 2, 1, TAIL_SUBSIDY + 7, coinbase_outputs(5), 547);
+        period.advance_rewards(first + 2, 1, TAIL_SUBSIDY + 7, coinbase_outputs(5), largest);
         assert_eq!(period.locked, 6007);
-        assert_eq!(period.own_locked, 547);
+        assert_eq!(period.own_locked, largest);
         let limits = period.payment_limits(SPEND_AGE, 3 * TAIL_SUBSIDY, activity)?;
         assert_eq!(limits.batch, 3 * share - 7);
         assert_eq!(limits.output, share);
 
-        // No subsequent release can add the 547-atom share twice.
+        // No subsequent release can add the largest share twice.
         for age in 1..=REWARD_AGE {
             period.advance_rewards(first + 2 + age, age, TAIL_SUBSIDY, coinbase_outputs(0), 0);
             assert_eq!(period.locked, u128::from(age * TAIL_SUBSIDY));
@@ -496,7 +523,7 @@ mod tests {
                 (3 + age) * TAIL_SUBSIDY,
                 maturity::Activity::default(),
             )?;
-            assert_eq!(limits.window.mature_total(2), 547 + 546);
+            assert_eq!(limits.window.mature_total(2), pair);
         }
         Ok(())
     }
@@ -508,7 +535,7 @@ mod tests {
             let height = HISTORY_LIMIT + 1 + offset;
             let mut activity = maturity::Activity::default();
             if offset == REWARD_AGE {
-                // Five payment outputs leave eleven shares of 6,007 atoms.
+                // Five payment outputs accompany the 6,007-atom miner reward.
                 activity.inputs = 3;
                 activity.payments = 3;
                 activity.outputs = 5;
@@ -532,8 +559,14 @@ mod tests {
                 assert_eq!(limits.batch, 3 * 375 - 7);
                 assert_eq!(limits.output, 375);
             } else if offset == 2 * REWARD_AGE {
-                // Only one slot gets the extra atom.
-                assert_eq!(limits.output, 547 + 546);
+                assert_eq!(
+                    limits.output,
+                    if cfg!(feature = "paid-checkpoints") {
+                        376 + 376
+                    } else {
+                        547 + 546
+                    }
+                );
             } else {
                 assert_eq!(limits.batch, 0);
             }

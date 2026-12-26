@@ -126,8 +126,12 @@ The last two reports describe the actual, still empty strand. Run
 ## ZeroSync across eight strands
 
 **[Paid checkpoints](zerosync/PAID.md)** are available on a separate local
-network. Run `./zerosync/run.sh paid-demo` to see a proof advance, the
-reward split change with freshness and a peer earn mempool ranking credit.
+network. RandomX mining continues with or without a checkpoint. A verified
+ZeroSync proof earns its beneficiary one atom per newly covered master
+across the eight strands. Covering the entire first 691,200 masters of
+each strand in one proof would pay 552.96 XAD. Miners keep the full
+scheduled subsidy and fees. Run `./zerosync/run.sh paid-demo` to see both
+payments and the relay credit used to break public mempool ranking ties.
 The following overview describes the default network.
 
 **One checkpoint covers all eight tips at once.** A node that has already

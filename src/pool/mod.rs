@@ -11,10 +11,11 @@ pub struct MasterPool {
     created: u64,
     entries: BTreeMap<u64, u64>,
     fees: u64,
+    prover: u64,
 }
 
 const NUMERIC: u32 = 1 << 31;
-pub(crate) const HEADER_BYTES: usize = 8 + 4 + 8;
+pub(crate) const HEADER_BYTES: usize = 8 + 4 + 8 + 8 * cfg!(feature = "paid-checkpoints") as usize;
 pub(crate) const SLOT_BYTES: usize = 8 + 8;
 
 impl Encode for MasterPool {
@@ -22,6 +23,8 @@ impl Encode for MasterPool {
         self.created.encode(out);
         (NUMERIC | self.entries.len() as u32).encode(out);
         self.fees.encode(out);
+        #[cfg(feature = "paid-checkpoints")]
+        self.prover.encode(out);
         for (height, amount) in &self.entries {
             height.encode(out);
             amount.encode(out);
@@ -39,6 +42,15 @@ impl Decode for MasterPool {
             "invalid expiry pool layout",
         )?;
         let fees = u64::decode(input)?;
+        let prover = if cfg!(feature = "paid-checkpoints") {
+            u64::decode(input)?
+        } else {
+            0
+        };
+        require(
+            prover <= crate::protocol::MAX_PROVER_REWARD,
+            "checkpoint subsidy exceeds possible coverage",
+        )?;
         let mut entries = BTreeMap::new();
         let mut previous = 0;
         for _ in 0..count {
@@ -53,6 +65,7 @@ impl Decode for MasterPool {
             created,
             entries,
             fees,
+            prover,
         };
         // The enclosing master checks which of the two rates applies.
         require(
@@ -67,6 +80,10 @@ impl MasterPool {
     /// Includes unspent carry, migrated funds and this master's subsidy.
     pub fn created(&self) -> u64 {
         self.created
+    }
+
+    pub fn prover_reward(&self) -> u64 {
+        self.prover
     }
 
     pub fn fees(&self) -> u64 {
@@ -92,7 +109,22 @@ impl MasterPool {
         require(self.fees <= withdrawn, "unfunded miner fees")?;
         self.created
             .checked_sub(withdrawn)
+            .and_then(|v| v.checked_sub(self.prover))
             .ok_or(Error("incorrect master pool balance"))
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) fn issue_checkpoint(&mut self, amount: u64) -> Result<()> {
+        require(
+            self.prover == 0 && amount <= crate::protocol::MAX_PROVER_REWARD,
+            "invalid checkpoint subsidy",
+        )?;
+        self.created = self
+            .created
+            .checked_add(amount)
+            .ok_or(Error("pool overflow"))?;
+        self.prover = amount;
+        Ok(())
     }
 
     pub(crate) fn check_balance(&self, height: u64, fees: u64) -> Result<()> {

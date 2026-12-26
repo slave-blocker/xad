@@ -57,7 +57,7 @@ pub(crate) struct Ticket {
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) checkpoint: Hash,
     #[cfg(feature = "paid-checkpoints")]
-    pub(crate) lag: u8,
+    pub(crate) covered: u64,
     tips: Tips,
     owner: Point,
     nonce: u64,
@@ -72,7 +72,7 @@ impl Encode for Ticket {
         #[cfg(feature = "paid-checkpoints")]
         {
             self.checkpoint.encode(out);
-            self.lag.encode(out);
+            self.covered.encode(out);
         }
         self.owner.encode(out);
         self.nonce.encode(out);
@@ -94,7 +94,7 @@ impl Ticket {
             #[cfg(feature = "paid-checkpoints")]
             checkpoint: input.array()?,
             #[cfg(feature = "paid-checkpoints")]
-            lag: u8::decode(input)?,
+            covered: u64::decode(input)?,
             owner: Point::decode(input)?,
             nonce: u64::decode(input)?,
             renewals: if bound {
@@ -133,7 +133,7 @@ impl Ticket {
         require(self.parent(strand) == parent, "wrong ticket parent")?;
         #[cfg(feature = "paid-checkpoints")]
         require(
-            self.checkpoint != [0; 32] && self.lag < crate::zerosync::MAX_LAG,
+            self.checkpoint != [0; 32] || self.covered == 0,
             "invalid checkpoint ticket",
         )?;
         let digest = match merged {
@@ -157,6 +157,8 @@ pub struct Candidate {
     pub(crate) receipt: Option<std::sync::Arc<crate::zerosync::Checkpoint>>,
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) attach: bool,
+    #[cfg(feature = "paid-checkpoints")]
+    pub(crate) prover_reward: u64,
     secret: Zeroizing<Scalar>,
 }
 
@@ -168,7 +170,7 @@ impl Candidate {
             #[cfg(feature = "paid-checkpoints")]
             checkpoint: [0; 32],
             #[cfg(feature = "paid-checkpoints")]
-            lag: 0,
+            covered: 0,
             owner: G * *secret,
             nonce: 0,
             renewals: Vec::new(),
@@ -178,6 +180,8 @@ impl Candidate {
             receipt: None,
             #[cfg(feature = "paid-checkpoints")]
             attach: true,
+            #[cfg(feature = "paid-checkpoints")]
+            prover_reward: 0,
             ticket: Box::new(ticket),
             secret,
         }
@@ -186,10 +190,17 @@ impl Candidate {
     #[cfg(feature = "paid-checkpoints")]
     pub fn bind_checkpoint(&mut self, node: &crate::node::Node) -> Result<()> {
         require(self.ticket.tips == node.tips(), "ticket tips changed")?;
-        let proof = node.mining_checkpoint()?;
-        self.ticket.checkpoint = proof.id();
-        self.ticket.lag = node.history.checkpoint_lag(&self.ticket.tips, proof)?;
-        self.receipt = Some(std::sync::Arc::new(proof.clone()));
+        node.ensure_running()?;
+        self.ticket.checkpoint = [0; 32];
+        self.ticket.covered = 0;
+        self.receipt = None;
+        if let Some(proof) = node.zerosync()
+            && let Ok((covered, _)) = node.paid_terms()
+        {
+            self.ticket.checkpoint = proof.id();
+            self.ticket.covered = covered;
+            self.receipt = Some(std::sync::Arc::new(proof.clone()));
+        }
         Ok(())
     }
 

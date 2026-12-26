@@ -1,6 +1,6 @@
 # XAD ZeroSync on CPU
 
-For mandatory receipts, freshness-based rewards and mempool peer ranking,
+For optional proofs with coverage-based XAD rewards and mempool peer ranking,
 see the separate [paid checkpoint network](PAID.md). This guide describes
 the default version 2 network.
 

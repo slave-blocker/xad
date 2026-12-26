@@ -10,8 +10,6 @@ mod consensus;
 )]
 mod protocol;
 #[cfg(feature = "paid-checkpoints")]
-pub use consensus::MAX_LAG;
-#[cfg(feature = "paid-checkpoints")]
 pub(crate) use consensus::{ReceiptRef, attachment_bytes, read_attachment, write_attachment};
 #[cfg(feature = "zerosync-prover")]
 mod prover;
@@ -117,6 +115,11 @@ impl Checkpoint {
     }
 
     fn retained_by(&self, node: &Node) -> bool {
+        // The guest pins the root even when the first prover joins after a cut.
+        #[cfg(feature = "paid-checkpoints")]
+        if self.checkpoints() == 1 {
+            return self.state.last.view == genesis().last.view;
+        }
         let labels = self.heights().map(protocol::label);
         node.history.matches_checkpoint(&labels, self.tips()) && self.matches_history(&node.history)
     }
@@ -207,10 +210,17 @@ impl Node {
             if self.halt_proof().is_some() {
                 return None;
             }
-            self.checkpoint
-                .as_ref()
-                .filter(|p| p.follows(committed))
-                .or(committed)
+            let mut best = committed;
+            for proof in self.checkpoint.iter().chain(
+                Strand::all()
+                    .into_iter()
+                    .filter_map(|s| self.ledger(s).active_checkpoint()),
+            ) {
+                if proof.follows(committed) && best.is_none_or(|old| proof.preferred_to(old)) {
+                    best = Some(proof);
+                }
+            }
+            best
         }
         #[cfg(not(feature = "paid-checkpoints"))]
         self.checkpoint.as_ref()
@@ -231,7 +241,7 @@ impl Node {
             return Ok(false);
         }
         #[cfg(feature = "paid-checkpoints")]
-        self.history.checkpoint_lag(&self.tips(), &next)?;
+        self.history.checkpoint_coverage(&self.tips(), &next)?;
         self.checkpoint = Some(next);
         Ok(true)
     }

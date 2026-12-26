@@ -1,9 +1,16 @@
 # Paid checkpoints on the local XAD development network
 
-Enable `paid-checkpoints` to run a separate network with its own genesis IDs,
-master encoding and pinned recursive guest. Every master on this network
-requires both a valid RandomX ticket and a verified checkpoint. The default
-build keeps [version 2](README.md) receipts optional.
+RandomX mining continues with no receipt, a reused receipt or a stale
+receipt. The miner keeps the entire scheduled subsidy plus validated fees.
+A verified ZeroSync proof earns a separate XAD payment for newly covered
+masters. SHA-256d adds checkpoint work and has no separate subsidy.
+Both amounts enter the same public expiry pools.
+
+The `paid-checkpoints` feature selects an isolated network with separate
+genesis IDs and master encoding. The new masters use formats 0x50 and 0x40
+with the existing version 3 recursive guest. Start a new local chain. Earlier
+split-reward masters are incompatible. The default [version 2](README.md)
+network keeps its existing issuance rules.
 
 ## Try it
 
@@ -16,15 +23,17 @@ Run from the repository root with the [local toolchain](README.md#run-it).
 
 The demo uses a real signed master and two saved receipts. Two nodes
 synchronize, advance the checkpoint and check a new master. The tests
-include replay, payout redirection, expiration, snapshot restore, a
+include replay, payout redirection, reorganization, snapshot restore, a
 synthetic cutoff boundary and the mempool ranking rule.
 
 `./zerosync/run.sh paid-prove` makes both proofs again with disposable
 wallets and verifies what each wallet received. It uses the local CPU and
 r0vm. For a manual session use `./zerosync/run.sh paid-shell`, create a
-wallet with `wallet new NAME`, then run `zerosync prove NAME` before the
-first ticket. After a master commits that receipt, the same command can
-prove the latest tips. `zerosync` displays the lag and payout.
+wallet with `wallet new NAME`, then run `zerosync prove NAME` to start
+the checkpoint chain. The first receipt covers genesis even if mining has
+already started. After settlement, the same command proves the latest
+eight tips. `zerosync` displays the new coverage, paying strand and
+claimable amount.
 Proving is manual. Receiving a packet never starts a prover.
 
 ## From proof to payment
@@ -34,43 +43,85 @@ Proving is manual. Receiving a packet never starts a prover.
    One 84-byte SHA-256d header binds the previous ID, a fingerprint of all
    eight positions and period seals, the payout address, time, target and
    nonce. The proof adds exactly `2^bits` to the 320-bit work total.
-2. Before searching for a RandomX nonce, the miner binds the checkpoint ID
-   and lag to the ticket. This also applies to merged mining. The first
-   use on each strand carries the receipt. Reuse on that strand adds only
-   37 bytes for the ID, lag and empty attachment length.
-3. The [node](../src/zerosync/consensus.rs) checks the eight ticket parents,
-   including their side dependencies. Their highest verified checkpoint
-   work defines the watermark. Smaller checkpoint ID breaks a tie. A ticket
-   may reuse the winner or carry its direct recursive successor. Changing
-   a strand's checkpoint requires strictly more work on that strand.
-   A later receipt arriving in a local cache cannot invalidate a ticket.
-4. Lag is the sum of uncovered masters between the proof and those eight
-   parents. Values 0 through 19 qualify. At 20 the miner needs an extension.
-   Concurrent miners can see different parents, so this is a bound on a
-   ticket's view, not a global count of payouts or a five-minute timer.
-5. The [coinbase](../src/block/miner.rs) splits subsidy plus fees into 16
-   outputs, with spare atoms assigned first. The prover receives the first
-   slots and the miner the remainder. Nodes reproduce the prover's outputs
-   from the ticket, slot number and public payout address. Changing the
-   destination fails validation. These payouts are publicly linkable.
-   A reorganization removes payments with the masters that issued them.
+2. Before searching for a RandomX nonce a miner may bind the checkpoint ID
+   and coverage count to the ticket. An empty reference with zero coverage
+   requests no reward. This path remains available even when a node has
+   cached a valid proof. The RandomX target is independent of the proof.
+   Changing the ticket reference changes the hash input.
+3. The [node](../src/zerosync/consensus.rs) verifies a referenced proof
+   against the eight parents in the ticket. It checks that every covered
+   tip belongs to that history. It derives new coverage by subtracting
+   the previous settled proof’s logical heights from the new ones. A new
+   ID on a strand carries the receipt. Reuse inherits the verified receipt
+   by ID. A false payment, fabricated receipt or incorrect coverage
+   invalidates the block.
+4. Checkpoint number `n`, starting at 1, settles on strand `(n − 1) mod 8`.
+   Every strand can reference a pending proof. Only the assigned strand's
+   first reference settles it. Competing claims for that number must
+   compete on the same native branch. A master without a reference preserves
+   the settlement record. The next checkpoint must directly extend the
+   highest settled receipt in its ticket ancestry and add work. A delayed
+   paying strand can delay checkpoint progress. It cannot stop RandomX.
+5. The [coinbase](../src/block/miner.rs) retains 16 miner outputs. A positive
+   prover subsidy adds a 17th output at index 16. The ticket, index and
+   public address determine the destination, which makes these rewards
+   publicly linkable. A reorganization removes a payment with its master.
 
-The chosen reward curve uses the new checkpoint's required work, independent
-of a lucky nonce or time spent. At lag zero round `16 × work / (2^20 + work)`
-to the nearest slot and clamp to 1 through 15. Multiply that count by
-`(20 − lag) / 20`, round down and keep at least one slot. Whole slots give
-neighboring lags the same payout in some cases.
+## What earns a reward
 
-| Target bits | Lag 0 | Lag 1 | Lag 10 | Lag 19 |
-|---|---:|---:|---:|---:|
-| 19 | 5 | 4 | 2 | 1 |
-| 20 | 8 | 7 | 4 | 1 |
-| 21 | 11 | 10 | 5 | 1 |
+Each native master counts once when a new receipt first covers it.
+For example, advances of 3, 5 and 2 masters on three strands, with five
+unchanged strands, give 10 newly covered masters. The node uses logical
+heights recorded in both recursive statements, so crossing a native
+height rollover preserves the count. The genesis receipt and references
+to an already settled checkpoint cover zero new masters and mint nothing.
 
-At 20 bits a fresh proof earns 13.2 XAD from an initial 26.4 XAD master
-with no fees. Total issuance stays the same. Miners earn more by reusing an
-older eligible proof, so the rule alone cannot guarantee immediate inclusion
-of a newer one.
+One SHA-256d header binds the entire batch. Its difficulty changes how
+much work the checkpoint adds to the chain. The payment goes to the prover
+for extending verified coverage. Difficulty, nonce attempts, proof time
+and distance from the latest tips have no effect on the payout. Masters
+mined while the prover runs remain available for the next proof.
+
+## Issuance in atoms
+
+The prover earns **one atom per newly covered master**. The first
+settlement on the assigned strand pays the entire sum to the address
+in the receipt. One wallet can earn both the mining and proof rewards.
+
+| New masters across all strands | Prover atoms | Prover XAD |
+|---:|---:|---:|
+| 0 | 0 | 0.0000 |
+| 1 | 1 | 0.0001 |
+| 41 | 41 | 0.0041 |
+| 5,760 (one target day) | 5,760 | 0.5760 |
+| 8 × 345,600 (16 months) | 2,764,800 | 276.4800 |
+| 8 × 691,200 (first subsidy interval) | 5,529,600 | 552.9600 |
+
+For example, suppose the only settled receipt covers genesis and all
+eight strands reach the first cutoff. The next proof at exactly those
+tips earns 552.96 XAD in a single payment. Discarding the older half
+of each strand leaves its logical height intact. If proving starts late,
+settle the zero-reward genesis receipt first. The actual count includes
+any additional masters in the captured tips.
+
+The reward keeps increasing past 40 masters. The
+[guest height encoding](../src/zerosync/protocol.rs)
+limits one step from genesis to 2,419,200 masters per strand, at most
+19,353,600 atoms across eight strands. After rotation the guest can
+distinguish less than one full four-period cycle between successive
+rotating positions. A long pause spanning an entire cycle can lose
+coverage information. Do not rely on indefinite catch-up.
+
+`pool STRAND HEIGHT` shows both allocations and `supply STRAND` audits the
+two retained issuance totals. Fees come from withdrawals. The
+[public replay](../src/ledger/pools.rs) protects the 184,467,440,737-atom
+ceiling per strand by reserving all remaining miner subsidies through
+the next cutoff. If the full payment cannot fit, the local miner leaves
+the receipt out. The proof can settle later if it is still eligible.
+There is no partial payment. At a cut, the reserve covers the next
+345,600 mining subsidies plus space for one maximum-span proof.
+This additional reserve can increase the reduction applied to retained
+funds when the strand is close to capacity.
 
 ## Mempool and relay
 
@@ -92,13 +143,15 @@ prover payment. Peer scores never enter block validation or fork choice.
 
 ## Timing and limits
 
-One local CPU run with two worker threads produced these measurements. The two rows represent
-different workloads and do not establish a steady-state average.
+These two-thread CPU measurements use the same guest. The successor
+covered one new master on strand 0. Replaying it under the one-atom
+rule pays one atom on strand 1.
+The two samples do not establish a steady-state average.
 
 | Receipt | SHA-256d search | Recursive proving | Packet bytes |
 |---|---:|---:|---:|
 | Genesis | 3.13 s | 144.50 s | 280,462 |
-| First successor | 0.55 s | 199.30 s | 280,460 |
+| First successor | 1.28 s | 201.96 s | 280,460 |
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
 The target can change every 16 checkpoints. A span below 2,250 seconds
@@ -106,27 +159,25 @@ raises the difficulty by one bit and a span above 9,000 lowers it by one.
 The first window excludes the untimed genesis. These are checkpoint
 timestamps. The target does not directly adjust the CPU cost of recursion.
 
-At 15 seconds per master, 199 seconds corresponds to about 13 masters.
-If a proof arrives 13 behind, only seven more fit in that view before the
-next proof is needed. A single serial prover at this speed can stall mining.
-For a rough steady-state budget, a checkpoint must last through its own
-proving time and the next proof's production. The 300-second window leaves
-about 150 seconds per proof before inclusion or propagation delays. This is
-an estimate at the target block rate. Block intervals vary. The CPU prover
-parallelizes parts of a single proof, so more resources could reduce latency
-without a consensus change. Scaling beyond two threads is unmeasured.
+At 15 seconds per master, 202 seconds corresponds to about 13 masters.
+Masters added during proving can earn a reward in the next checkpoint.
+The strand can keep mining. The CPU prover parallelizes
+parts of one proof. A prior comparison measured 442.53, 228.08 and 158.99
+seconds on one, two and three physical cores for the same statement.
 
 Only the nonce search has a random number of trials. Recursive proving
 runs a prescribed computation. Two provers can compete on hardware speed,
-view freshness and delivery time. A miner chooses which eligible receipt
+coverage and delivery time. A miner chooses which eligible receipt
 to bind. Finishing first gives no automatic right to payment. The first
-measured master was 285,660 bytes. Each of the eight
+new-format master was 285,675 bytes. Each of the eight
 strands can require a separate copy of the same receipt.
 
 The guest checks SHA-256d linkage, work and the committed view. Nodes still
 validate native ancestry, RandomX, signatures, payments and fees. A receipt
-cannot reconstruct the ledger. Paid replay needs the other strands via
+cannot reconstruct the ledger. External replay of referenced proofs needs
+the other strands via
 `Replay::verify_against`. Cutoff boundaries retain a verified receipt and
 restoring expired references requires independent local pins. The cutoff test
 uses a synthetic native height with a real receipt. A full production-length
-paid cutoff has not been run.
+paid cutoff has not been run. A separate integer replay runs through two
+cutoffs and applies a 5,529,600-atom payment just after the first cut.

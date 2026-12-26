@@ -54,7 +54,9 @@ impl Decode for Coinbase {
         let amount = u64::decode(input)?;
         let count = usize::from(u8::decode(input)?);
         require(
-            height != 0 && (1..=MIN_BLOCK_OUTPUTS).contains(&count),
+            height != 0
+                && (1..=MIN_BLOCK_OUTPUTS + usize::from(cfg!(feature = "paid-checkpoints")))
+                    .contains(&count),
             "wrong coinbase output count",
         )?;
         let outputs = (0..count)
@@ -113,16 +115,31 @@ impl Slave {
         self.coinbase.as_ref()
     }
 
-    pub(crate) fn check_coinbase(&self, strand: Strand, total: u64, count: usize) -> Result<()> {
+    pub(crate) fn check_coinbase(
+        &self,
+        strand: Strand,
+        total: u64,
+        count: usize,
+        prover: u64,
+    ) -> Result<()> {
         let tx = self.coinbase().ok_or(Error("missing coinbase"))?;
         require(self.transactions.is_empty(), "mixed coinbase slave")?;
         require(
             tx.strand == strand && tx.height == self.height,
             "wrong coinbase context",
         )?;
-        require(tx.amount == total, "incorrect coinbase amount")?;
-        require(tx.outputs.len() == count, "wrong coinbase output count")?;
-        for (i, output) in tx.outputs().iter().enumerate() {
+        require(
+            Some(tx.amount) == total.checked_add(prover),
+            "incorrect coinbase amount",
+        )?;
+        require(
+            tx.outputs.len() == count + usize::from(prover > 0),
+            "wrong coinbase output count",
+        )?;
+        if prover > 0 {
+            tx.outputs[count].check_reward(prover)?;
+        }
+        for (i, output) in tx.outputs().iter().take(count).enumerate() {
             let amount =
                 reward_share(total, count, i as u32).ok_or(Error("invalid reward slot"))?;
             output.check_reward(amount)?;
@@ -156,36 +173,39 @@ fn rejects_wrong_reward_count_total_or_remainder_order() -> Result<()> {
         DecimalScale::at_height(height),
         &mut rand_core::OsRng,
     )?;
-    slave.check_coinbase(strand, 6000, 11)?;
-    assert!(slave.check_coinbase(strand, 6000, 10).is_err());
-    assert!(slave.check_coinbase(strand, 6001, 11).is_err());
+    slave.check_coinbase(strand, 6000, 11, 0)?;
+    assert!(slave.check_coinbase(strand, 6000, 10, 0).is_err());
+    assert!(slave.check_coinbase(strand, 6001, 11, 0).is_err());
     // The total is still 6000 but the extra atom belongs in an earlier slot.
     slave.coinbase.as_mut().unwrap().outputs.swap(0, 10);
-    assert!(slave.check_coinbase(strand, 6000, 11).is_err());
+    assert!(slave.check_coinbase(strand, 6000, 11, 0).is_err());
     Ok(())
 }
 
 #[cfg(feature = "paid-checkpoints")]
 impl Coinbase {
-    fn prover_outputs(
+    fn prover_output(
         &self,
         ticket: &crate::ticket::Ticket,
         proof: &crate::zerosync::Checkpoint,
         scale: DecimalScale,
-    ) -> Result<Vec<Output>> {
+        amount: u64,
+    ) -> Result<Output> {
         require(
-            self.outputs.len() == MIN_BLOCK_OUTPUTS && ticket.checkpoint == proof.id(),
+            ticket.checkpoint == proof.id()
+                && self.strand == proof.paying_strand()
+                && amount == ticket.covered,
             "wrong prover allocation",
         )?;
-        let seed = hash(b"prover/reward/v3", &[&ticket.bytes()]);
-        let payee = proof.beneficiary();
-        (0..proof.prover_slots(ticket.lag)?)
-            .map(|i| {
-                let amount = reward_share(self.amount, MIN_BLOCK_OUTPUTS, i as u32)
-                    .ok_or(Error("invalid prover slot"))?;
-                Output::prover_reward(payee, self.strand, amount, scale, &seed, i as u8)
-            })
-            .collect()
+        let seed = hash(b"prover/reward/v4", &[&ticket.bytes()]);
+        Output::prover_reward(
+            proof.beneficiary(),
+            self.strand,
+            amount,
+            scale,
+            &seed,
+            crate::protocol::PROVER_INDEX as u8,
+        )
     }
 }
 
@@ -196,15 +216,15 @@ impl Slave {
         ticket: &crate::ticket::Ticket,
         proof: &crate::zerosync::Checkpoint,
         scale: DecimalScale,
+        amount: u64,
     ) -> Result<()> {
         let tx = self.coinbase.as_mut().ok_or(Error("missing coinbase"))?;
-        for (slot, output) in tx
-            .prover_outputs(ticket, proof, scale)?
-            .into_iter()
-            .enumerate()
-        {
-            tx.outputs[slot] = output;
-        }
+        let output = tx.prover_output(ticket, proof, scale, amount)?;
+        tx.amount = tx
+            .amount
+            .checked_add(amount)
+            .ok_or(Error("coinbase overflow"))?;
+        tx.outputs.push(output);
         Ok(())
     }
 
@@ -213,19 +233,19 @@ impl Slave {
         ticket: &crate::ticket::Ticket,
         proof: &crate::zerosync::Checkpoint,
         scale: DecimalScale,
+        amount: u64,
     ) -> Result<()> {
-        let tx = self.coinbase().ok_or(Error("missing coinbase"))?;
-        for (slot, output) in tx
-            .prover_outputs(ticket, proof, scale)?
-            .into_iter()
-            .enumerate()
-        {
-            require(
-                tx.outputs[slot].bytes() == output.bytes(),
-                "incorrect prover payment",
-            )?;
+        if amount == 0 {
+            return Ok(());
         }
-        Ok(())
+        let tx = self.coinbase().ok_or(Error("missing coinbase"))?;
+        let expected = tx.prover_output(ticket, proof, scale, amount)?;
+        require(
+            tx.outputs
+                .get(MIN_BLOCK_OUTPUTS)
+                .is_some_and(|o| o.bytes() == expected.bytes()),
+            "incorrect prover payment",
+        )
     }
 }
 
@@ -233,15 +253,44 @@ impl Slave {
 #[test]
 fn paid_prover_output_cannot_be_redirected_to_the_miner() -> Result<()> {
     let block = super::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
-    let master = block.master();
-    let proof = master.attachment.as_deref().unwrap();
-    let scale = crate::node::Node::new().ledger(block.strand()).next_scale();
-    let mut slave = block.miner_slave().clone();
-    slave.check_prover(master.paid_ticket(), proof, scale)?;
-    slave.coinbase.as_mut().unwrap().outputs.swap(0, 15);
-    assert_eq!(
-        slave.check_prover(master.paid_ticket(), proof, scale),
-        Err(Error("incorrect prover payment"))
-    );
+    let mut ticket = block.master().paid_ticket().clone();
+    let proof =
+        crate::zerosync::Checkpoint::verify(include_bytes!("../../tests/paid/next.packet"))?;
+    ticket.checkpoint = proof.id();
+    // Isolate coinbase construction from proof validation. The synthetic
+    // large ticket exercises the first post-cut payment in one output.
+    let cut = crate::protocol::HISTORY_LIMIT;
+    for (height, covered) in [(1, 1), (cut + 1, cut * crate::protocol::STRANDS as u64)] {
+        ticket.covered = covered;
+        let scale = DecimalScale::at_height(height);
+        let mut slave = Slave::rewards(
+            height,
+            proof.paying_strand(),
+            crate::wallet::Wallet::new().address(),
+            subsidy(height),
+            MIN_BLOCK_OUTPUTS,
+            scale,
+            &mut rand_core::OsRng,
+        )?;
+        let bonus = ticket.covered;
+        slave.pay_prover(&ticket, &proof, scale, bonus)?;
+        slave.check_coinbase(
+            proof.paying_strand(),
+            subsidy(height),
+            MIN_BLOCK_OUTPUTS,
+            bonus,
+        )?;
+        slave.check_prover(&ticket, &proof, scale, bonus)?;
+        assert!(
+            slave
+                .check_prover(&ticket, &proof, scale, bonus + 1)
+                .is_err()
+        );
+        slave.coinbase.as_mut().unwrap().outputs.swap(0, 16);
+        assert_eq!(
+            slave.check_prover(&ticket, &proof, scale, bonus),
+            Err(Error("incorrect prover payment"))
+        );
+    }
     Ok(())
 }

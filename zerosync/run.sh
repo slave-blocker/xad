@@ -90,7 +90,8 @@ case "${1:-demo}" in
         export XAD_ZEROSYNC_GUEST="$CARGO_TARGET_DIR/$guest/guest/paid_guest"
         case "$1" in
             paid-test)
-                cargo test "${release[@]}" --features paid-checkpoints --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations
+                cargo test "${release[@]}" --features paid-checkpoints --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations \
+                    ledger::live::tests immature_reward_slots_round wallet::scan::tests::
                 exec cargo test "${release[@]}" --features paid-checkpoints --test paid_checkpoint
                 ;;
             paid-demo) exec cargo run "${release[@]}" --features paid-checkpoints --example paid_demo ;;

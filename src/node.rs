@@ -336,19 +336,19 @@ impl Node {
         #[cfg(feature = "paid-checkpoints")]
         let solution = {
             let mut solution = solution;
-            let proof = solution
-                .candidate
-                .receipt
-                .as_deref()
-                .ok_or(Error("missing paid checkpoint"))?;
-            require(
-                proof.id() == solution.ticket().checkpoint
-                    && self.history.checkpoint_lag(&tips, proof)? == solution.ticket().lag,
-                "wrong ticket checkpoint",
-            )?;
-            solution.candidate.attach = chain
-                .active_checkpoint()
-                .is_none_or(|old| old.id() != proof.id());
+            if let Some(proof) = solution.candidate.receipt.as_deref() {
+                require(
+                    proof.id() == solution.ticket().checkpoint
+                        && self.history.checkpoint_coverage(&tips, proof)?
+                            == solution.ticket().covered,
+                    "wrong ticket checkpoint",
+                )?;
+                solution.candidate.prover_reward =
+                    chain.claim_amount(proof, solution.ticket().covered);
+                solution.candidate.attach = chain
+                    .active_checkpoint()
+                    .is_none_or(|old| old.id() != proof.id());
+            }
             solution
         };
         let ages = self.history.ticket_ages(strand, chain.next_height(), tips);

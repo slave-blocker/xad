@@ -136,7 +136,10 @@ impl Packing {
     fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale, carry: u64) -> Self {
         let carry_bytes = usize::from(carry > 0) * SLOT_BYTES;
         let fixed = EMPTY_MASTER + carry_bytes + SLAVE_HEADER + COINBASE_HEADER;
-        let weight = fixed + MIN_BLOCK_OUTPUTS * reward_bytes(scale);
+        // Reserve space for the separate checkpoint output on the paid network.
+        let weight = fixed
+            + (MIN_BLOCK_OUTPUTS + usize::from(cfg!(feature = "paid-checkpoints")))
+                * reward_bytes(scale);
         let remaining = limit.min(MAX_BLOCK_BYTES).saturating_sub(weight);
         Self {
             height,

@@ -506,6 +506,12 @@ impl Console {
             ["supply", s] => {
                 let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
                 let supply = ledger.audit_supply()?;
+                #[cfg(feature = "paid-checkpoints")]
+                println!(
+                    "RandomX subsidies {} atoms   ZeroSync subsidies {} atoms",
+                    supply.issued - supply.prover_issued,
+                    supply.prover_issued
+                );
                 println!(
                     "Height {}   retained subsidies {}   remaining {}   last expiry {}   last reduction {} atoms",
                     ledger.number(),
@@ -578,7 +584,10 @@ impl Console {
                 let payments = pool
                     .created()
                     .checked_sub(reward)
+                    .and_then(|n| n.checked_sub(pool.prover_reward()))
                     .ok_or(Error("unfunded miner fees"))?;
+                #[cfg(feature = "paid-checkpoints")]
+                println!("ZeroSync {} atoms", pool.prover_reward());
                 println!(
                     "Miner {reward} atoms including {fees} in fees   backing after miner allocation {payments} atoms"
                 );

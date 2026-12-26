@@ -7,13 +7,27 @@ use crate::protocol::{
 };
 use crate::{Error, Result, require};
 
-/// One full period of new rewards must fit after each cut.
-pub const RESERVE: u64 = RETAIN * TAIL_SUBSIDY;
-// Preserve the original XAD ceiling, rounded down to a whole atom.
+// Protect the entire mining schedule plus enough space to resume with
+// one maximum-span receipt after a cut. Further proofs use free capacity.
+pub const RESERVE: u64 = RETAIN * TAIL_SUBSIDY + crate::protocol::MAX_PROVER_REWARD;
 pub const CAPACITY: u64 = 184_467_440_737;
-
-const _: () = assert!(HISTORY_LIMIT as u128 * INITIAL_SUBSIDY as u128 <= CAPACITY as u128);
 pub const RETAINED_LIMIT: u64 = CAPACITY - RESERVE;
+
+pub(crate) const INITIAL_PROVER_ROOM: u64 = if cfg!(feature = "paid-checkpoints") {
+    CAPACITY - HISTORY_LIMIT * INITIAL_SUBSIDY
+} else {
+    0
+};
+const _: () = assert!(INITIAL_PROVER_ROOM >= crate::protocol::MAX_PROVER_REWARD);
+
+/// Subsidies still due between the current tip and the next cut, inclusive.
+pub(crate) fn mining_reserve(tip: u64) -> u64 {
+    if tip < HISTORY_LIMIT {
+        (HISTORY_LIMIT - tip) * INITIAL_SUBSIDY
+    } else {
+        (RETAIN - tip % RETAIN) * TAIL_SUBSIDY
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ratio {

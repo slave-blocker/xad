@@ -107,13 +107,13 @@ impl PendingLid {
             "unknown renewal ticket reference",
         )?;
         #[cfg(feature = "paid-checkpoints")]
-        {
+        if request.ticket.checkpoint != [0; 32] {
             let ticket = &request.ticket;
             let tips = Strand::all().map(|s| ticket.parent(s));
             let proof = node.mining_checkpoint()?;
             require(
                 ticket.checkpoint == proof.id()
-                    && node.history.checkpoint_lag(&tips, proof)? == ticket.lag,
+                    && node.history.checkpoint_coverage(&tips, proof)? == ticket.covered,
                 "unverified renewal checkpoint",
             )?;
         }

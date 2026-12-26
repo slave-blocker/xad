@@ -9,13 +9,12 @@ use crate::ticket::Tips;
 use crate::{Error, Result, require};
 use std::sync::Arc;
 
-pub const MAX_LAG: u8 = 20;
 pub(crate) type ReceiptRef = Arc<Checkpoint>;
 
-// The ticket contains the ID and lag. Only the first use on a strand
+// The ticket contains the ID and new coverage. Only the first use on a strand
 // transports a new seal. All subsequent references inherit it by ID.
 pub(crate) fn attachment_bytes(receipt: Option<&Checkpoint>) -> usize {
-    32 + 1 + 4 + receipt.map_or(0, |p| p.as_bytes().len())
+    32 + 8 + 4 + receipt.map_or(0, |p| p.as_bytes().len())
 }
 
 pub(crate) fn write_attachment(receipt: Option<&ReceiptRef>, out: &mut Vec<u8>) {
@@ -33,21 +32,24 @@ pub(crate) fn read_attachment(input: &mut Reader<'_>) -> Result<Option<ReceiptRe
     Ok(Some(Arc::new(Checkpoint::verify(input.take(len)?)?)))
 }
 
-// Each additional bit doubles the new work. Round the fresh share to a whole
-// slot, then pay only whole slots remaining as the proof ages.
-fn slots(bits: u32, lag: u8) -> Result<usize> {
-    require(lag < MAX_LAG, "checkpoint expired")?;
-    // The payout is already capped at 15 slots by 26 bits.
-    let work = 1u64 << bits.min(26);
-    let base = 1u64 << 20;
-    let denominator = base + work;
-    let fresh = ((16 * work + denominator / 2) / denominator).clamp(1, 15);
-    Ok((fresh * u64::from(MAX_LAG - lag) / u64::from(MAX_LAG)).max(1) as usize)
+fn new_masters(previous: &[u64; STRANDS], current: &[u64; STRANDS]) -> Result<u64> {
+    current
+        .iter()
+        .zip(previous)
+        .try_fold(0u64, |sum, (&new, &old)| {
+            let delta = new
+                .checked_sub(old)
+                .ok_or(Error("checkpoint height decreased"))?;
+            sum.checked_add(delta)
+                .ok_or(Error("checkpoint coverage overflow"))
+        })
 }
 
 impl Checkpoint {
-    pub fn prover_slots(&self, lag: u8) -> Result<usize> {
-        slots(self.difficulty_bits(), lag)
+    /// The ordinal, independent of the nonce, assigns exactly one paying
+    /// strand. Competing claims for this ordinal must share a native fork.
+    pub fn paying_strand(&self) -> Strand {
+        Strand::all()[((self.checkpoints() - 1) % STRANDS as u64) as usize]
     }
 
     fn extends(&self, parent: &Self) -> bool {
@@ -68,7 +70,7 @@ impl History {
     pub(crate) fn watermark(&self) -> Option<&Checkpoint> {
         let mut best: Option<&Checkpoint> = None;
         for strand in Strand::all() {
-            if let Some(proof) = self.ledger(strand).active_checkpoint()
+            if let Some(proof) = self.ledger(strand).settled().map(AsRef::as_ref)
                 && best.is_none_or(|old| proof.preferred_to(old))
             {
                 best = Some(proof);
@@ -77,11 +79,10 @@ impl History {
         best
     }
 
-    pub(crate) fn checkpoint_lag(&self, tips: &Tips, proof: &Checkpoint) -> Result<u8> {
+    pub(crate) fn checkpoint_coverage(&self, tips: &Tips, proof: &Checkpoint) -> Result<u64> {
         let labels = proof.heights().map(protocol::label);
         let mut heights = [0; STRANDS];
         let mut best: Option<&Checkpoint> = None;
-        let mut lag = 0u64;
         for strand in Strand::all() {
             let i = strand.index();
             let chain = self.ledger(strand);
@@ -90,33 +91,38 @@ impl History {
                 .or_else(|| (chain.block_id(0) == Some(tips[i])).then_some(0))
                 .ok_or(Error("checkpoint ticket outside retained history"))?;
             heights[i] = h;
-            let position = chain.rank(h).ok_or(Error("missing ticket rank"))?;
-            let old = chain
-                .rank(labels[i])
-                .ok_or(Error("missing checkpoint rank"))?;
-            lag += position
-                .checked_sub(old)
-                .ok_or(Error("checkpoint ahead of ticket"))?;
-            if let Some(prior) = chain.checkpoint_at(h)
+            if proof.checkpoints() != 1 {
+                let position = chain.rank(h).ok_or(Error("missing ticket rank"))?;
+                let old = chain
+                    .rank(labels[i])
+                    .ok_or(Error("missing checkpoint rank"))?;
+                require(old <= position, "checkpoint ahead of ticket")?;
+            }
+            if let Some(prior) = chain.settled_at(h)
                 && best.is_none_or(|p| prior.preferred_to(p))
             {
                 best = Some(prior);
             }
         }
-        require(lag < u64::from(MAX_LAG), "checkpoint expired")?;
+
         require(
             self.closed_view(&heights, tips),
             "ticket omitted a dependency",
         )?;
         require(
-            proof.matches_history(self),
+            proof.checkpoints() == 1 || proof.matches_history(self),
             "checkpoint outside ticket history",
         )?;
         require(
             proof.follows(best),
             "checkpoint does not extend ticket watermark",
         )?;
-        Ok(lag as u8)
+        // The ticket establishes ancestry only. Use logical guest heights,
+        // never the ticket's distance from the local tips or the receipt.
+        match best {
+            None => Ok(0), // the genesis receipt covers no masters
+            Some(parent) => new_masters(parent.heights(), proof.heights()),
+        }
     }
 
     pub(crate) fn check_paid_master(
@@ -126,23 +132,29 @@ impl History {
     ) -> Result<()> {
         let tips = Strand::all().map(|s| master.ticket_tip(s));
         require(
-            self.checkpoint_lag(&tips, proof)? == master.checkpoint_lag(),
-            "wrong checkpoint lag",
+            self.checkpoint_coverage(&tips, proof)? == master.checkpoint_coverage(),
+            "wrong checkpoint coverage",
         )
     }
 }
 
 impl Node {
-    pub fn paid_terms(&self) -> Result<(u8, usize)> {
+    /// New masters and one-time subsidy if the paying strand settles now.
+    pub fn paid_terms(&self) -> Result<(u64, u64)> {
         let proof = self.mining_checkpoint()?;
-        let lag = self.history.checkpoint_lag(&self.tips(), proof)?;
-        Ok((lag, proof.prover_slots(lag)?))
+        let covered = self.history.checkpoint_coverage(&self.tips(), proof)?;
+        let payer = self.ledger(proof.paying_strand());
+        let amount = payer.claim_amount(proof, covered);
+        require(
+            amount <= payer.prover_room(),
+            "checkpoint payment awaits strand capacity",
+        )?;
+        Ok((covered, amount))
     }
 
     pub fn mining_checkpoint(&self) -> Result<&Checkpoint> {
         self.ensure_running()?;
-        self.zerosync()
-            .ok_or(Error("a paid genesis receipt is required"))
+        self.zerosync().ok_or(Error("no verified checkpoint"))
     }
 }
 
@@ -169,21 +181,45 @@ impl History {
 }
 
 #[test]
-fn paid_slots_increase_with_work_and_decay_with_lag() -> Result<()> {
-    assert_eq!([slots(19, 0)?, slots(20, 0)?, slots(21, 0)?], [5, 8, 11]);
-    assert_eq!([slots(20, 1)?, slots(20, 10)?, slots(20, 19)?], [7, 4, 1]);
-    for bits in 1..=255 {
-        for lag in 0..MAX_LAG {
-            let count = slots(bits, lag)?;
-            assert!((1..16).contains(&count));
-            if bits > 1 {
-                assert!(count >= slots(bits - 1, lag)?);
-            }
-            if lag > 0 {
-                assert!(count <= slots(bits, lag - 1)?);
-            }
-        }
-        assert!(slots(bits, MAX_LAG).is_err());
+fn paid_subsidy_counts_only_new_masters_across_strands() -> Result<()> {
+    use crate::protocol::{HISTORY_LIMIT, MAX_PROVER_REWARD, RETAIN};
+    let mut before = [0; STRANDS];
+    before[0] = protocol::MAX_HEIGHT;
+    let mut after = before;
+    after[0] += 3;
+    after[1] += 5;
+    after[7] += 2;
+    assert_eq!(new_masters(&before, &after)?, 10);
+    assert_eq!(new_masters(&after, &after)?, 0);
+    assert!(new_masters(&after, &before).is_err());
+    assert!(new_masters(&[0; STRANDS], &[u64::MAX; STRANDS]).is_err());
+    let first = crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+    let root = first.master().attachment.as_deref().unwrap();
+    let genesis = *root.heights();
+    assert_eq!(genesis, [0; STRANDS]);
+    let payee = root.beneficiary().bytes().try_into().unwrap();
+    for (height, atoms) in [
+        (RETAIN, 2_764_800),
+        (HISTORY_LIMIT, 5_529_600),
+        (protocol::MAX_HEIGHT, 19_353_600),
+    ] {
+        let tips = [height; STRANDS];
+        assert_eq!(new_masters(&genesis, &tips)?, atoms);
+        // Run the paid guest's transition checks on synthetic boundary
+        // tips, starting from the real verified genesis receipt.
+        let seals = Strand::all().map(|strand| [strand.index() as u8 + 1; 32]);
+        let view = protocol::View {
+            heights: tips,
+            tips: seals,
+            anchors: seals,
+        };
+        root.state
+            .paid_template(&view, 1_800_000_000, &payee)
+            .unwrap();
     }
+    assert_eq!(
+        new_masters(&genesis, &[protocol::MAX_HEIGHT; STRANDS])?,
+        MAX_PROVER_REWARD
+    );
     Ok(())
 }

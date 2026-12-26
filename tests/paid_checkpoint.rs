@@ -14,48 +14,76 @@ const FIRST: &[u8] = include_bytes!("paid/first.block");
 const NEXT: &[u8] = include_bytes!("paid/next.packet");
 const NOW: u64 = 1_800_000_000;
 
+fn mine_on(
+    node: &Node,
+    rx: &mut RandomX,
+    time: u64,
+    miner: &Wallet,
+    target: Option<usize>,
+    bind: bool,
+) -> Result<Block> {
+    for _ in 0..512 {
+        let mut candidate = Candidate::new(node.tips(), &mut OsRng);
+        if bind {
+            candidate.bind_checkpoint(node)?;
+        }
+        if let Ok(solution) = candidate.attempt(0, &node.difficulties()?, rx)
+            && target.is_none_or(|s| solution.strand().index() == s)
+        {
+            return node.assemble(solution, time, miner.address());
+        }
+    }
+    Err(Error("no development ticket"))
+}
+
 fn mine(node: &Node, rx: &mut RandomX, time: u64, miner: &Wallet) -> Result<Block> {
-    let mut candidate = Candidate::new(node.tips(), &mut OsRng);
-    candidate.bind_checkpoint(node)?;
-    let solution = candidate
-        .attempt(0, &node.difficulties()?, rx)
-        .map_err(|_| Error("no ticket"))?;
-    node.assemble(solution, time, miner.address())
+    mine_on(node, rx, time, miner, None, true)
+}
+
+#[test]
+fn randomx_alone_mines_with_or_without_a_cached_receipt() -> Result<()> {
+    let mut rx = RandomX::new()?;
+    let miner = Wallet::new();
+    let mut node = Node::new();
+    let first = mine(&node, &mut rx, NOW, &miner)?;
+    let strand = first.strand();
+    assert_eq!(first.master().checkpoint_id(), [0; 32]);
+    assert_eq!(first.master().prover_reward(), 0);
+    node.accept(Block::from_bytes(&first.bytes())?, &mut rx, NOW)?;
+    assert_eq!(miner.balance(node.ledger(strand))?.total, 264000);
+    assert_eq!(node.ledger(strand).audit_supply()?.issued, 264000);
+    assert!(node.zerosync().is_none());
+    let mut node = Node::new();
+    node.accept(Block::from_bytes(FIRST)?, &mut rx, NOW)?;
+    assert!(node.import_zerosync(NEXT)?);
+    let next = mine_on(&node, &mut rx, NOW + 120, &miner, Some(1), false)?;
+    assert_eq!(next.master().checkpoint_id(), [0; 32]);
+    node.accept(next, &mut rx, NOW + 120)?;
+    assert_eq!(node.paid_terms()?, (1, 1));
+    Ok(())
 }
 
 #[test]
 fn the_proof_binds_the_payee_and_the_ticket_binds_its_checkpoint() -> Result<()> {
     let mut rx = RandomX::new()?;
     let mut node = Node::new();
-    assert!(
-        Candidate::new(node.tips(), &mut OsRng)
-            .bind_checkpoint(&node)
-            .is_err()
-    );
-    let solution = Candidate::new(node.tips(), &mut OsRng)
-        .attempt(0, &node.difficulties()?, &mut rx)
-        .map_err(|_| Error("no ticket"))?;
-    assert!(
-        node.assemble(solution, NOW, Wallet::new().address())
-            .is_err()
-    );
     let mut altered = FIRST.to_vec();
     altered[1 + 8 + 8 + 8 * 32] ^= 1;
     let bad = Block::from_bytes(&altered)?;
     assert!(node.accept(bad, &mut rx, NOW).is_err());
     assert_eq!(node.retained_work()?, 0);
-    let mut wrong_lag = FIRST.to_vec();
-    wrong_lag[1 + 8 + 8 + 8 * 32 + 32] = 1;
-    assert_eq!(
-        node.accept(Block::from_bytes(&wrong_lag)?, &mut rx, NOW),
-        Err(Error("wrong checkpoint lag"))
+    let mut wrong_count = FIRST.to_vec();
+    wrong_count[1 + 8 + 8 + 8 * 32 + 32] = 1;
+    assert!(
+        node.accept(Block::from_bytes(&wrong_count)?, &mut rx, NOW)
+            .is_err()
     );
     let first = Block::from_bytes(FIRST)?;
     assert_eq!(first.bytes(), FIRST);
     let first_id = first.master().checkpoint_id();
     let first_strand = first.strand();
     node.accept(first, &mut rx, NOW)?;
-    assert_eq!(node.paid_terms()?, (1, 7));
+    assert_eq!(node.paid_terms()?, (0, 0));
     let chain = node.ledger(first_strand);
     let replay = chain.replay()?;
     assert!(replay.verify(chain.replay_anchor(), NOW, &mut rx).is_err());
@@ -71,14 +99,28 @@ fn the_proof_binds_the_payee_and_the_ticket_binds_its_checkpoint() -> Result<()>
     assert_eq!(NEXT[16 + 128 + 4..16 + 128 + 36], first_id);
     assert!(next.chainwork() > before.chainwork());
     assert!(node.import_zerosync(NEXT)?);
-    assert_eq!(node.paid_terms()?, (0, 8));
+    assert_eq!(node.paid_terms()?, (1, 1));
     let miner = Wallet::new();
-    let block = mine(&node, &mut rx, NOW + 120, &miner)?;
+    let block = mine_on(
+        &node,
+        &mut rx,
+        NOW + 120,
+        &miner,
+        Some(next.paying_strand().index()),
+        true,
+    )?;
+    assert_eq!(block.master().prover_reward(), 1);
+    assert_eq!(block.master().reward(), 264000);
+    assert_eq!(block.master().reward_amount(16), Some(1));
     let strand = block.strand();
     assert_eq!(block.master().checkpoint_id(), next.id());
-    assert_eq!(block.master().checkpoint_lag(), 0);
+    assert_eq!(block.master().checkpoint_coverage(), 1);
     node.accept(Block::from_bytes(&block.bytes())?, &mut rx, NOW + 120)?;
-    assert_eq!(miner.balance(node.ledger(strand))?.total, 132000);
+    assert_eq!(miner.balance(node.ledger(strand))?.total, 264000);
+    assert!(miner.scan_for_scammers(node.ledger(strand))?.is_none());
+    assert_eq!(node.ledger(strand).audit_supply()?.issued, 264001);
+    assert_eq!(node.paid_terms()?, (0, 0));
+    node.set_slave_window(strand, 0)?;
     let mut bytes = Vec::new();
     let pins = node.snapshot(&mut bytes)?;
     let restored = Node::restore(&mut bytes.as_slice(), &pins, &mut rx, NOW + 120)?;
@@ -113,7 +155,7 @@ fn only_checked_advances_earn_relay_credit() -> Result<()> {
 }
 
 #[test]
-fn twenty_masters_require_an_extension_and_reuse_omits_the_seal() -> Result<()> {
+fn stale_references_continue_past_twenty_and_omit_repeated_seals() -> Result<()> {
     let mut rx = RandomX::new()?;
     let mut node = Node::new();
     let first = Block::from_bytes(FIRST)?;
@@ -122,10 +164,11 @@ fn twenty_masters_require_an_extension_and_reuse_omits_the_seal() -> Result<()> 
     let miner = Wallet::new();
     let mut seen = [false; 8];
     seen[first_index] = true;
-    for lag in 1..20 {
-        let (actual, slots) = node.paid_terms()?;
-        assert_eq!(actual, lag);
-        let time = NOW + u64::from(lag) * 120;
+    for height in 1u64..=22 {
+        let (actual, bonus) = node.paid_terms()?;
+        assert_eq!(bonus, 0);
+        assert_eq!(actual, 0);
+        let time = NOW + height * 120;
         let block = mine(&node, &mut rx, time, &miner)?;
         let strand = block.strand();
         let i = strand.index();
@@ -134,17 +177,15 @@ fn twenty_masters_require_an_extension_and_reuse_omits_the_seal() -> Result<()> 
         let before = miner.balance(node.ledger(strand))?.total;
         node.accept(Block::from_bytes(&block.bytes())?, &mut rx, time)?;
         let earned = miner.balance(node.ledger(strand))?.total - before;
-        assert_eq!(earned, (16 - slots as u128) * 16500);
+        assert_eq!(earned, 264000);
     }
-    assert_eq!(node.paid_terms(), Err(Error("checkpoint expired")));
-    assert!(
-        Candidate::new(node.tips(), &mut OsRng)
-            .bind_checkpoint(&node)
-            .is_err()
-    );
-    // The successor covers one of those 20 masters, leaving 19 uncovered.
+    assert_eq!(node.paid_terms()?, (0, 0));
     assert!(node.import_zerosync(NEXT)?);
-    assert_eq!(node.paid_terms()?, (19, 1));
+    assert_eq!(node.paid_terms()?, (1, 1));
+    let block = mine_on(&node, &mut rx, NOW + 23 * 120, &miner, Some(1), true)?;
+    assert_eq!(block.master().prover_reward(), 1);
+    node.accept(block, &mut rx, NOW + 23 * 120)?;
+    assert_eq!(node.paid_terms()?, (0, 0));
     Ok(())
 }
 
@@ -156,11 +197,87 @@ fn later_receipt_arrival_does_not_change_a_valid_tickets_payout() -> Result<()> 
     let miner = Wallet::new();
     let pending = mine(&node, &mut rx, NOW + 120, &miner)?;
     let strand = pending.strand();
-    assert_eq!(pending.master().checkpoint_lag(), 1);
+    assert_eq!(pending.master().checkpoint_coverage(), 0);
     assert!(node.import_zerosync(NEXT)?);
-    assert_eq!(node.paid_terms()?, (0, 8));
+    assert_eq!(node.paid_terms()?, (1, 1));
     node.accept(pending, &mut rx, NOW + 120)?;
-    assert_eq!(miner.balance(node.ledger(strand))?.total, 9 * 16500);
-    assert_eq!(node.paid_terms()?, (1, 7));
+    assert_eq!(miner.balance(node.ledger(strand))?.total, 264000);
+    assert_eq!(node.paid_terms()?, (1, 1));
+    Ok(())
+}
+
+#[test]
+fn parallel_references_pay_once_even_after_omission_and_restore() -> Result<()> {
+    let mut rx = RandomX::new()?;
+    let miner = Wallet::new();
+    let mut node = Node::new();
+    node.accept(Block::from_bytes(FIRST)?, &mut rx, NOW)?;
+    assert!(node.import_zerosync(NEXT)?);
+    // Eight tickets use exactly the same parent vector. Deliver the paying
+    // strand last so arrival order cannot affect the allocation.
+    let mut parallel = Vec::new();
+    for index in [0, 2, 3, 4, 5, 6, 7, 1] {
+        let block = mine_on(&node, &mut rx, NOW + 120, &miner, Some(index), true)?;
+        assert_eq!(
+            block.master().prover_reward(),
+            if index == 1 { 1 } else { 0 }
+        );
+        parallel.push(block);
+    }
+    for block in parallel {
+        if block.strand().index() == 1 {
+            // Seven more masters arrived but this receipt still covers
+            // exactly one new master relative to its proof parent.
+            assert_eq!(node.paid_terms()?, (1, 1));
+            assert_eq!(block.master().checkpoint_coverage(), 1);
+            assert_eq!(block.master().prover_reward(), 1);
+        }
+        node.accept(Block::from_bytes(&block.bytes())?, &mut rx, NOW + 120)?;
+    }
+    let strand = Checkpoint::verify(NEXT)?.paying_strand();
+    let skip = mine_on(&node, &mut rx, NOW + 240, &miner, Some(1), false)?;
+    node.accept(skip, &mut rx, NOW + 240)?;
+    let mut bytes = Vec::new();
+    let pins = node.snapshot(&mut bytes)?;
+    let mut restored = Node::restore(&mut bytes.as_slice(), &pins, &mut rx, NOW + 240)?;
+    let again = mine_on(&restored, &mut rx, NOW + 360, &miner, Some(1), true)?;
+    assert_eq!(again.master().prover_reward(), 0);
+    restored.accept(again, &mut rx, NOW + 360)?;
+    assert_eq!(restored.ledger(strand).audit_supply()?.prover_issued, 1);
+    let mut issued = 0;
+    for s in xad::protocol::Strand::all() {
+        issued += restored.ledger(s).audit_supply()?.prover_issued;
+    }
+    assert_eq!(issued, 1);
+    Ok(())
+}
+
+#[test]
+fn delayed_claim_keeps_its_value_and_a_reorg_removes_the_payment() -> Result<()> {
+    let mut rx = RandomX::new()?;
+    let miner = Wallet::new();
+    let mut local = Node::new();
+    let mut peer = Node::new();
+    for n in [&mut local, &mut peer] {
+        n.accept(Block::from_bytes(FIRST)?, &mut rx, NOW)?;
+    }
+    assert!(local.import_zerosync(NEXT)?);
+    let delayed = mine_on(&local, &mut rx, NOW + 120, &miner, Some(2), true)?;
+    local.accept(delayed, &mut rx, NOW + 120)?;
+    let claim = mine_on(&local, &mut rx, NOW + 240, &miner, Some(1), true)?;
+    let s = claim.strand();
+    assert_eq!(claim.master().prover_reward(), 1);
+    local.accept(claim, &mut rx, NOW + 240)?;
+    assert_eq!(local.ledger(s).audit_supply()?.prover_issued, 1);
+    for i in 1..=3 {
+        let block = mine_on(&peer, &mut rx, NOW + 120 * i, &miner, Some(1), false)?;
+        peer.accept(block, &mut rx, NOW + 120 * i)?;
+    }
+    let mut net = Network::default();
+    net.add(0, local)?;
+    net.add(1, peer)?;
+    net.connect(0, 1)?;
+    assert!(net.synchronize_all(0, 1, &mut rx, NOW + 360)?);
+    assert_eq!(net.node(0)?.ledger(s).audit_supply()?.prover_issued, 0);
     Ok(())
 }

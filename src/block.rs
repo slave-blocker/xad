@@ -30,12 +30,12 @@ const _: () = assert!(BATCH_BLOCK_FLOOR <= MAX_BLOCK_BYTES);
 const MAX_SLAVES: usize = 2048;
 const MINER_SLAVE: u16 = 1 << 15;
 const MASTER_FORMAT: u8 = if cfg!(feature = "paid-checkpoints") {
-    0x70
+    0x50
 } else {
     0x78
 };
 const RENEWAL_FORMAT: u8 = if cfg!(feature = "paid-checkpoints") {
-    0x60
+    0x40
 } else {
     0x68
 };
@@ -76,7 +76,7 @@ impl Slave {
             reward_advance: 0,
             extra_rewards: match self.coinbase() {
                 Some(tx) if self.height > BOOTSTRAP_HEIGHTS => {
-                    tx.outputs().len().saturating_sub(1) as u8
+                    tx.outputs().len().min(MIN_BLOCK_OUTPUTS).saturating_sub(1) as u8
                 }
                 _ => 0,
             },
@@ -410,8 +410,8 @@ impl SignedMaster {
         self.master.ticket.checkpoint
     }
     #[cfg(feature = "paid-checkpoints")]
-    pub fn checkpoint_lag(&self) -> u8 {
-        self.master.ticket.lag
+    pub fn checkpoint_coverage(&self) -> u64 {
+        self.master.ticket.covered
     }
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn paid_ticket(&self) -> &Ticket {
@@ -545,7 +545,15 @@ impl SignedMaster {
         self.master.reward_outputs()
     }
 
+    /// Separate issuance in the final coinbase, outside the miner split.
+    pub fn prover_reward(&self) -> u64 {
+        self.pool().prover_reward()
+    }
+
     pub fn reward_amount(&self, slot: u32) -> Option<u64> {
+        if slot == crate::protocol::PROVER_INDEX && self.prover_reward() > 0 {
+            return Some(self.prover_reward());
+        }
         reward_share(self.reward(), self.reward_outputs(), slot)
     }
 
@@ -590,7 +598,12 @@ impl SignedMaster {
             .ok_or(Error("unknown slave index"))?;
         require(body.height == self.height(), "wrong slave height")?;
         if index + 1 == self.slave_count() {
-            body.check_coinbase(self.strand(), self.reward(), self.reward_outputs())?;
+            body.check_coinbase(
+                self.strand(),
+                self.reward(),
+                self.reward_outputs(),
+                self.prover_reward(),
+            )?;
         } else {
             require(body.coinbase.is_none(), "unexpected coinbase")?;
         }
@@ -756,17 +769,25 @@ impl Block {
             rng,
         )?);
         #[cfg(feature = "paid-checkpoints")]
-        {
-            let proof = solution
-                .candidate
-                .receipt
-                .as_deref()
-                .ok_or(Error("missing paid checkpoint"))?;
-            bodies
-                .last_mut()
-                .unwrap()
-                .pay_prover(solution.ticket(), proof, packing.scale)?;
-        }
+        let pool = {
+            let mut pool = pool;
+            let amount = solution.candidate.prover_reward;
+            if amount != 0 {
+                let proof = solution
+                    .candidate
+                    .receipt
+                    .as_deref()
+                    .ok_or(Error("missing checkpoint"))?;
+                bodies.last_mut().unwrap().pay_prover(
+                    solution.ticket(),
+                    proof,
+                    packing.scale,
+                    amount,
+                )?;
+                pool.issue_checkpoint(amount)?;
+            }
+            pool
+        };
         require(
             packing.ages.valid() && (1..=REWARD_AGE).contains(&packing.opening_reward_age),
             "invalid spend ages",

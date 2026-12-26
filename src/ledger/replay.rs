@@ -146,9 +146,11 @@ impl Replay {
         for block in &self.blocks {
             #[cfg(feature = "paid-checkpoints")]
             {
-                let history = history.ok_or(Error("paid replay requires verified side history"))?;
-                let proof = ledger.resolve_checkpoint(block.master())?;
-                history.check_paid_master(block.master(), proof)?;
+                if let Some(proof) = ledger.resolve_checkpoint(block.master())? {
+                    let history =
+                        history.ok_or(Error("paid replay requires verified side history"))?;
+                    history.check_paid_master(block.master(), proof)?;
+                }
             }
             if block.master().spend_ages() != ledger.inherited_ages(ledger.next_height()) {
                 let history =
