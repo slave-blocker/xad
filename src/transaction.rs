@@ -11,7 +11,7 @@ use crate::crypto::{
     relation::Proof,
 };
 use crate::output::{Opening, Output, Payment, RingRecord, Role};
-use crate::protocol::{OutputId, References, Strand, previous_period};
+use crate::protocol::{OutputId, References, RingPolicy, Strand, previous_period};
 use crate::{Error, Hash, RING_SIZE, Result, require, select};
 use rand::seq::SliceRandom;
 use rand_core::CryptoRngCore;
@@ -69,6 +69,20 @@ pub(crate) fn check_fee_bounds(fee: u64, minimum: u64) -> Result<()> {
 pub(crate) enum FerryState {
     Registered,
     Redeemed,
+}
+
+impl Projection {
+    fn check_rings<'a>(
+        &self,
+        view: &impl View,
+        rings: impl IntoIterator<Item = &'a References>,
+    ) -> Result<()> {
+        let policy = match self {
+            Self::Current | Self::Registration(_) => RingPolicy::Payment,
+            Self::Member(_) | Self::Batch(_) => RingPolicy::Renewal,
+        };
+        crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages(), policy)
+    }
 }
 
 pub(crate) trait View {
@@ -412,7 +426,7 @@ impl Transaction {
             self.auth.len() == self.core.inputs.len(),
             "wrong signature count",
         )?;
-        crate::protocol::validate_rings_with(self.rings(), view.next_height(), view.spend_ages())?;
+        self.projection.check_rings(view, self.rings())?;
         require(
             self.expiry_boundary() == previous_period(view.next_height())
                 && self.core.anchor == view.period_anchor(),
@@ -731,7 +745,7 @@ fn finish(
     };
     projection.check_fee(fee)?;
     require(spends.len() == rings.len(), "wrong ring count")?;
-    crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages())?;
+    projection.check_rings(view, rings)?;
     let scale = view.next_scale();
     let funding = if spends.iter().any(|s| s.action.lock().is_some()) {
         require(spends.len() == 1, "single swap settlement required")?;

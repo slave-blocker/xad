@@ -59,7 +59,9 @@ impl Candidates {
             .into_values()
             .filter(|group| group.present >= BATCH_SIZE - 1)
             .collect::<Vec<_>>();
-        groups.sort_by_key(|g| Reverse((g.present, g.reports.len(), g.signals, g.primary)));
+        // Finish a ready backup before waiting for a missing passenger.
+        // Among equally full rosters prefer the oldest-first partition.
+        groups.sort_by_key(|g| Reverse((g.present, g.primary, g.reports.len(), g.signals)));
         groups
     }
 }
@@ -412,8 +414,8 @@ mod tests {
         }
         let groups = candidates.ready_first();
         assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].partition, [2; 32]);
-        assert_eq!(groups[1].partition, [1; 32]);
+        assert_eq!(groups[0].partition, [1; 32]);
+        assert_eq!(groups[1].partition, [2; 32]);
         let requested = [groups[0].ids[0], groups[0].ids[63]];
         assert!(includes(&groups[0].ids, &requested));
         assert!(!includes(&groups[1].ids, &requested));

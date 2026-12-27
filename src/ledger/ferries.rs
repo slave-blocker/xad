@@ -5,16 +5,67 @@ use crate::codec::Encode;
 use crate::crypto::hash;
 use crate::protocol::{OutputId, RETAIN, previous_period};
 use crate::transaction::{BATCH_SIZE, FerryRoster, FerrySeat, FerryState};
-use crate::{Error, Hash, RING_SIZE, Result};
+use crate::{Error, Hash, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub const FERRY_ROUND_BLOCKS: u64 = 4;
-/// Each independent shuffle assigns a seat at most once. Wallets decide
+/// Each partition assigns a seat at most once. Wallets decide
 /// how many different assignments they are willing to sign.
 pub const FERRY_CHOICES: usize = 3;
-const PER_MONTH: usize = BATCH_SIZE / RING_SIZE;
-const _: () = assert!(RETAIN % FERRY_ROUND_BLOCKS == 0 && PER_MONTH == 4);
+const _: () = assert!(RETAIN % FERRY_ROUND_BLOCKS == 0);
+
+/// Derived from the current branch, including pruned blocks. Both heights
+/// are in one spending period, so neither comparison crosses a label wrap.
+#[derive(Clone, Copy)]
+pub(super) struct Registration {
+    height: u64,
+    redeemed: Option<u64>,
+}
+
+impl Registration {
+    pub(super) fn state(&self) -> FerryState {
+        if self.redeemed.is_some() {
+            FerryState::Redeemed
+        } else {
+            FerryState::Registered
+        }
+    }
+
+    fn active_at(&self, snapshot: u64) -> bool {
+        self.height <= snapshot && self.redeemed.is_none_or(|h| h > snapshot)
+    }
+}
+
+pub(super) fn record_changes(
+    seats: &mut BTreeMap<OutputId, Registration>,
+    height: u64,
+    changes: impl IntoIterator<Item = (OutputId, FerryState)>,
+) {
+    for (id, state) in changes {
+        match state {
+            FerryState::Registered => {
+                seats.insert(
+                    id,
+                    Registration {
+                        height,
+                        redeemed: None,
+                    },
+                );
+            }
+            FerryState::Redeemed => {
+                seats.get_mut(&id).expect("validated ferry seat").redeemed = Some(height);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    group: Hash,
+    output: OutputId,
+    registered: u64,
+}
 
 /// Rounds are local to a single spending period. Its last master closes
 /// the period, including when height labels return to the start of the loop.
@@ -78,7 +129,7 @@ impl FerryRound {
             .enumerate()
             .filter_map(move |(i, part)| {
                 let ids = part.assignment(id)?;
-                // With exactly four seats in each month all shuffles agree.
+                // Exactly 64 compatible seats always give the same list.
                 if self.partitions[..i]
                     .iter()
                     .any(|earlier| earlier.assignment(id) == Some(ids))
@@ -99,7 +150,7 @@ impl FerryRound {
             .ok_or(Error("missing ferry snapshot"))?;
         let seed_block = chain.block_id(seed).ok_or(Error("missing ferry seed"))?;
         let id = hash(
-            b"ferry/round/v1",
+            b"ferry/round/v2",
             &[
                 &chain.strand().bytes(),
                 &chain.period_anchor(),
@@ -107,33 +158,32 @@ impl FerryRound {
                 &seed_block,
             ],
         );
-        let mut seats = chain.ferry_seats().collect::<BTreeSet<_>>();
-        // Undo at most four masters, newest first. Even a redemption after
-        // the seed must leave every other snapshot assignment in place.
-        for entry in chain
-            .entries
-            .iter()
-            .rev()
-            .take((chain.height() - seed + 1) as usize)
-        {
-            undo(&mut seats, entry.block.ferry_changes());
-        }
-        let mut candidates = Vec::with_capacity(seats.len());
-        for output in seats {
+        // A redemption after the snapshot disables the affected roster
+        // without changing anyone else's assignment within the round.
+        let mut candidates = Vec::new();
+        for (&output, registration) in &chain.seats {
+            if !registration.active_at(seed - 1) {
+                continue;
+            }
             let seat = FerrySeat::for_output(chain, output)?;
-            candidates.push((seat.group(), output));
+            candidates.push(Candidate {
+                group: seat.group(),
+                output,
+                registered: registration.height,
+            });
         }
         Ok(Self::partition(id, seed, candidates))
     }
 
-    fn partition(id: Hash, seed: u64, candidates: Vec<(Hash, OutputId)>) -> Self {
+    fn partition(id: Hash, seed: u64, candidates: Vec<Candidate>) -> Self {
+        let mut waiting = BTreeSet::new();
         let partitions = std::array::from_fn(|index| {
             let key = if index == 0 {
                 id
             } else {
                 hash(b"ferry/alternative/v1", &[&id, &[index as u8]])
             };
-            Partition::new(key, &candidates)
+            Partition::new(key, index == 0, &candidates, &mut waiting)
         });
         Self {
             id,
@@ -148,39 +198,47 @@ impl Partition {
         self.groups.get(*self.positions.get(&id)?)
     }
 
-    fn new(id: Hash, candidates: &[(Hash, OutputId)]) -> Self {
-        type Months = [Vec<(Hash, OutputId)>; RING_SIZE];
-        let mut categories = BTreeMap::<Hash, Months>::new();
-        for &(group, output) in candidates {
-            let month = output.month() as usize % RING_SIZE;
+    fn new(
+        id: Hash,
+        primary: bool,
+        candidates: &[Candidate],
+        waiting: &mut BTreeSet<OutputId>,
+    ) -> Self {
+        let mut categories = BTreeMap::<Hash, Vec<_>>::new();
+        for &Candidate {
+            group,
+            output,
+            registered,
+        } in candidates
+        {
+            // Oldest confirmations first. Backups give the previous
+            // remainder a place, then fill up from a fresh shuffle.
+            let priority = if primary {
+                registered
+            } else {
+                u64::from(!waiting.contains(&output))
+            };
             let order = hash(b"ferry/shuffle/v1", &[&id, &group, &output.bytes()]);
-            categories.entry(group).or_default()[month].push((order, output));
+            categories
+                .entry(group)
+                .or_default()
+                .push((priority, order, output));
         }
+        waiting.clear();
         let mut groups = Vec::new();
         let mut positions = BTreeMap::new();
-        for mut months in categories.into_values() {
-            let count = months
-                .iter()
-                .map(|m| m.len() / PER_MONTH)
-                .min()
-                .unwrap_or(0);
-            if count == 0 {
-                continue;
-            }
-            for month in &mut months {
-                // A public output ID breaks even an equal hash deterministically.
-                month.sort_unstable();
-            }
-            for index in 0..count {
-                let mut ids = std::array::from_fn(|i| {
-                    months[i / PER_MONTH][index * PER_MONTH + i % PER_MONTH].1
-                });
+        for mut seats in categories.into_values() {
+            seats.sort_unstable();
+            let mut rows = seats.chunks_exact(BATCH_SIZE);
+            for row in &mut rows {
+                let mut ids = std::array::from_fn(|i| row[i].2);
                 ids.sort_unstable();
                 for seat in ids {
                     positions.insert(seat, groups.len());
                 }
                 groups.push(ids);
             }
+            waiting.extend(rows.remainder().iter().map(|seat| seat.2));
         }
         Self {
             id,
@@ -191,20 +249,17 @@ impl Partition {
     }
 }
 
-fn undo(seats: &mut BTreeSet<OutputId>, changes: impl IntoIterator<Item = (OutputId, FerryState)>) {
-    for (id, state) in changes {
-        match state {
-            FerryState::Registered => {
-                seats.remove(&id);
-            }
-            FerryState::Redeemed => {
-                seats.insert(id);
-            }
-        }
-    }
-}
-
 impl Ledger {
+    /// Unredeemed seats and their original confirmation heights.
+    pub fn ferry_registrations(&self) -> impl Iterator<Item = (OutputId, u64)> + '_ {
+        self.seats.iter().filter_map(|(&id, registration)| {
+            registration
+                .redeemed
+                .is_none()
+                .then_some((id, registration.height))
+        })
+    }
+
     pub fn ferry_round(&self) -> Result<Option<&FerryRound>> {
         let Some(seed) = seed_height(self.height()) else {
             return Ok(None);
@@ -232,7 +287,12 @@ impl Ledger {
         let Some(round) = self.ferry_round()? else {
             return Ok(None);
         };
-        self.ferry_candidate(id, round.id())
+        // Match the first proposal choice even when the primary list
+        // left this seat for a backup. Never silently switch a spent list.
+        let Some((partition, _)) = round.choices(id).next() else {
+            return Ok(None);
+        };
+        self.ferry_candidate(id, partition)
     }
 
     pub fn ferry_candidate(&self, id: OutputId, partition: Hash) -> Result<Option<FerryRoster>> {
@@ -293,30 +353,25 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BLOCKS_PER_MONTH, LOOP_START, MAX_HEIGHT};
+    use crate::protocol::{LOOP_START, MAX_HEIGHT};
 
-    fn receipts(count: u32) -> Vec<(Hash, OutputId)> {
-        (0..RING_SIZE as u64)
-            .flat_map(|m| {
-                (0..count).map(move |index| {
-                    (
-                        [9; 32],
-                        OutputId {
-                            height: 1 + m * BLOCKS_PER_MONTH,
-                            index,
-                        },
-                    )
-                })
+    fn receipts(count: u32) -> Vec<Candidate> {
+        (0..count)
+            .map(|index| Candidate {
+                group: [9; 32],
+                output: OutputId { height: 1, index },
+                registered: RETAIN + 1,
             })
             .collect()
     }
 
     #[test]
     fn ferry_matching_is_disjoint_and_independent_of_arrival_order() {
-        let mut candidates = receipts(11);
-        candidates.extend(receipts(3).into_iter().map(|(_, mut id)| {
-            id.index += 100;
-            ([8; 32], id)
+        let mut candidates = receipts(176);
+        candidates.extend(receipts(48).into_iter().map(|mut seat| {
+            seat.group = [8; 32];
+            seat.output.index += 200;
+            seat
         }));
         let a = FerryRound::partition([1; 32], RETAIN + 2, candidates.clone());
         candidates.reverse();
@@ -327,9 +382,8 @@ mod tests {
         }
         assert_eq!(a.group_count(), 2);
         for group in &a.partitions[0].groups {
-            for (i, &id) in group.iter().enumerate() {
-                assert_eq!(id.month() as usize, i / PER_MONTH);
-                assert!(id.index < 11);
+            for &id in group {
+                assert!(id.index < 176);
                 assert_eq!(a.assignment(id), Some(group));
             }
         }
@@ -341,18 +395,42 @@ mod tests {
                 .keys()
                 .any(|id| a.assignment(*id).is_none())
         );
-        let mut missing = receipts(4);
-        missing.pop();
-        assert_eq!(FerryRound::partition([3; 32], 2, missing).group_count(), 0);
+        assert_eq!(
+            FerryRound::partition([3; 32], 2, receipts(63)).group_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn ferry_primary_orders_by_confirmation_and_backups_cover_the_remainder() {
+        for count in [64, 65, 98, 127, 128, 129, 191, 10_000] {
+            let mut candidates = receipts(count);
+            // The lowest output ID registered last.
+            for seat in &mut candidates {
+                seat.registered = RETAIN + u64::from(count - seat.output.index);
+            }
+            let round = FerryRound::partition([9; 32], RETAIN + 10_002, candidates.clone());
+            assert_eq!(round.group_count(), count as usize / BATCH_SIZE);
+            for (rank, seat) in candidates.iter().rev().enumerate() {
+                let expected = rank / BATCH_SIZE;
+                let primary = round.partitions[0].positions.get(&seat.output).copied();
+                assert_eq!(
+                    primary,
+                    (expected < round.group_count()).then_some(expected)
+                );
+                assert!(primary.is_some() || round.partitions[1].assignment(seat.output).is_some());
+                assert!(round.choices(seat.output).next().is_some());
+            }
+        }
     }
 
     #[test]
     fn ferry_alternatives_can_fill_a_group_when_both_primary_groups_are_short() {
-        let seats = receipts(8);
+        let seats = receipts(128);
         let round = FerryRound::partition([2; 32], RETAIN + 2, seats.clone());
         let primary = &round.partitions[0].groups;
         assert_eq!(round.group_count(), 2);
-        let id = seats[0].1;
+        let id = seats[0].output;
         let choices = round.choices(id).collect::<Vec<_>>();
         assert_eq!(choices.len(), FERRY_CHOICES);
         assert_eq!(choices[0].0, round.id());
@@ -366,7 +444,7 @@ mod tests {
         for &seat in backup {
             assert!(round.choices(seat).any(|c| c == choices[1]));
         }
-        let only = FerryRound::partition([2; 32], RETAIN + 2, receipts(4));
+        let only = FerryRound::partition([2; 32], RETAIN + 2, receipts(64));
         assert_eq!(only.choices(id).count(), 1);
     }
 
@@ -408,15 +486,26 @@ mod tests {
             height: 1,
             index: 2,
         };
-        let mut at_tip = BTreeSet::from([c]);
-        undo(
+        let mut at_tip = BTreeMap::new();
+        record_changes(&mut at_tip, RETAIN + 1, [(a, FerryState::Registered)]);
+        record_changes(
             &mut at_tip,
-            [(a, FerryState::Redeemed), (b, FerryState::Redeemed)],
-        );
-        undo(
-            &mut at_tip,
+            RETAIN + 2,
             [(b, FerryState::Registered), (c, FerryState::Registered)],
         );
-        assert_eq!(at_tip, BTreeSet::from([a]));
+        record_changes(
+            &mut at_tip,
+            RETAIN + 3,
+            [(a, FerryState::Redeemed), (b, FerryState::Redeemed)],
+        );
+        let seats_at = |height| {
+            at_tip
+                .iter()
+                .filter_map(|(&id, seat)| seat.active_at(height).then_some(id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seats_at(RETAIN + 1), [a]);
+        assert_eq!(seats_at(RETAIN + 2), [a, b, c]);
+        assert_eq!(seats_at(RETAIN + 3), [c]);
     }
 }

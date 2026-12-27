@@ -147,7 +147,7 @@ pub const HELP: &str = "XAD isolated development console
                                      Pending requests and signing limits last this session only.
   ferry register NAME STRAND HEIGHT INDEX [HEIGHT INDEX ...] [payer NAME] [fee TOTAL]
                                      Pay for 1 to 64 seats using current funds. Minimum one atom each.
-  ferry seats STRAND                 List confirmed unused seats by output, month and group
+  ferry seats STRAND                 List unused seats by registration height, oldest first
   ferry pool STRAND                  Compare public ferries with each connected node
   ferry ready NAME STRAND HEIGHT INDEX   Check verified seats, collectors and time before expiry
   ferry choices STRAND HEIGHT INDEX [H I ...]   Rank rosters by readiness at one collector

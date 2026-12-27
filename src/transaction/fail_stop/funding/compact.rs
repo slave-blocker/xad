@@ -119,12 +119,13 @@ struct Plan {
 }
 
 impl Plan {
+    // Both finish and verify check the projection's ring policy before
+    // computing the funding bounds shared by payments and renewals.
     fn new(view: &impl View, rings: &[References], count: usize, fee: u64) -> Result<Self> {
         require(
             (1..=2).contains(&rings.len()) && (1..=2).contains(&count),
             "unsupported compact dimensions",
         )?;
-        crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages())?;
         let mut rows = Vec::new();
         let mut low = 0;
         let mut high = 0;
@@ -322,6 +323,7 @@ pub(in crate::transaction) fn verify(
         "wrong compact transfer mode",
     )?;
     let rings = tx.rings().copied().collect::<Vec<_>>();
+    tx.projection.check_rings(view, &rings)?;
     if matches!(tx.projection, Projection::Member(_)) {
         require(
             tx.outputs()

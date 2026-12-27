@@ -71,8 +71,8 @@ pub struct Balance {
     pub one_payment: u128,
 }
 
-// Only retain a period's starting boundary when its own ordinary outputs
-// suffice for a legal ring. Prior outputs never fill a new period's ring.
+// Current payments need an ordinary decoy set. An older receipt can
+// register before the other 63 compatible passengers arrive.
 struct AvailableRings {
     at: u64,
     ages: SpendAges,
@@ -104,12 +104,11 @@ impl AvailableRings {
         index: impl Fn() -> I,
     ) -> Self {
         let boundary = previous_period(at);
-        let available = |start| has_ring_with(index(), start, at, ages);
         Self {
             at,
             ages,
-            current: available(boundary).then_some(boundary),
-            previous: older_period(first, at).filter(|&start| available(start)),
+            current: has_ring_with(index(), boundary, at, ages).then_some(boundary),
+            previous: older_period(first, at),
         }
     }
 
@@ -378,6 +377,18 @@ mod tests {
         let renewed = ready.coin(old, 100)?;
         assert!(renewed.renewable && !renewed.spendable);
         Ok(())
+    }
+
+    #[test]
+    fn old_receipt_can_register_without_monthly_decoys() {
+        let old = OutputId {
+            height: 1,
+            index: 0,
+        };
+        let available =
+            AvailableRings::from_index(1, RETAIN + 1, SpendAges::default(), || [old].into_iter());
+        let coin = available.coin(old, 3).unwrap();
+        assert!(coin.renewable && !coin.spendable);
     }
 
     #[test]

@@ -56,6 +56,8 @@ Can a blockchain run forever if it keeps throwing away half its history?
 > Start a fresh chain for paid ferry registrations and paid checkpoints.
 > Older renewal batches and local validation pins are incompatible.
 > In particular, a ferry with any one-atom renewal bid now fails validation.
+> Upgrade all development nodes together. Earlier validators reject
+> renewal rings with repeated months.
 
 <a name="build-and-run"></a>
 ## 🛠️ Build and run
@@ -486,13 +488,18 @@ The console simulates coordination on the isolated network.
 | Stage | What the wallet does |
 |---|---|
 | 🎟️ Register | Reuse a confirmed seat, or prove control of the old output, solve 12 bits of work and pay for a seat from current funds. |
-| 🧾 Match | Every four masters, snapshot the confirmed seats. Use the following master’s hash to compute up to three distinct matches per seat. The wallet checks signed readiness for each list of four outputs from each of 16 months. |
+| 🧾 Match | Every four masters, group compatible seats in sets of 64, oldest registration first. Use the following master’s hash to break ties, make two backup lists and shuffle the rings. All 64 outputs can come from the same month. |
 | ⛴️ Board | Check the coordinator’s signed list of 64 seats. Try complete groups first. With one passenger missing, wallets can send advance signatures to proven coordinators. Only complete batches enter relay. |
 | ⛏️ Close and mine | The collector solves a 23-bit puzzle for the current parent and relays the complete batch. A miner binds its commitment into a RandomX ticket before searching for a winning nonce. |
 
+**Keep your place.** With 65 compatible seats, the oldest 64 get the
+first roster. The remaining seat gets a backup roster in the same round.
+An unused registration keeps its confirmation height across rounds.
+Only the free readiness signal needs refreshing.
+
 **Start early.** The last registration must confirm three masters before
-the cutoff to qualify for the last match. Even then, a missing passenger,
-a quiet month or a missed block can prevent settlement. Check `ferry status`
+the cutoff to qualify for the last match. Even then, too few compatible
+passengers or a missed block can prevent settlement. Check `ferry status`
 and `ferry score alice`. Run `ferry leave alice 2 HEIGHT INDEX` to stop
 future signing. Earlier signatures cannot be withdrawn. The queue, scores
 and signing limits disappear on exit.
@@ -553,7 +560,7 @@ and prepare again if the batch was still private.
 
 | Who | Console command | Action |
 |---|---|---|
-| Miner | `ferry seats 2` | Find eligible confirmed seats by month and group. |
+| Miner | `ferry seats 2` | List unused seats by registration height with their source month and group. |
 | Miner | `ferry propose 2 HEIGHT INDEX [CHOICE]` | Send the signed list for this choice off-chain. |
 | Owner | `ferry review alice 0 2 HEIGHT INDEX HEX` | Authenticate node 0’s proposal, check the assignment and record the result. |
 | Owner | `renew-share alice 2 HEIGHT INDEX [TO] [fee FEE]` | Verify the current assignment and return one signed submission. An optional `roster HEX` before the recipient accepts the raw list from `ferry roster`. |
@@ -693,9 +700,12 @@ extra proof stays outside block storage, transaction fees and consensus.
 
 ### Ring privacy
 
-Each period starts its own set of decoys. Once the first reward of
-month 16 reaches 60 local confirmations, rings from that period must
-draw from 16 distinct months. That rule stays with them through rollover.
+Each period starts its own set of ordinary decoys. Once the first reward
+of month 16 reaches 60 local confirmations, ordinary payments, including
+registration funding, must draw from 16 distinct months. Renewals use
+four disjoint rings of 16 registered outputs from the previous period.
+Each passenger signs once. A ring drawn from one month reveals the
+source month of every payment in it.
 
 Public rewards, fees, tight amount bounds and overlapping rings can
 narrow the possible sources. In a full renewal batch all 64 candidates

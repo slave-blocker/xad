@@ -6,7 +6,7 @@ use super::work::FerryWork;
 use super::*;
 use crate::ledger::Ledger;
 use crate::output::Address;
-use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, RETAIN};
+use crate::protocol::{FIRST_PAYMENT_INDEX, RETAIN};
 use bls12_381::Scalar as Fr;
 use rand_core::OsRng;
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use masks::Share;
 
 const LANES: usize = 4;
 pub const BATCH_SIZE: usize = LANES * RING_SIZE;
-const _: () = assert!(BATCH_SIZE == 64 && RETAIN == RING_SIZE as u64 * BLOCKS_PER_MONTH);
+const _: () = assert!(BATCH_SIZE == 64);
 
 // Never pair both sides of the same split in a group. Keep public
 // rewards separate so they cannot disclose a private residual.
@@ -73,7 +73,7 @@ impl Directory {
             rings.len() == LANES && rings.windows(2).all(|p| p[0] < p[1]),
             "invalid renewal directory",
         )?;
-        crate::protocol::validate_rings_with(&rings, at, view.spend_ages())?;
+        crate::protocol::validate_rings_with(&rings, at, view.spend_ages(), RingPolicy::Renewal)?;
         let mut statement = Vec::new();
         view.strand().encode(&mut statement);
         view.next_scale().encode(&mut statement);
@@ -84,10 +84,6 @@ impl Directory {
         let mut seen = BTreeSet::new();
         for ring in &rings {
             for &id in ring {
-                require(
-                    previous_period(id.height) != boundary,
-                    "renewal needs older inputs",
-                )?;
                 let record = view.record(id).ok_or(Error("missing renewal member"))?;
                 let credit = record.credit.ok_or(Error("missing renewal credit"))?;
                 require(

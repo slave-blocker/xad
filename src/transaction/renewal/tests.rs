@@ -3,7 +3,8 @@ use crate::block::{Block, Packing};
 use crate::output::Account;
 use crate::pool::MasterPool;
 use crate::protocol::{
-    FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, next_height, previous_period, subsidy,
+    BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, next_height, previous_period,
+    subsidy,
 };
 use crate::ticket::{VerifyWork, test_bound_solution, test_solution};
 use crate::transaction::tests::Chain;
@@ -65,6 +66,9 @@ pub(super) fn parents(
         let ring = std::array::from_fn(|m| OutputId {
             height: if start == 0 && m == RING_SIZE - 1 {
                 RETAIN
+            } else if start == MAX_HEIGHT - RETAIN {
+                // Exercise a whole ferry from a single month across label wrap.
+                start + 61 + m as u64
             } else {
                 start + 61 + m as u64 * BLOCKS_PER_MONTH
             },
@@ -125,7 +129,7 @@ fn signed_renewal_batch_after_wrap() -> Result<()> {
 // Replay the first current rewards above a synthetic sealed parent. The
 // registration fee comes from an unrelated payer's real spend. Only ticket
 // hashing is stubbed here, not payment or registration verification.
-fn paid_parent(chain: &Chain, people: &[(Spend, Address)]) -> Result<Ledger> {
+fn paid_node(chain: &Chain, people: &[(Spend, Address)]) -> Result<crate::node::Node> {
     use crate::protocol::REWARD_AGE;
     use crate::wallet::Wallet;
     let strand = chain.strand();
@@ -200,6 +204,10 @@ fn paid_parent(chain: &Chain, people: &[(Spend, Address)]) -> Result<Ledger> {
     let view = node.ledger(strand);
     assert!(!view.ferry_confirmed_at(block.height(), &tx.id()));
     assert_eq!(view.ferry_seats().count(), people.len());
+    assert!(
+        view.ferry_registrations()
+            .all(|(_, height)| height == block.height())
+    );
     assert!(view.ferry_registered(id));
     assert_eq!(
         tx.effects(view).err(),
@@ -237,12 +245,16 @@ fn paid_parent(chain: &Chain, people: &[(Spend, Address)]) -> Result<Ledger> {
     }
     let mut fork = pruned.clone();
     fork.begin_branch(block.height(), view.height())?;
+    assert_eq!(
+        fork.ferry_registrations().collect::<Vec<_>>(),
+        view.ferry_registrations().collect::<Vec<_>>()
+    );
     assert!(fork.ferry_round()?.unwrap().id() != round.id());
     assert!(fork.matched_ferry(id)?.is_none());
     if people.len() == BATCH_SIZE {
         check_readiness(view, &pruned, &fork, &people[0].0, round.id())?;
     }
-    Ok(view.clone())
+    Ok(node)
 }
 
 fn check_readiness(
@@ -277,7 +289,22 @@ fn check_readiness(
 #[test]
 fn ferry_registration_is_paid_confirmed_and_reversible() -> Result<()> {
     let (chain, _, people) = parents(MAX_HEIGHT - RETAIN, false)?;
-    paid_parent(&chain, &people[..2])?;
+    let mut node = paid_node(&chain, &people[..2])?;
+    let strand = chain.strand();
+    let view = node.ledger(strand);
+    let seats = view.ferry_registrations().collect::<Vec<_>>();
+    let round = view.ferry_round()?.unwrap().id();
+    let miner = crate::wallet::Wallet::new();
+    for _ in 0..crate::ledger::FERRY_ROUND_BLOCKS {
+        let now = node.ledger(strand).next_height() * 120;
+        let block = node.assemble(test_solution(node.tips()), now, &miner)?;
+        assert_eq!(block.fees()?, 0);
+        node.accept_with(block, &mut Work, now)?;
+    }
+    let next = node.ledger(strand);
+    assert_ne!(next.ferry_round()?.unwrap().id(), round);
+    assert_eq!(next.ferry_registrations().collect::<Vec<_>>(), seats);
+    assert!(next.matched_ferry(people[0].0.id)?.is_none());
     Ok(())
 }
 
@@ -285,7 +312,7 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let (mut chain, mut dir, mut people) = parents(start, false)?;
     let replay = if start != 0 {
         assert_eq!(chain.height, LOOP_START + 1);
-        let parent = paid_parent(&chain, &people)?;
+        let parent = paid_node(&chain, &people)?.ledger(chain.strand()).clone();
         chain.anchor = parent.period_anchor();
         chain.height = parent.next_height();
         chain.parent = parent.tip();
@@ -294,11 +321,17 @@ fn check_signed_batch(start: u64) -> Result<()> {
             .ferry_seats()
             .map(|id| (id, FerryState::Registered))
             .collect();
-        let anchored = Directory::checked(&chain, dir.rings)?;
+        assert!(
+            people
+                .iter()
+                .all(|(s, _)| s.id.month() == people[0].0.id.month())
+        );
+        let roster = parent.matched_ferry(people[0].0.id)?.unwrap();
+        let anchored = roster.checked(&parent)?;
         assert_ne!(anchored.id, dir.id);
         assert_eq!(
-            anchored.id,
-            parent.matched_ferry(people[0].0.id)?.unwrap().directory()
+            Directory::checked(&chain, anchored.rings.clone())?.id,
+            roster.directory()
         );
         dir = anchored;
         Some(parent)
@@ -788,7 +821,7 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
     use crate::node::Node;
     use crate::wallet::{FerryCandidate, FerryReadiness, READINESS_TTL_MS};
     let (parent, _, people) = parents(MAX_HEIGHT - RETAIN, false)?;
-    let view = paid_parent(&parent, &people)?;
+    let view = paid_node(&parent, &people)?.ledger(parent.strand()).clone();
     let mut network = Network::default();
     let strand = view.strand();
     let partition = view.ferry_round()?.unwrap().id();

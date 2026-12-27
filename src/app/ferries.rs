@@ -129,20 +129,16 @@ fn companions(chain: &Ledger, own: OutputId, pairs: &[&str]) -> Result<Vec<Outpu
         return Ok(Vec::new());
     }
     let ids = sources(chain, pairs)?;
+    if ids.len() >= BATCH_SIZE {
+        return Err(Error("a ferry carries at most 63 companions"));
+    }
     let group = FerrySeat::for_output(chain, own)?.group();
-    let mut months = [0; RING_SIZE];
-    months[own.month() as usize % RING_SIZE] = 1;
     for &id in &ids {
         if id == own
             || !chain.ferry_registered(id)
             || FerrySeat::for_output(chain, id)?.group() != group
         {
             return Err(Error("expected other confirmed compatible seats"));
-        }
-        let count = &mut months[id.month() as usize % RING_SIZE];
-        *count += 1;
-        if *count > BATCH_SIZE / RING_SIZE {
-            return Err(Error("a ferry carries only four seats per month"));
         }
     }
     Ok(ids)
@@ -284,12 +280,15 @@ impl Console {
                         block_number(chain.last_ferry_snapshot())
                     );
                 }
-                for id in chain.ferry_seats() {
+                let mut seats = chain.ferry_registrations().collect::<Vec<_>>();
+                seats.sort_unstable_by_key(|&(id, height)| (height, id));
+                for (id, registered) in seats {
                     let seat = FerrySeat::for_output(chain, id)?;
                     println!(
-                        "{} {}   month {}   group {}",
+                        "{} {}   registered at {}   month {}   group {}",
                         block_number(id.height),
                         id.index,
+                        block_number(registered),
                         1 + id.month() as usize % RING_SIZE,
                         mining::hex(&seat.group())
                     );

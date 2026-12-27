@@ -106,14 +106,21 @@ pub struct FerryRoster {
 }
 
 impl FerryRoster {
-    pub fn assemble(chain: &Ledger, seats: Vec<FerrySeat>) -> Result<Self> {
-        Self::assemble_with(chain, seats)
+    fn round_id(chain: &Ledger) -> Result<Hash> {
+        Ok(chain
+            .ferry_round()?
+            .ok_or(Error("waiting for a ferry seed"))?
+            .id())
     }
 
-    pub(super) fn assemble_with(view: &impl View, mut seats: Vec<FerrySeat>) -> Result<Self> {
+    pub fn assemble(chain: &Ledger, seats: Vec<FerrySeat>) -> Result<Self> {
+        Self::assemble_with(chain, seats, Self::round_id(chain)?)
+    }
+
+    fn assemble_with(view: &impl View, mut seats: Vec<FerrySeat>, round: Hash) -> Result<Self> {
         require(seats.len() == BATCH_SIZE, "expected 64 ferry seats")?;
         seats.sort_unstable_by_key(FerrySeat::output);
-        let directory = Self::derive(view, &seats)?.id;
+        let directory = Self::derive(view, &seats, round)?.id;
         Ok(Self { seats, directory })
     }
 
@@ -129,22 +136,35 @@ impl FerryRoster {
         self.checked(chain).map(|_| ())
     }
 
-    pub(super) fn checked(&self, view: &impl View) -> Result<Directory> {
-        let directory = Self::derive(view, &self.seats)?;
+    pub(super) fn checked(&self, chain: &Ledger) -> Result<Directory> {
+        self.checked_with(chain, Self::round_id(chain)?)
+    }
+
+    fn checked_with(&self, view: &impl View, round: Hash) -> Result<Directory> {
+        let directory = Self::derive(view, &self.seats, round)?;
         require(directory.id == self.directory, "wrong ferry directory")?;
         Ok(directory)
     }
 
-    fn derive(view: &impl View, seats: &[FerrySeat]) -> Result<Directory> {
+    fn derive(view: &impl View, seats: &[FerrySeat], round: Hash) -> Result<Directory> {
         Self::check_order(seats)?;
+        let mut receipts = Vec::with_capacity(BATCH_SIZE * 32);
         for seat in seats {
             seat.check_with(view)?;
+            seat.receipt.encode(&mut receipts);
         }
-        // Sort each month's four seats. Place the first of each month in
-        // ring one, the second in ring two and so on.
-        let rings = (0..LANES)
-            .map(|lane| std::array::from_fn(|month| seats[month * LANES + lane].output))
-            .collect();
+        // The round binds the future block hash. Mix the full list too so
+        // overlapping rosters do not just repeat the same ring ordering.
+        let seed = hash(b"ferry/rings/v1", &[&round, &receipts]);
+        let mut outputs = seats.iter().map(FerrySeat::output).collect::<Vec<_>>();
+        outputs.sort_by_cached_key(|id| (hash(b"ferry/ring-slot/v1", &[&seed, &id.bytes()]), *id));
+        let mut rings = Vec::with_capacity(LANES);
+        for chunk in outputs.chunks_exact(RING_SIZE) {
+            let mut ring: References = chunk.try_into().expect("full ring");
+            ring.sort_unstable();
+            rings.push(ring);
+        }
+        rings.sort_unstable();
         let directory = Directory::checked(view, rings)?;
         directory.check_registered(view)?;
         Ok(directory)
@@ -157,18 +177,12 @@ impl FerryRoster {
             "unordered or duplicate ferry seat",
         )?;
         let first = seats[0];
-        let first_month = previous_period(first.output.height) / BLOCKS_PER_MONTH;
-        for (i, seat) in seats.iter().enumerate() {
-            require(
-                seat.strand == first.strand && seat.group == first.group,
-                "incompatible ferry seats",
-            )?;
-            require(
-                seat.output.month() == first_month + (i / LANES) as u64,
-                "expected four ferry seats per month",
-            )?;
-        }
-        Ok(())
+        require(
+            seats
+                .iter()
+                .all(|seat| seat.strand == first.strand && seat.group == first.group),
+            "incompatible ferry seats",
+        )
     }
 }
 
@@ -205,8 +219,8 @@ mod tests {
             .iter()
             .map(|(spend, _)| FerrySeat::new(&chain, spend.id))
             .collect::<Result<Vec<_>>>()?;
-        // A fifth eligible receipt in the first month can replace an
-        // absentee even though the old wallet policy selects only four.
+        // A compatible registered receipt can replace an absentee.
+        let round = [5; 32];
         let old = seats[0].output();
         let replacement = OutputId {
             index: old.index + 10,
@@ -217,32 +231,37 @@ mod tests {
             .outputs
             .insert(replacement, other.outputs[&old].clone());
         seats[0] = FerrySeat::new(&chain, replacement)?;
-        assert!(FerryRoster::assemble_with(&chain, seats.clone()).is_err());
+        assert!(FerryRoster::assemble_with(&chain, seats.clone(), round).is_err());
         chain.seats.insert(replacement, FerryState::Registered);
-        let roster = FerryRoster::assemble_with(&chain, seats.clone())?;
+        let roster = FerryRoster::assemble_with(&chain, seats.clone(), round)?;
         assert_ne!(roster.directory(), fixed.id);
         seats.reverse();
         let bytes = roster.bytes();
-        assert_eq!(FerryRoster::assemble_with(&chain, seats)?.bytes(), bytes);
+        assert_eq!(
+            FerryRoster::assemble_with(&chain, seats, round)?.bytes(),
+            bytes
+        );
         let copy = FerryRoster::from_bytes(&bytes)?;
-        assert_eq!(copy.checked(&chain)?.id, roster.directory());
+        assert_eq!(copy.checked_with(&chain, round)?.id, roster.directory());
+        assert!(copy.checked_with(&chain, [6; 32]).is_err());
         assert!(FerryRoster::from_bytes(&bytes[1..]).is_err());
         let mut changed = copy.clone();
         changed.directory[0] ^= 1;
-        assert!(changed.checked(&chain).is_err());
+        assert!(changed.checked_with(&chain, round).is_err());
         let mut invalid = copy.seats().to_vec();
         invalid[0] = invalid[1];
-        assert!(FerryRoster::assemble_with(&chain, invalid).is_err());
-        let mut wrong_month = copy.seats().to_vec();
-        wrong_month[LANES] = FerrySeat::new(&chain, old)?;
-        assert!(FerryRoster::assemble_with(&chain, wrong_month).is_err());
+        assert!(FerryRoster::assemble_with(&chain, invalid, round).is_err());
+        let mut uneven = copy.seats().to_vec();
+        uneven[LANES] = FerrySeat::new(&chain, old)?;
+        let other = FerryRoster::assemble_with(&chain, uneven, round)?;
+        assert_ne!(other.directory(), copy.directory());
         chain.ages.payment = 2;
-        assert!(copy.checked(&chain).is_err());
+        assert!(copy.checked_with(&chain, round).is_err());
         chain.ages.payment = 1;
         chain.parent[0] ^= 1;
-        copy.checked(&chain)?;
+        copy.checked_with(&chain, round)?;
         chain.anchor[0] ^= 1;
-        assert!(copy.checked(&chain).is_err());
+        assert!(copy.checked_with(&chain, round).is_err());
         Ok(())
     }
 
@@ -253,8 +272,14 @@ mod tests {
             .iter()
             .map(|(spend, _)| FerrySeat::new(&chain, spend.id))
             .collect::<Result<Vec<_>>>()?;
-        let roster = FerryRoster::assemble_with(&chain, seats)?;
-        assert_eq!(roster.checked(&chain)?.id, fixed.id);
+        let round = [7; 32];
+        let roster = FerryRoster::assemble_with(&chain, seats, round)?;
+        let shuffled = roster.checked_with(&chain, round)?;
+        assert_ne!(shuffled.rings, fixed.rings);
+        assert_eq!(
+            shuffled.rings.iter().flatten().collect::<BTreeSet<_>>(),
+            fixed.rings.iter().flatten().collect::<BTreeSet<_>>()
+        );
         let seat = roster.seats()[0];
         assert_eq!(FerrySeat::from_bytes(&seat.bytes())?, seat);
         let mut changed = seat;
@@ -262,10 +287,10 @@ mod tests {
         assert!(changed.check_with(&chain).is_err());
         let other = chain.outputs[&people[1].0.id].clone();
         let original = chain.outputs.insert(seat.output(), other).unwrap();
-        assert!(roster.checked(&chain).is_err());
+        assert!(roster.checked_with(&chain, round).is_err());
         chain.outputs.insert(seat.output(), original);
         chain.height += RETAIN;
-        assert!(roster.checked(&chain).is_err());
+        assert!(roster.checked_with(&chain, round).is_err());
         Ok(())
     }
 }

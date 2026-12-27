@@ -32,7 +32,7 @@ keeps the recipient and fee private until signing. The recipient can be offline.
 | `renew alice 2 HEIGHT INDEX` | Register or reuse a confirmed seat, wait, sign to Alice and relay automatically. |
 | `renew alice 2 HEIGHT INDEX bob fee 5 payer carol registration-fee 2` | Carol pays two atoms to register. Bob receives the renewal less five atoms if it settles. |
 | `ferry register alice 2 H1 I1 H2 I2 payer carol fee 5` | Register two seats together for five atoms total. |
-| `ferry seats 2` | Show the snapshot and seed when available, then list currently unused registrations. |
+| `ferry seats 2` | Show the snapshot and seed when available, then list unused seats by registration height. |
 | `ferry join alice 0 2 HEIGHT INDEX` | Require an already confirmed seat and pin node 0 as coordinator. |
 | `ferry ready alice 2 HEIGHT INDEX` | Check the best collector, distinct ready seats, observed settlement history and remaining heights. Follow an automatic batch through confirmation. |
 | `ferry choices 2 HEIGHT INDEX [H I ...]` | List candidates ranked by verified readiness. Extra output pairs narrow this preview. |
@@ -61,25 +61,35 @@ unredeemed registrations. Use the next master at offset 2, 6, 10 and so on
 as the seed. The round ID hashes the strand, sealed period anchor, snapshot
 master ID and seed master ID. A branch change can replace the result.
 
-1. Separate seats by source category, period, scale and strand. Compute
-   three partitions. Use the round ID for the first and hash it with a
-   separate domain and index for the other two. In each partition sort
-   each month's seats by a hash of the partition ID, group and output ID.
-   The output ID breaks ties.
-2. Take rows 0–3 from all 16 months for one ferry, 4–7 for the next and
-   so on. With monthly counts m, each category yields `min(floor(m / 4))`
-   disjoint groups **per partition**. The three partitions may overlap.
-   Ignore repeated rosters. With exactly four seats per month, the only
-   group remains the same. Time is O(n log n) and cached space O(n).
-3. Later registrations wait. A redemption invalidates candidates containing
-   that seat without changing other assignments. Missing passengers may
-   leave a viable alternative in the same round. A month with fewer than
-   four compatible registrations stalls that category in every partition.
+1. Separate seats by source category, period, scale and strand. All 64
+   outputs may have originated in one month. In each category order the
+   primary list by the height that confirmed the registration, oldest first.
+   Break ties by hashing the round ID, group and output ID, then by output
+   ID. Take consecutive groups of 64.
+2. Make two backup lists. Each puts the previous list's leftover seats
+   first, then the remaining seats. Shuffle within each part using a
+   distinct partition ID derived from the round ID and backup index.
+   Split each list into groups of 64 and ignore duplicate rosters.
+3. Carry all unredeemed registrations into the next snapshot with their
+   original priority and no new registration fee or PoW. Registration and redemption
+   heights come from the current branch, including pruned blocks. Later
+   registrations wait for the next snapshot. A redemption invalidates
+   rosters containing that seat without disturbing other assignments.
 
-These are wallet rules. Consensus checks prior registration and ring
-composition. A previously signed batch can still settle after a round
-changes. A future block hash does not guarantee unbiased sampling or unique
-owners. The seed producer may have choices that affect the shuffle.
+With n compatible seats, each partition contains `floor(n / 64)` disjoint
+rosters. At most 63 seats are left over. If n ≥ 64, all of those seats
+fit in the first backup roster. For example, 10,000 seats yield 156
+primary rosters and 16 leftover seats with backup assignments. A seat in a roster
+still needs willing passengers. With exactly 64 seats, all three lists
+give the same group and one absentee can stall it. Construction takes
+O(n log n) time and O(n) space.
+
+Priority and matching are wallet rules. Consensus checks prior registration
+and ring composition. Only renewal members and batches can repeat months
+once the ordinary monthly rule applies. A previously signed batch can
+still settle after a round changes. A future block hash does not guarantee
+unbiased sampling or unique owners. The seed producer may have choices
+that affect the shuffle.
 
 ### How close is a ferry to leaving?
 
@@ -146,8 +156,7 @@ the corresponding readiness notice expires, if the batch remains valid.
 ### Narrowing the roster
 
 The [console](../app/ferries/boarding.rs) simulates off-chain signaling.
-A passenger can require other confirmed seats of the same group. The
-requested list including the owner must fit four positions per month.
+A passenger can require up to 63 other confirmed seats of the same group.
 Only candidates containing **all** the requested seats qualify. A new
 passenger can inspect the remaining choices and select a compatible set.
 The coordinator sees signals from reachable clients that allow it to
@@ -160,11 +169,11 @@ An observer of requests or successive previews may infer relationships.
 The signals carry no spending authority and add no data to blocks.
 
 The scheduler tries complete groups at a single collector first. It
-counts a previously delivered row only at its holder. Ties favor more
-reporting nodes, then more passengers with explicit requirements, then
-the primary partition. This greedy
-choice does not guarantee the largest set of disjoint ferries. With 63
-available passengers, qualified wallets may send advance submissions.
+counts a previously delivered row only at its holder. Ties favor the
+oldest-first partition, then more reporting nodes, then more passengers
+with explicit requirements. This greedy choice does not guarantee the
+largest set of disjoint ferries. With 63 available passengers, qualified
+wallets may send advance submissions.
 With fewer, wallets wait. Each submission is specific to one roster and
 one recipient. The console retains it for its original collector and can
 use it if the wallet later closes. It reserves one signature slot for a
@@ -295,23 +304,31 @@ number from `ferry choices`. The first distinct choice is the default.
 An owner runs `ferry review NAME NODE STRAND HEIGHT INDEX HEX` on the signed
 proposal. This updates local observations without spending. Use
 `renew-share NAME STRAND HEIGHT INDEX [TO] [fee FEE]` to sign independently
-for the primary assignment. For a backup, supply the matching raw roster.
+for the first assignment. This is the primary when assigned, otherwise
+the first backup. For a different choice, supply the matching raw roster.
 The manual path allows one signature, does not require other passengers
 to be online and cannot ensure that they will join.
 
 For a raw list, `ferry roster STRAND HEIGHT INDEX ...` takes exactly the
 64 assigned pairs. Pass its bytes as `roster HEX` immediately after the
 index in `renew-share`. Both signing paths check the wallet's current
-assignment, registration, source category, maturity, monthly composition
-and directory. Sort the four selected outputs of each month by ID and
-put the first of each month into ring one, the second into ring two and
-so on. Each owner signs one 1 → 1 payment for the converted receipt less
+assignment, registration, source category, maturity and directory.
+The wallet hashes the round ID with all 64 receipt digests in output ID
+order. It uses this seed to shuffle the outputs, takes four groups of 16,
+then sorts each ring and the list of rings for canonical encoding.
+Even the same 64 seats can form different rings in a later round.
+A signature binds one directory and cannot move to another. The
+registration survives the shuffle and earlier signatures still count
+toward the wallet's limit.
+
+Each owner signs one 1 → 1 payment for the converted receipt less
 the fee. The wallet requires a positive remainder, so the smallest receipt
 it can renew at the default bid is three atoms after conversion.
 
 Consensus reconstructs the directory from four disjoint, ordered 16-key
 rings, one source category, strand, scale, boundary, sealed parent and
-ordered records. The member signature binds that directory, payment,
+ordered records. A single-month ring reveals the source month of every
+payment in that ring. The member signature binds that directory, payment,
 fee, [work stamp](WORK.md) and share digest.
 
 ## Closing a batch
@@ -413,10 +430,11 @@ from before paid registrations are incompatible. Use a fresh isolated chain.
 The [tests](renewal/tests.rs) exercise 64 authenticated notices at four
 nodes, including a split roster, replay, withdrawal, disconnect, heartbeat
 and expiry. The readiness fixture uses verified spend openings for older
-receipts. A separate payment test uses a sparse synthetic parent for the
-rotating height boundary, real registration and payment proofs and a
-simulated ticket digest for the full batch. A separate test checks a
-closure commitment with real RandomX. They do not simulate entire
+receipts. A separate payment test uses 64 outputs from the same month,
+a sparse synthetic parent at the rotating height boundary, real registration
+and payment proofs and a simulated ticket digest for the full batch.
+A separate test checks a closure commitment with real RandomX.
+These tests do not simulate entire
 16-month periods or establish safety against colluding owners.
 
 ```sh

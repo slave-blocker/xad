@@ -67,7 +67,7 @@ pub struct Ledger {
     keys: BTreeMap<Compressed, u64>,
     locks: BTreeMap<OutputId, u64>,
     // Both registration and redemption happen within one spending period.
-    seats: BTreeMap<OutputId, FerryState>,
+    seats: BTreeMap<OutputId, ferries::Registration>,
     ferry_round: OnceLock<Result<Arc<FerryRound>>>,
     // At most one active proof from the previous cutoff and one set being
     // prepared for the next cutoff. Only a historical replay opens witnesses.
@@ -87,9 +87,7 @@ impl Ledger {
     }
 
     pub fn ferry_seats(&self) -> impl Iterator<Item = OutputId> + '_ {
-        self.seats
-            .iter()
-            .filter_map(|(&id, &state)| (state == FerryState::Registered).then_some(id))
+        self.ferry_registrations().map(|(id, _)| id)
     }
 
     pub fn genesis_block(strand: Strand) -> &'static GenesisBlock {
@@ -631,7 +629,7 @@ impl Ledger {
             .extend(effects.keys.into_iter().map(|k| (k, self.height)));
         self.locks
             .extend(effects.locks.into_iter().map(|id| (id, self.height)));
-        self.seats.extend(effects.seats);
+        ferries::record_changes(&mut self.seats, self.height, effects.seats);
         if ferries::starts_round(self.height) {
             self.ferry_round.take();
         }
@@ -725,7 +723,7 @@ impl Ledger {
 
 impl View for Ledger {
     fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
-        self.seats.get(&id).copied()
+        self.seats.get(&id).map(ferries::Registration::state)
     }
 
     fn spend_ages(&self) -> SpendAges {

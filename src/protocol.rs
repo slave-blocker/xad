@@ -383,19 +383,39 @@ pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
         > RETAIN - BLOCKS_PER_MONTH + REWARD_AGE
 }
 
-/// A ring belongs to its source period. At rollover old rings keep their
-/// monthly rule while the new period starts its own decoy population.
+/// Ordinary payments and registration funding follow the monthly rule.
+/// A renewal ring comes from the registered outputs of the older period.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingPolicy {
+    Payment,
+    Renewal,
+}
+
+/// Check a ring for ordinary payment selection.
 pub fn validate_references(ids: &References, at: u64) -> Result<()> {
     validate_references_with(ids, at, SpendAges::default())
 }
 
 pub(crate) fn validate_references_with(ids: &References, at: u64, ages: SpendAges) -> Result<()> {
+    check_ring(ids, at, ages, RingPolicy::Payment)
+}
+
+fn check_ring(ids: &References, at: u64, ages: SpendAges, policy: RingPolicy) -> Result<()> {
     require(
         ids.iter().all(|id| id.eligible_with(at, ages)),
         "expired or immature ring member",
     )?;
     let start = previous_period(ids[0].height);
-    let monthly = monthly_rings(start, at);
+    let monthly = match policy {
+        RingPolicy::Payment => monthly_rings(start, at),
+        RingPolicy::Renewal => {
+            require(
+                linear_height(start + 1, at) + RETAIN - 1 == previous_period(at),
+                "renewal needs older inputs",
+            )?;
+            false
+        }
+    };
     for pair in ids.windows(2) {
         require(pair[0] < pair[1], "unordered or duplicate ring member")?;
         require(
@@ -419,20 +439,21 @@ pub(crate) fn validate_transaction_rings<'a>(
     rings: impl IntoIterator<Item = &'a References>,
     at: u64,
 ) -> Result<()> {
-    validate_rings_with(rings, at, SpendAges::default())
+    validate_rings_with(rings, at, SpendAges::default(), RingPolicy::Payment)
 }
 
 pub(crate) fn validate_rings_with<'a>(
     rings: impl IntoIterator<Item = &'a References>,
     at: u64,
     ages: SpendAges,
+    policy: RingPolicy,
 ) -> Result<()> {
     let mut rings = rings.into_iter();
     let first = rings.next().ok_or(Error("missing input ring"))?;
-    validate_references_with(first, at, ages)?;
+    check_ring(first, at, ages, policy)?;
     let start = previous_period(first[0].height);
     for ring in rings {
-        validate_references_with(ring, at, ages)?;
+        check_ring(ring, at, ages, policy)?;
         require(
             previous_period(ring[0].height) == start,
             "transaction crosses expiry periods",
@@ -444,6 +465,32 @@ pub(crate) fn validate_rings_with<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_rings_allow_one_month_but_still_require_mature_distinct_old_outputs() {
+        let renew = |ring: &References, at| {
+            validate_rings_with([ring], at, SpendAges::default(), RingPolicy::Renewal)
+        };
+        for end in [RETAIN, HISTORY_LIMIT, MAX_HEIGHT] {
+            let ring = std::array::from_fn(|i| OutputId {
+                height: end,
+                index: FIRST_PAYMENT_INDEX + i as u32,
+            });
+            let mature = advance(end, SPEND_AGE).unwrap();
+            renew(&ring, mature).unwrap();
+            assert!(validate_references(&ring, mature).is_err());
+            assert!(renew(&ring, mature - 1).is_err());
+            let last = advance(end, RETAIN).unwrap();
+            renew(&ring, last).unwrap();
+            assert!(renew(&ring, next_height(last)).is_err());
+            let mut reversed = ring;
+            reversed.swap(0, 1);
+            assert!(renew(&reversed, mature).is_err());
+            let mut duplicate = ring;
+            duplicate[1] = duplicate[0];
+            assert!(renew(&duplicate, mature).is_err());
+        }
+    }
 
     #[test]
     fn reward_split_covers_every_shortfall_and_preserves_every_atom() {

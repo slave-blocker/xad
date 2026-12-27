@@ -392,7 +392,11 @@ impl Ledger {
             if entry.block.master().height().is_multiple_of(RETAIN) {
                 self.seats.clear();
             } else {
-                self.seats.extend(entry.block.ferry_changes());
+                super::ferries::record_changes(
+                    &mut self.seats,
+                    entry.block.master().height(),
+                    entry.block.ferry_changes(),
+                );
             }
             self.history.record(entry.sample);
             let trail = self.trail.prepare(&entry.block, &self.pools)?;

@@ -326,6 +326,60 @@ fn swaps_cannot_move_a_lock_across_the_horizon() {
 }
 
 #[test]
+fn only_renewal_members_can_use_a_registered_ring_from_one_month() -> Result<()> {
+    let owner = Account::generate(&mut OsRng);
+    let mut chain = Chain::new(61, 0, &owner);
+    let ring: References = std::array::from_fn(|i| OutputId {
+        height: 1,
+        index: i as u32,
+    });
+    let member = Projection::Member([3; 32]);
+    chain.height = RETAIN;
+    for payment in [Projection::Current, Projection::Registration(Vec::new())] {
+        assert_eq!(
+            payment.check_rings(&chain, [&ring]),
+            Err(Error("two ring members in one month"))
+        );
+    }
+    assert!(member.check_rings(&chain, [&ring]).is_err());
+    chain.height = RETAIN + 1;
+    chain.scale = DecimalScale::at_height(chain.height);
+    member.check_rings(&chain, [&ring])?;
+    let mut mixed = ring;
+    mixed[RING_SIZE - 1].height = RETAIN + 1;
+    chain.height += crate::protocol::REWARD_AGE;
+    assert_eq!(
+        member.check_rings(&chain, [&mixed]),
+        Err(Error("ring crosses an expiry period"))
+    );
+    chain
+        .seats
+        .extend(ring.map(|id| (id, FerryState::Registered)));
+    let spend = chain.spend(&owner, ring[0], Action::Ordinary, Role::Ordinary);
+    let net = spend.units(chain.scale)? - RENEWAL_FEE;
+    let (output, mask) =
+        Payment::ordinary(owner.address(), net).seal(chain.strand(), chain.scale, &mut OsRng)?;
+    let tx = finish(
+        &chain,
+        &[spend],
+        &[ring],
+        vec![output],
+        Zeroizing::new(vec![(net, mask)]),
+        Mode::Member {
+            directory: [3; 32],
+            commitment: [4; 32],
+        },
+        RENEWAL_FEE,
+        WorkLevel::default(),
+        &mut OsRng,
+    )?;
+    let tx = Transaction::from_bytes(&tx.bytes())?;
+    tx.verify_payment(&chain)?;
+    assert_eq!(tx.verify(&chain).err(), Some(Error("incomplete renewal")));
+    Ok(())
+}
+
+#[test]
 fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
     let owner = Account::generate(&mut OsRng);
     let mut chain = Chain::new(HISTORY_LIMIT + 1, 100, &owner);
