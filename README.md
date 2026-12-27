@@ -390,6 +390,23 @@ they go. Blocks 1 through 345,600 stay. This pattern repeats forever.
 Each payment signs the ID of the last master before its period, so
 nodes can tell the periods apart even when block numbers repeat.
 
+### What if a payment misses the cutoff?
+
+**The signed transaction expires. Whether the funds survive depends on
+when the inputs were created.** At the first cut, the node rechecks its
+[mempool](src/node/admission.rs) and drops transactions signed for the
+period that just ended.
+
+| What missed master 691,200? | What happens at month 32? |
+|---|---|
+| A renewal batch spending outputs from months 1–16 | The entire batch expires. Its unspent inputs expire with the discarded history. |
+| An ordinary payment spending outputs from months 17–32 | The recipient gets no payment. The sender keeps the unspent inputs and can renew them during months 33–48. |
+
+Alice can't resend the [original signed payment](src/transaction.rs).
+If she wants to send Bob the full value of a surviving output less the
+fee, she can sign a **new renewal** to Bob. The batch must confirm by
+the next cut at month 48.
+
 ### Renewing a balance
 
 Alice mined a reward in month 3. During the first 16 months she can
@@ -410,6 +427,11 @@ The batch uses four rings of 16, with one candidate per month in each
 ring. The first 63 senders can disconnect after submitting. The last
 sender signs the closing payment, called the **lid**, and stays online
 to release the last masked share after verifying a winning ticket.
+
+**Missed a block within the same period?** The collector can keep the
+first 63 submissions in order if they remain eligible. Only the last
+sender needs to sign again for the new parent. Once the period ends,
+none of those submissions carry over.
 
 <details>
 <summary>♻️ Coordinate a renewal in the console</summary>
@@ -436,10 +458,9 @@ submit an ordinary share for that source.
 | Collector | `renew-drop 2 DIRECTORY` | Discard a group locally. |
 
 Let a private relay stem become public before `merge finish`. If the
-next block misses the group, the lid and reply expire. The collector
-can keep the same 63 eligible submissions in order. The last sender
-signs again for the new parent. Close the group and prepare fresh work.
-Use `renew-forget carol MEMBER` to discard an old pending lid.
+next block misses the group, the lid and reply expire. To retry within
+the same period, use the new lid with `renew-close` and prepare fresh
+work. Use `renew-forget carol MEMBER` to discard an old pending lid.
 
 </details>
 
