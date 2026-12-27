@@ -1,4 +1,4 @@
-//! Only a complete batch may debit the older pool. Tag 1 is retired.
+//! Only a complete batch may debit the older pool. Tags 1–3 are retired.
 use super::*;
 
 #[derive(Clone)]
@@ -26,11 +26,11 @@ impl Encode for Projection {
         match self {
             Self::Current => out.push(0),
             Self::Member(directory) => {
-                out.push(2);
+                out.push(4);
                 directory.encode(out);
             }
             Self::Batch(seal) => {
-                out.push(3);
+                out.push(5);
                 seal.encode(out);
             }
         }
@@ -41,8 +41,8 @@ impl Decode for Projection {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         match u8::decode(input)? {
             0 => Ok(Self::Current),
-            2 => Ok(Self::Member(input.array()?)),
-            3 => Ok(Self::Batch(Box::new(renewal::Seal::decode(input)?))),
+            4 => Ok(Self::Member(input.array()?)),
+            5 => Ok(Self::Batch(Box::new(renewal::Seal::decode(input)?))),
             _ => Err(Error("invalid expiry proof tag")),
         }
     }

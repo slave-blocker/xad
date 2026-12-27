@@ -8,6 +8,7 @@ pub struct FerryReservation {
     round: Hash,
     seat: FerrySeat,
     lid: bool,
+    nonce: u32,
     proof: Proof,
 }
 
@@ -20,22 +21,27 @@ impl FerryReservation {
         self.lid
     }
 
-    fn message(round: &Hash, seat: FerrySeat, lid: bool) -> Hash {
+    fn seed(round: &Hash, seat: FerrySeat, lid: bool) -> Hash {
         hash(
             b"renewal/seat/v1",
             &[round, &seat.bytes(), &[u8::from(lid)]],
         )
     }
 
+    fn check_work(&self) -> Result<Hash> {
+        let seed = Self::seed(&self.round, self.seat, self.lid);
+        FerryWork::Reservation.check(&seed, self.nonce)
+    }
+
     fn verify(&self, view: &impl View) -> Result<()> {
+        let message = self.check_work()?;
         let id = self.seat.output();
         require(FerrySeat::new(view, id)? == self.seat, "stale reservation")?;
         let key = view
             .record(id)
             .ok_or(Error("missing ferry output"))?
             .public(Role::Ordinary)?;
-        self.proof
-            .verify_reservation(&Self::message(&self.round, self.seat, self.lid), key)
+        self.proof.verify_reservation(&message, key)
     }
 }
 
@@ -44,13 +50,14 @@ impl Encode for FerryReservation {
         self.round.encode(out);
         self.seat.encode(out);
         out.push(u8::from(self.lid));
+        self.nonce.encode(out);
         self.proof.encode(out);
     }
 }
 
 impl Decode for FerryReservation {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
+        let pass = Self {
             round: r.array()?,
             seat: FerrySeat::decode(r)?,
             lid: match u8::decode(r)? {
@@ -58,8 +65,11 @@ impl Decode for FerryReservation {
                 1 => true,
                 _ => return Err(Error("invalid ferry role")),
             },
+            nonce: u32::decode(r)?,
             proof: Proof::decode(r)?,
-        })
+        };
+        pass.check_work()?;
+        Ok(pass)
     }
 }
 
@@ -186,13 +196,15 @@ impl FerryBooking {
             spend.units(view.next_scale())? > fee,
             "renewal does not cover fee",
         )?;
-        let message = FerryReservation::message(&round, seat, lid);
+        let seed = FerryReservation::seed(&round, seat, lid);
+        let (nonce, message) = FerryWork::Reservation.solve(&seed)?;
         let proof = Proof::reserve(&message, spend.opening.secret, &mut OsRng);
         Ok(Self {
             pass: FerryReservation {
                 round,
                 seat,
                 lid,
+                nonce,
                 proof,
             },
             to,
@@ -291,6 +303,16 @@ mod tests {
         };
         let first = book(0, false)?;
         let pass = first.reservation();
+        for ticket in [pass, book(1, true)?.reservation()] {
+            ticket.verify(&chain)?;
+            let seed = FerryReservation::seed(&ticket.round, ticket.seat, ticket.lid);
+            let mut weak = ticket;
+            weak.nonce = (0..=u32::MAX)
+                .find(|&n| FerryWork::Reservation.check(&seed, n).is_err())
+                .unwrap();
+            assert_eq!(weak.verify(&chain), Err(Error("invalid reservation work")));
+            assert!(FerryReservation::from_bytes(&weak.bytes()).is_err());
+        }
         let mut altered = pass;
         altered.lid = true;
         assert!(altered.verify(&chain).is_err());
@@ -382,6 +404,10 @@ mod tests {
         let reply = pending.release_with(&batch.request(&win)?, &chain, &mut Work)?;
         batch.add_reply(reply)?;
         let tx = Transaction::from_bytes(&batch.combine(&chain)?.bytes())?;
+        let Projection::Batch(seal) = &tx.projection else {
+            panic!("expected a renewal batch");
+        };
+        assert!(seal.stamps.iter().all(|stamp| stamp.bits() == 0));
         tx.verify(&chain)?;
         assert_eq!(tx.fee(), 131);
         assert_eq!(tx.migration(), gross);

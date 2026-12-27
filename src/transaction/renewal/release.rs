@@ -21,10 +21,6 @@ impl RenewalLid {
     pub fn id(&self) -> Hash {
         self.member.id()
     }
-
-    pub(super) fn commitment(&self) -> Result<Hash> {
-        Ok(link(self.member.member_directory()?, self.id()))
-    }
 }
 
 impl Encode for RenewalLid {
@@ -145,7 +141,7 @@ impl PendingLid {
                     == lid_statement(view, self.lid.directory, self.prefix)?,
             "stale renewal lid",
         )?;
-        let batch = self.lid.commitment()?;
+        let batch = FerryWork::Close.check(&self.lid.id(), request.closing_nonce)?;
         require(
             request.ticket.renewals().binary_search(&batch).is_ok(),
             "wrong renewal commitment",
@@ -167,6 +163,7 @@ impl PendingLid {
 pub struct RenewalRequest {
     ticket: Ticket,
     merged: Option<Box<ParentProof>>,
+    closing_nonce: u32,
 }
 
 impl Encode for RenewalRequest {
@@ -176,6 +173,7 @@ impl Encode for RenewalRequest {
         if let Some(proof) = &self.merged {
             proof.encode(out);
         }
+        self.closing_nonce.encode(out);
     }
 }
 
@@ -187,7 +185,12 @@ impl Decode for RenewalRequest {
             1 => Some(Box::new(ParentProof::decode(r)?)),
             _ => return Err(Error("invalid renewal work mode")),
         };
-        Ok(Self { ticket, merged })
+        let closing_nonce = u32::decode(r)?;
+        Ok(Self {
+            ticket,
+            merged,
+            closing_nonce,
+        })
     }
 }
 
@@ -214,13 +217,14 @@ impl Decode for RenewalReply {
 
 impl RenewalBatch {
     pub fn covers(&self, solution: &Solution) -> bool {
-        let Some(lid) = &self.lid else { return false };
+        let Some(closed) = &self.closed else {
+            return false;
+        };
+        let lid = &closed.lid;
         let ticket = solution.ticket();
         solution.strand() == lid.strand()
             && lid.parent == ticket.parent(lid.strand())
-            && lid
-                .commitment()
-                .is_ok_and(|id| ticket.renewals().binary_search(&id).is_ok())
+            && ticket.renewals().binary_search(&closed.commitment).is_ok()
     }
 
     pub fn request(&self, solution: &Solution) -> Result<RenewalRequest> {
@@ -228,15 +232,16 @@ impl RenewalBatch {
         Ok(RenewalRequest {
             ticket: solution.ticket().clone(),
             merged: solution.merged.clone(),
+            closing_nonce: self.closed()?.nonce,
         })
     }
 
     pub fn add_reply(&mut self, reply: RenewalReply) -> Result<()> {
-        let lid = self.lid.as_ref().ok_or(Error("missing renewal lid"))?;
-        require(reply.batch == lid.commitment()?, "wrong renewal batch")?;
+        let closed = self.closed()?;
+        require(reply.batch == closed.commitment, "wrong renewal batch")?;
         require(self.reply.is_none(), "duplicate lid reply")?;
         require(
-            lid.member.core.proofs[0].nonce == reply.share.commitment(),
+            closed.lid.member.core.proofs[0].nonce == reply.share.commitment(),
             "wrong lid contribution",
         )?;
         self.reply = Some(reply.share);

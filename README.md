@@ -53,8 +53,8 @@ Can a blockchain run forever if it keeps throwing away half its history?
 > [!WARNING]
 > **Experimental and unaudited.** The Rust console runs an isolated
 > network in one process, with no network sockets. Use disposable data.
-> Start a fresh chain for v10 payments and the default paid checkpoints.
-> Earlier network snapshots, validation pins and balances are incompatible.
+> Start a fresh chain for the new ferry work rules and paid checkpoints.
+> Older renewal batches and local validation pins are incompatible.
 
 <a name="build-and-run"></a>
 ## 🛠️ Build and run
@@ -219,8 +219,9 @@ leading zero bits in a SHAKE256 stamp. The stamp also works in the
 relay queue. The queue and block fill independently.
 
 A single [renewal batch](#renewing-a-balance) plus coinbase can occupy
-up to 2 MiB even at level 0 if overhead fits the baseline. Each member
-still signs its own fee and work. Mixed blocks use the normal limits.
+up to 2 MiB even at level 0 if overhead fits the baseline. Mixed blocks
+use the normal limits. The lowest level signed by any of the 64 senders
+sets the expansion allowance for the whole batch.
 
 [Relay and eviction](src/node/RELAY.md) · [Work levels and encoding](src/transaction/WORK.md) · [Fee ranking](src/node/templates.rs)
 
@@ -289,6 +290,7 @@ history named by the mining ticket.
 | RandomX | Which strand a ticket can extend and which validated branch wins [fork choice](src/node/choice.rs) |
 | SHA-256d | How much cumulative work a checkpoint adds to the history used for [bootstrap](zerosync/PAID.md#fresh-node-bootstrap) |
 | Sender stamp | How far into an expanded queue or block a payment can fit |
+| Ferry closing proof | Whether a miner has completed the extra work for a specific group of 64 renewals on this parent |
 
 ### Where does the receipt live?
 
@@ -477,10 +479,17 @@ The wallets check the roster against their own ledgers.
 
 | Step | What happens |
 |---|---|
-| 🎟️ Reserve | Run `ferry join alice 0 2 HEIGHT INDEX` for node 0, strand 2. Keep Alice's wallet open. A reservation alone cannot spend anything. |
+| 🎟️ Reserve | Run `ferry join alice 0 2 HEIGHT INDEX` for node 0, strand 2. Alice's wallet solves a 12-bit puzzle to reserve a seat. Keep it open. |
 | 🔄 Fill | Check `ferry status`. Before signing, someone else with a compatible receipt can fill a vacated seat. |
-| 🔏 Sign | With 63 ordinary reservations and one closing reservation, the wallets automatically mask and sign. Once the console reports the ferry closed, the first 63 can disconnect. |
-| ⛏️ Close and mine | The closing wallet, called the **lid**, stays online. It checks a winning ticket before sending its final share. The coordinator submits the completed batch for relay. |
+| 🔏 Sign | Each wallet masks its contribution and signs its payment. The last wallet, called the **lid**, also signs the order of the first 63. |
+| ⛏️ Close | The mining node solves a **23-bit** puzzle over the signed lid, then includes the result in its mining ticket. The first 63 wallets can disconnect. |
+| 🎫 Mine | The lid stays online. It checks the closing proof and winning RandomX ticket before releasing the last share. The coordinator submits the batch for relay. |
+
+**At level 0, each wallet solves just the reservation puzzle**, averaging
+4,096 hashes per seat, including the lid. Levels 1–10 add optional payment
+work for expansion. The miner's separate closing proof averages 8,388,608
+hashes per ferry. Both puzzles use SHAKE256 and leave RandomX difficulty
+and fees unchanged.
 
 Use `ferry lid carol 0 2 HEIGHT INDEX` to volunteer for the closing role.
 Both commands accept a recipient and fee. To send Bob the renewed balance
@@ -496,9 +505,9 @@ eligible volunteers can still prevent completion. [Ferry rules, timeouts
 and local reputation](src/transaction/RENEWALS.md#temporary-ferries).
 
 **Missed a block within the same period?** The collector can keep the
-first 63 submissions in order if they remain eligible. Only the last
-sender needs to sign again for the new parent. Once the period ends,
-none of those submissions carry over.
+first 63 submissions in order if they remain eligible. The lid signs
+again for the new parent and the miner repeats the closing work. Once
+the period ends, none of those submissions carry over.
 
 <details>
 <summary>♻️ Manual alternative using groups chosen by output rank</summary>
@@ -515,9 +524,9 @@ submit an ordinary share for that source.
 | Collector | `renew-add HEX` | Check a signed submission and display its directory ID and count. |
 | Collector | `renew-prefix 2 DIRECTORY` | After 63 submissions, give this digest to the last sender. |
 | Last sender | `renew-lid carol 2 HEIGHT INDEX PREFIX [TO] [fee FEE]` | Sign the lid for the current parent. Keep the member ID and send the lid hex. |
-| Collector | `renew-close HEX` | Check the lid and close the batch before preparing work. |
+| Collector | `renew-close HEX` | Check the lid and solve the 23-bit closing proof. |
 | Miner | `merge prepare SEED_HEX`, `merge load DIFF_HEX BLOCK HASHING`, `merge try NAME NONCE` | Include closed groups in the ticket. A win for a local group pauses assembly. |
-| Miner | `renew-request 2 DIRECTORY` | Give the winning ticket to the last sender. |
+| Miner | `renew-request 2 DIRECTORY` | Give the winning ticket and closing nonce to the last sender. |
 | Last sender | `renew-release carol MEMBER REQUEST` | Verify work locally and send back the masked reply. |
 | Collector | `renew-reply 2 DIRECTORY HEX` | Check the last share against the signed lid. |
 | Collector | `renew-submit 2 DIRECTORY` | Verify and relay the opened batch. |

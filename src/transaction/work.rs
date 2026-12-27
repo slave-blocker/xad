@@ -1,5 +1,5 @@
-//! Expansion work is part of the CLSAG message. Level zero is an empty
-//! stamp. The miner cannot change the level or bid after authorization.
+//! The signed payment stamp pays for expansion. Ferry registration and
+//! closing work are independent of the payment's expansion level.
 use super::{Core, Projection, Transaction};
 use crate::codec::Encode;
 use crate::crypto::hash;
@@ -8,9 +8,54 @@ use crate::{Error, Hash, Result, require};
 pub(crate) const MAX_LEVEL: u8 = 10;
 const BASE_BITS: u32 = 12;
 const COUNTER_BITS: u32 = 28;
+const RESERVATION_BITS: u32 = 12;
+const LID_BITS: u32 = 23;
 const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < COUNTER_BITS);
+const _: () = assert!(RESERVATION_BITS < LID_BITS && LID_BITS < 32);
+const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < LID_BITS);
 
-/// Level zero requires no work. Expansion starts at 13 bits and each
+fn meets_target(digest: Hash, bits: u32) -> bool {
+    let prefix = u32::from_be_bytes(digest[..4].try_into().expect("four hash bytes"));
+    prefix.leading_zeros() >= bits
+}
+
+/// Both puzzles take a fixed-size digest so a trial never rehashes a payment.
+#[derive(Clone, Copy)]
+pub(super) enum FerryWork {
+    Reservation,
+    Close,
+}
+
+impl FerryWork {
+    pub(super) fn check(self, seed: &Hash, nonce: u32) -> Result<Hash> {
+        let (domain, bits, error): (&[u8], _, _) = match self {
+            Self::Reservation => (
+                b"renewal/reserve-work/v1",
+                RESERVATION_BITS,
+                "invalid reservation work",
+            ),
+            Self::Close => (
+                b"renewal/close-work/v1",
+                LID_BITS,
+                "invalid renewal closing work",
+            ),
+        };
+        let digest = hash(domain, &[seed, &nonce.to_le_bytes()]);
+        require(meets_target(digest, bits), error)?;
+        Ok(digest)
+    }
+
+    pub(super) fn solve(self, seed: &Hash) -> Result<(u32, Hash)> {
+        for nonce in 0..=u32::MAX {
+            if let Ok(digest) = self.check(seed, nonce) {
+                return Ok((nonce, digest));
+            }
+        }
+        Err(Error("ferry work nonce space exhausted"))
+    }
+}
+
+/// Level zero requires no payment work. Expansion starts at 13 bits and each
 /// further tenth doubles the expected number of trials.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct WorkLevel(u8);
@@ -26,8 +71,7 @@ impl WorkLevel {
     }
 
     fn accepts(self, digest: Hash) -> bool {
-        let prefix = u32::from_be_bytes(digest[..4].try_into().expect("four hash bytes"));
-        prefix.leading_zeros() >= BASE_BITS + u32::from(self.0)
+        meets_target(digest, BASE_BITS + u32::from(self.0))
     }
 }
 
@@ -100,6 +144,18 @@ impl Transaction {
         }
         let seed = challenge(&self.core, &self.projection);
         require(self.core.stamp.valid(&seed), "invalid sender work")
+    }
+}
+
+#[test]
+fn ferry_work_targets() {
+    for (bits, expected) in [(RESERVATION_BITS, 12), (LID_BITS, 23)] {
+        let mut digest = [0xff; 32];
+        let limit = u32::MAX >> expected;
+        digest[..4].copy_from_slice(&limit.to_be_bytes());
+        assert!(meets_target(digest, bits));
+        digest[..4].copy_from_slice(&(limit + 1).to_be_bytes());
+        assert!(!meets_target(digest, bits));
     }
 }
 

@@ -1,7 +1,7 @@
 # Sender work and block expansion
 
-A payment that fits inside the baseline needs no transaction PoW. To
-qualify for expansion, its sender chooses a level and solves a work stamp
+A payment inside the baseline needs no transaction PoW. This includes
+renewals. To qualify for expansion, its sender solves a work stamp
 before signing. The fee and stamp are part of the CLSAG message. Changing
 either requires a fresh signature. The recipient can be offline. A valid
 stamp proves a qualifying result was signed, without identifying which
@@ -52,7 +52,7 @@ prepared swap transactions. The [renewal lid sender](RENEWALS.md#ticket-and-open
 
 | Level | Expected trials | Multiple of 4,096 trials | Ceiling at a 300,000-byte baseline |
 |---:|---:|---:|---:|
-| 0 | 0 | No work | 300,000 bytes |
+| 0 | 0 | 0× | 300,000 bytes |
 | 1 | 8,192 | 2× | 330,000 bytes |
 | 2 | 16,384 | 4× | 360,000 bytes |
 | 3 | 32,768 | 8× | 390,000 bytes |
@@ -64,9 +64,25 @@ prepared swap transactions. The [renewal lid sender](RENEWALS.md#ticket-and-open
 | 9 | 2,097,152 | 512× | 570,000 bytes |
 | 10 | 4,194,304 | 1,024× | 600,000 bytes |
 
-For levels 1 through 10 the expected trials assume independent uniform
-hashes. An individual solution can take one try. No level guarantees
-inclusion.
+Trial counts assume independent uniform hashes. An individual solution
+can take one try. No level guarantees inclusion.
+
+### Ferry work
+
+At level 0 the [ferry](RENEWALS.md#temporary-ferries) requires work at
+registration and closing. Only the optional payment work counts toward
+expansion.
+
+| Who | Target in leading zero bits | What the proof covers |
+|---|---:|---|
+| Wallet reserving a seat | 12 | Round, old output, receipt and role. Checked off-chain. |
+| Sender choosing level 1–10 | 12 + level | Its own payment, fee, share commitment and directory or lid statement. |
+| Mining node closing the ferry | 23 | The signed lid ID, including the first 63 payments in order, parent and next RandomX difficulty. |
+
+The mining node searches once per closed batch on that parent, before
+ticket mining. The fixed target costs 8,388,608 expected hashes. The
+[closing proof](RENEWALS.md#closing-a-batch) grants no expansion, extra
+fees or strand work. Nodes check it even when the batch fits the baseline.
 
 ## Exact validation rule
 
@@ -101,7 +117,7 @@ policy and applies in the actual order chosen by the miner.
 The existing [renewal exception](RENEWALS.md#rollover-and-availability)
 keeps a single indivisible batch eligible on a quiet strand. When a block
 contains only that batch and the coinbase, W may reach 2 MiB if overhead
-fits B. Every member must still pass its own work and signature checks.
+fits B. Validators check every signature and any claimed expansion work.
 Mixed blocks and larger blocks use the normal inequalities, with the
 lowest signed member level applied to the entire batch. The 64 KiB slave
 packing rule and its single oversized transaction exception still apply.
@@ -110,12 +126,14 @@ packing rule and its single oversized transaction exception still apply.
 
 The low 32 bits of the period word carry the boundary. Its upper 32 bits
 carry the stamp. The stamp is `(level << 28) | nonce`. Levels 11 through
-15 are invalid. Level 0 must have a zero counter and skips the search.
-For other levels, the wallet tries counters from 0 through 2²⁸ − 1 and
-reports failure on exhaustion. This adds zero bytes to a current-period
-payment. A combined renewal has a zero header stamp. Its seal carries
+15 are invalid. Level 0 requires a zero counter and skips the search,
+including for renewal members. At higher levels the wallet tries counters
+from 0 through 2²⁸ − 1 and reports failure on exhaustion. This adds zero
+bytes to a current-period payment. A combined renewal has a zero header
+stamp. Its seal carries
 64 public fees encoded as canonical unsigned LEB128, then 64 stamps, both
-in member order. Verification checks the sum against the header fee and
+in member order, followed by a little-endian u32 closing nonce and a
+32-byte commitment. Verification checks the sum against the header fee and
 reconstructs every signed member with its own fee and stamp. Bids from
 1 through 127 atoms occupy one byte each, adding 64 bytes to a batch
 if every bid is in that range. The collector hashes the first 63 signed
@@ -133,14 +151,16 @@ seed      = hash("sender/statement/v10", statement)
 digest    = hash("sender/work/v10", seed, little_endian_u32(stamp))
 ```
 
-Nonzero levels require at least `12 + level` leading zero bits, starting
-with the most significant bit of the first digest byte. The statement includes the
+All nonzero payment levels require at least
+`12 + level` leading zero bits, starting with the most significant bit
+of the first digest byte. The statement includes the
 strand, period anchor, inputs, outputs, embedded proofs and the current
 payment tag, renewal directory or lid statement. A detached proof or masked share is
 bound by its digest. The CLSAG message uses the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
-Pre-v10 signed transactions and snapshots are incompatible. Start
+Current-period transactions retain projection tag 0. Renewal members and
+batches use tags 4 and 5. The old tags 2 and 3 are rejected. Start
 with a fresh development chain. Locally pruned records rely on pins
 created after full validation. Only full bodies permit independent
 verification. This mechanism prices block admission in expected work.

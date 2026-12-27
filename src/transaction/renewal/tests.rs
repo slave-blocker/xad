@@ -9,6 +9,13 @@ use crate::ticket::{VerifyWork, test_bound_solution, test_solution};
 use crate::transaction::tests::Chain;
 use rand::seq::SliceRandom;
 
+fn invalid_closing_nonce(lid: &RenewalLid) -> u32 {
+    let id = lid.id();
+    (0..=u32::MAX)
+        .find(|&n| FerryWork::Close.check(&id, n).is_err())
+        .unwrap()
+}
+
 // A sparse parent view with independent receipts, not an assertion that
 // all intervening masters or the historical issuance were replayed.
 pub(super) fn parents(
@@ -279,9 +286,20 @@ fn check_signed_batch(start: u64) -> Result<()> {
     assert!(tx.verify(&chain).is_err());
     chain.difficulty = 1;
     assert_eq!(tx.work_level().level(), 0);
+    let mut weak_close = tx.clone();
+    if let Projection::Batch(seal) = &mut weak_close.projection {
+        seal.closing_nonce = invalid_closing_nonce(pending.lid());
+    }
+    assert_eq!(
+        Transaction::from_bytes(&weak_close.bytes())?
+            .verify(&chain)
+            .err(),
+        Some(Error("invalid renewal closing work"))
+    );
     let mut swapped = tx.clone();
     if let Projection::Batch(seal) = &mut swapped.projection {
         assert_eq!(seal.stamps[0].level().level(), 1);
+        assert!(seal.stamps[1..].iter().all(|stamp| stamp.bits() == 0));
         seal.stamps.swap(0, 1);
     }
     assert!(swapped.verify(&chain).is_err());
@@ -460,7 +478,25 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
         None,
     )?;
     let tx = RenewalSubmission::from_bytes(&sub.bytes())?.member;
-    tx.verify_payment(&chain)?;
+    assert_eq!(tx.work_level().level(), 0);
+    assert_eq!(tx.core.stamp.bits(), 0);
+    let mut batch = RenewalBatch::new(dir.id);
+    // Claiming expansion still requires a valid stamp before admission.
+    let mut weak = sub.clone();
+    for nonce in 0..256 {
+        weak.member.core.stamp = Stamp::from_bits((1 << 28) | nonce)?;
+        if weak.member.check_sender_work().is_err() {
+            break;
+        }
+    }
+    assert_eq!(
+        RenewalSubmission::from_bytes(&weak.bytes()).err(),
+        Some(Error("invalid sender work"))
+    );
+    assert_eq!(batch.push(&chain, weak), Err(Error("invalid sender work")));
+    assert_eq!(batch.count(), 0);
+    batch.push(&chain, sub)?;
+    assert_eq!(batch.count(), 1);
     let [output] = tx.outputs() else {
         panic!("expected exactly one renewal output")
     };
@@ -541,18 +577,30 @@ fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
         [42; 32],
     )?;
     let mut candidate = Candidate::new(node.tips(), &mut OsRng);
-    candidate.bind_renewals(vec![pending.lid().commitment()?])?;
+    let lid = RenewalLid::from_bytes(&pending.lid().bytes())?;
+    assert_eq!(lid.member.core.stamp.bits(), 0);
+    let (closing_nonce, commitment) = FerryWork::Close.solve(&lid.id())?;
+    candidate.bind_renewals(vec![commitment])?;
     #[cfg(feature = "paid-checkpoints")]
     candidate.bind_checkpoint(&node)?;
     let solution = win_ticket(candidate, view, &mut engine)?;
     let mut wire = solution.ticket().bytes();
+    let last_commitment_byte = wire.len() - 1;
     wire.push(0); // native work
+    let mut weak = wire.clone();
+    invalid_closing_nonce(pending.lid()).encode(&mut weak);
+    let invalid = RenewalRequest::from_bytes(&weak)?;
+    assert_eq!(
+        pending.release(&invalid, &node, &mut engine).err(),
+        Some(Error("invalid renewal closing work"))
+    );
+    closing_nonce.encode(&mut wire);
     assert_eq!(
         wire.len(),
         if cfg!(feature = "paid-checkpoints") {
-            393
+            397
         } else {
-            353
+            357
         }
     );
     let request = RenewalRequest::from_bytes(&wire)?;
@@ -568,7 +616,6 @@ fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
         assert_eq!(again.bytes(), reply.bytes());
     }
     // A different commitment must still fail before releasing any share.
-    let last_commitment_byte = wire.len() - 2;
     wire[last_commitment_byte] ^= 1;
     let wrong = RenewalRequest::from_bytes(&wire)?;
     assert_eq!(

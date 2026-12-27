@@ -2,6 +2,7 @@
 //! component signatures are independent. Incomplete submissions can never
 //! be included as standalone transactions. The first 63 senders can leave.
 //! The lid sender holds back one share until the ticket wins.
+use super::work::FerryWork;
 use super::*;
 use crate::ledger::Ledger;
 use crate::output::Address;
@@ -150,8 +151,7 @@ impl Directory {
     }
 }
 
-// The collector orders already signed, stamped submissions. No collector
-// nonce search contributes to admission or expansion.
+// The collector can order the first 63 independently stamped submissions.
 fn link(tip: Hash, row: Hash) -> Hash {
     hash(b"renewal/link/v10", &[&tip, &row])
 }
@@ -304,11 +304,19 @@ impl Transaction {
     }
 }
 
+// The signed lid ID covers the ordered prefix, parent and ticket difficulty.
+// Keep its solved nonce and commitment together until that parent changes.
+struct ClosedLid {
+    lid: RenewalLid,
+    nonce: u32,
+    commitment: Hash,
+}
+
 /// Miner-local, one instance per candidate directory. A failed submission
 /// leaves the prior work and all counters intact.
 pub struct RenewalBatch {
     directory: Hash,
-    lid: Option<RenewalLid>,
+    closed: Option<ClosedLid>,
     reply: Option<Share>,
     prefix: Hash,
     members: Vec<RenewalSubmission>,
@@ -320,7 +328,7 @@ impl RenewalBatch {
     pub fn new(directory: Hash) -> Self {
         Self {
             directory,
-            lid: None,
+            closed: None,
             reply: None,
             prefix: directory,
             members: Vec::new(),
@@ -330,7 +338,7 @@ impl RenewalBatch {
     }
 
     pub fn count(&self) -> usize {
-        self.members.len() + usize::from(self.lid.is_some())
+        self.members.len() + usize::from(self.closed.is_some())
     }
 
     pub fn append(&mut self, chain: &Ledger, submission: RenewalSubmission) -> Result<()> {
@@ -374,7 +382,7 @@ impl RenewalBatch {
 
     fn close_with(&mut self, view: &impl View, lid: RenewalLid) -> Result<()> {
         self.expire(view.tip());
-        require(self.lid.is_none(), "batch already closed")?;
+        require(self.closed.is_none(), "batch already closed")?;
         let statement = lid_statement(view, self.directory, self.prefix()?)?;
         require(
             lid.directory == self.directory
@@ -400,13 +408,18 @@ impl RenewalBatch {
         lid.member.check_sender_work()?;
         effects.merge(lid.member.effects(view)?)?;
         lid.member.verify_payment(view)?;
-        self.lid = Some(lid);
+        let (nonce, commitment) = FerryWork::Close.solve(&lid.id())?;
+        self.closed = Some(ClosedLid {
+            lid,
+            nonce,
+            commitment,
+        });
         Ok(())
     }
 
     fn expire(&mut self, parent: Hash) {
-        if self.lid.as_ref().is_some_and(|lid| lid.parent != parent) {
-            self.lid = None;
+        if self.closed.as_ref().is_some_and(|c| c.lid.parent != parent) {
+            self.closed = None;
             self.reply = None;
         }
     }
@@ -421,21 +434,18 @@ impl RenewalBatch {
                 .is_none_or(|row| row.member.period_anchor() == chain.period_anchor())
     }
 
+    fn closed(&self) -> Result<&ClosedLid> {
+        self.closed.as_ref().ok_or(Error("missing renewal lid"))
+    }
+
     pub fn commitment(&self) -> Result<Hash> {
-        self.lid
-            .as_ref()
-            .ok_or(Error("missing renewal lid"))?
-            .commitment()
+        Ok(self.closed()?.commitment)
     }
 
     pub fn commitment_at(&self, chain: &Ledger) -> Result<Hash> {
-        require(
-            self.lid
-                .as_ref()
-                .is_some_and(|lid| lid.parent == chain.tip()),
-            "missing or stale renewal lid",
-        )?;
-        self.commitment()
+        let closed = self.closed()?;
+        require(closed.lid.parent == chain.tip(), "stale renewal lid")?;
+        Ok(closed.commitment)
     }
 
     /// Build a complete transaction and recheck every member at the current
@@ -447,8 +457,8 @@ impl RenewalBatch {
     }
 
     fn combine(&self, view: &impl View) -> Result<Transaction> {
-        let lid = self.lid.as_ref().ok_or(Error("missing renewal lid"))?;
-        let tip = lid.commitment()?;
+        let closed = self.closed()?;
+        let lid = &closed.lid;
         require(
             lid.parent == view.tip()
                 && lid.member.member_directory()?
@@ -497,7 +507,8 @@ impl RenewalBatch {
             parent: view.tip(),
             fees,
             stamps,
-            tip,
+            closing_nonce: closed.nonce,
+            tip: closed.commitment,
         };
         Ok(Transaction {
             core,
@@ -527,6 +538,7 @@ pub(super) struct Seal {
     pub(super) parent: Hash,
     fees: [u64; BATCH_SIZE],
     stamps: [Stamp; BATCH_SIZE],
+    closing_nonce: u32,
     tip: Hash,
 }
 
@@ -542,6 +554,7 @@ impl Encode for Seal {
         for stamp in self.stamps {
             stamp.bits().encode(out);
         }
+        self.closing_nonce.encode(out);
         self.tip.encode(out);
     }
 }
@@ -560,6 +573,7 @@ impl Decode for Seal {
         for stamp in &mut stamps {
             *stamp = Stamp::from_bits(u32::decode(r)?)?;
         }
+        let closing_nonce = u32::decode(r)?;
         let tip = r.array()?;
         Ok(Self {
             moved,
@@ -568,6 +582,7 @@ impl Decode for Seal {
             parent,
             fees,
             stamps,
+            closing_nonce,
             tip,
         })
     }
@@ -609,15 +624,18 @@ impl Seal {
         let mut tip = directory.id;
         for (i, &stamp) in self.stamps.iter().enumerate() {
             let statement = if i == PREFIX_SIZE {
-                tip = lid_statement(view, directory.id, tip)?;
-                tip
+                lid_statement(view, directory.id, tip)?
             } else {
                 directory.id
             };
             let member = tx.member(i, statement, self.fees[i], stamp);
             member.member_directory()?;
             member.check_sender_work()?;
-            tip = link(tip, member.id());
+            tip = if i == PREFIX_SIZE {
+                FerryWork::Close.check(&member.id(), self.closing_nonce)?
+            } else {
+                link(tip, member.id())
+            };
             members.push(member);
         }
         require(tip == self.tip, "invalid renewal work chain")?;

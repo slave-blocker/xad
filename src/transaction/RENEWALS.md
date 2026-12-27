@@ -44,8 +44,11 @@ the lid if it owns a qualifying receipt.
 1. **Reserve.** The wallet checks ownership, maturity, unspent state and
    the net amount. It keeps the destination, fee and work level locally.
    The [reservation](renewal/booking.rs) identifies an old output and proves
-   control of its one-time key for one random round and role. It cannot
-   authorize a spend. One wallet can reserve multiple distinct receipts.
+   control of its one-time key for one random round and role. The wallet
+   solves a 12-bit SHAKE256 puzzle over that reservation and signs the
+   result. The coordinator and wallets check it before accepting the seat.
+   A reservation cannot authorize a spend. One wallet can reserve multiple
+   distinct receipts.
 2. **Match.** One waiting group per coordinator, strand, period and category
    accepts 63 ordinary seats and one lid. Each seat lasts five minutes
    on the simulated clock advanced by `tick`. Closing the wallet or losing
@@ -56,8 +59,9 @@ the lid if it owns a qualifying receipt.
    sort the four outputs by height and index. The first output of each
    month goes into ring one, the second into ring two, and so on. The
    console shuffles signed ordinary submissions before sending them to
-   the collector. Only the lid gets the prefix digest to sign. No
-   reservation bytes or scores enter blocks or the public mempool.
+   the collector. Only the lid gets the prefix digest to sign. At level 0
+   all 64 payments are signed without a second puzzle. Reservation bytes and
+   scores stay outside blocks and the public mempool.
 4. **Mine.** Use the coordinator's existing `merge prepare`, `merge load`
    and `merge try` commands. On a matching win, the lid wallet checks the
    actual ticket on its node. The console sends its reply to the
@@ -90,6 +94,9 @@ consensus. Neither score establishes that peers are independent.
 
 ## Manual groups
 
+Manual groups use an output ranking and skip the reservation round.
+The same expansion and closing rules apply to both paths.
+
 Use `renew-share NAME STRAND HEIGHT INDEX [TO] [fee FEE]`. For example,
 `renew-share alice 2 HEIGHT INDEX bob fee 5` sends the converted amount
 less five atoms to Bob. Omit `bob` to renew to Alice. The fee can also be
@@ -121,7 +128,8 @@ The collector accepts exactly 63 ordinary contributions through
 `RenewalLid` goes to the collector. The collector calls `close`, which
 checks the parent, the remaining ring slot, directory, conflicts and
 signature. All 64 authorizations use CLSAG. The final one signs a
-different statement for each parent.
+different statement for each parent. After validating the lid, the
+collector solves a separate **23-bit closing proof** for the miner.
 
 Let D be the directory digest, P the current tip of this strand (including
 its boundary seal when applicable), and d the next difficulty from that
@@ -133,16 +141,19 @@ link(a,b) = hash("renewal/link/v10", a, b)
 prefix[0] = D
 prefix[i] = link(prefix[i-1], id[i])       for i = 1..63
 L = hash("renewal/lid/v1", D, prefix[63], P, little_endian_u64(d))
-C = link(L, id[64])
+C = hash("renewal/close-work/v1", id[64], little_endian_u32(nonce))
+require at least 23 leading zero bits in C
 ```
 
 The first 63 members use D in the member projection. The last uses L.
-The aggregate seal carries P in the former random seed field and C in
-the final digest field. The validator reconstructs L and all signatures
-using the local chain. The period anchor remains a separate check.
-Changing the order, parent, or target changes the statement the last
-sender must authorize. Difficulty adjustment and accumulated work are
-unchanged. No difficulty value supplied by the collector is trusted.
+The signed ID of member 64 therefore binds all 63 earlier payments in
+order, P and d. The seal carries P, the fees, all 64 stamps, the four-byte
+closing nonce and C. The validator reconstructs L from its own chain,
+checks each stamp and recomputes C before verifying the payment proofs.
+The period anchor remains a separate check. The closing target is fixed
+independently of d. Only the RandomX ticket contributes to strand work.
+Anyone can verify the closing proof. It cannot identify which computer
+performed the search.
 
 ## Ticket and opening
 
@@ -163,14 +174,15 @@ and a sender might be unavailable.
 
 The miner keeps the signing key and calls `RenewalBatch::request` with
 the winning solution. The [lid wallet](renewal/release.rs) receives the
-public ticket and optional parent proof. It already has its signed lid,
-the prefix digest and the withheld share. It checks its own view of the
-strand, side references, P, d and C. The youngest directory member must
+public ticket, optional parent proof and four-byte closing nonce. It checks
+the strand, side references, P and d against its own node. It recomputes C
+from its signed lid, checks the 23-bit target and looks for C in the ticket.
+The youngest directory member must
 be mature under the ticket's exact tips. All members share one period
 and maturity class. The wallet verifies the actual ticket work using
 the same verifier as a master. A qualifying hash must select
 the strand and satisfy the target at d. A native request with one renewal
-commitment takes 393 bytes by default, or 353 bytes on version 2.
+commitment takes 397 bytes by default, or 357 bytes on version 2.
 The reply carries C and the 92-byte masked share. The collector checks
 the signed share digest before summing.
 
@@ -182,14 +194,15 @@ has no pending receipt. Nodes check the referenced proof, coverage and
 payment when validating the block. A winning ticket alone guarantees
 neither block acceptance nor inclusion of the renewal.
 
-If the next master omits the batch, `refresh` discards the lid and any
-reply. Calling `close` on a new parent also expires the old lid. The
-first 63 submissions and their order survive while eligible. Only the
-last sender signs again. The console keeps this state in memory until
+If the next master omits the batch, `refresh` discards the lid, closing
+proof and any reply. Calling `close` on a new parent also expires the old
+lid. The first 63 submissions and their order survive while eligible. Only
+the last sender signs again. The collector repeats the closing work.
+The console keeps this state in memory until
 settlement, expiry or an explicit drop. Closing the sender wallet
-forgets its pending lids. Batch state is lost on a console restart. Old
-renewal masters without a bound ticket are incompatible with this
-consensus change. Use a fresh isolated chain.
+forgets its pending lids. Batch state is lost on a console restart.
+Earlier batches lack the closing proof. Start a fresh isolated chain
+with the new rules.
 
 ## What the collector and the block reveal
 
@@ -202,10 +215,11 @@ from sources to renewals and the privacy of the combined proofs are unproved.
 Do not treat another submission for the same source as an independent trial.
 
 The console's `work NAME [LEVEL]` setting applies to new submissions.
-Level 0 is the default on open and requires a zero stamp with no nonce search.
-At levels 1 through 10 the wallet finds a SHAKE256 digest with at least
-`12 + LEVEL` leading zero bits before signing. The four-bit level and
-28-bit counter occupy the upper half of the 64-bit period boundary field.
+Level 0 is the default on open. Each sender, including the lid, signs a
+zero stamp without a payment nonce search. Levels 1–10 require a SHAKE256
+digest with at least `12 + LEVEL` leading zero bits before signing. These
+payment rules also apply to manual groups. The four-bit level and 28-bit
+counter occupy the upper half of the 64-bit period boundary field.
 
 The lowest of the 64 signed work levels applies to the whole group.
 Sender work covers expansion. A qualifying RandomX ticket is required
@@ -286,7 +300,7 @@ funding period.
 
 ## Local verification
 
-The [ferry tests](renewal/booking.rs) exercise owner and role checks,
+The [ferry tests](renewal/booking.rs) exercise reservation work, owner and role checks,
 invalid manifests, and an entire signed settlement after substituting a
 volunteer's output for an absent one before signing. They use a sparse
 ledger view and a simulated winning digest.
@@ -299,8 +313,10 @@ Use the local toolchain and dependency cache. The signed tests cover the
 first renewal period and the [phase wrap](../ledger/LIVE_SUPPLY.md)
 with a sparse parent view and a simulated ticket digest. They sign and
 check real batches and masters, including the slave body, fees, debit,
-pruned record and malformed submissions. They also replace a missed
-lid, reject stale replies, change the difficulty and check that all 63
+pruned record and malformed submissions. They check level-zero payments
+and reject invalid closing work in both the release request and the batch.
+They also replace a missed lid, reject stale replies, change the
+difficulty and check that all 63
 earlier signatures survive. A separate [ticket test](../ticket/monero.rs)
 uses real RandomX at difficulty one with native and local synthetic
 Monero inputs. One member pays an independent

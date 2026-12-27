@@ -109,7 +109,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
     hash(
-        b"snapshot/compact/sender-work/swap-balance/v10",
+        b"snapshot/compact/sender-work/swap-balance/ferry-work/v10",
         &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
     )
 }

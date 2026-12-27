@@ -126,8 +126,8 @@ pub const HELP: &str = "XAD isolated development console
   import NAME                        Verify a block in .xad-expiry/blocks/
   wallet new NAME | wallet open NAME | wallet close NAME
   work NAME [LEVEL]                  Show or set sender work for new transactions (0 through 10)
-                                     0 disables work. Levels 1–10 cover expansion at 2x–1024x.
-                                     Reopening resets to level 0.
+                                     Level 0 skips payment work. Ferry registration still costs 12 bits.
+                                     Levels 1–10 require 13–22 bits. Reopening resets to level 0.
   address NAME                       Print a public payment address as hex
   balance NAME STRAND | coins NAME STRAND
   scan-for-scammers NAME STRAND      Review confirmed spending and check payment backing
@@ -149,8 +149,8 @@ pub const HELP: &str = "XAD isolated development console
   renew-prefix STRAND DIRECTORY      Print the ordered digest of the first 63 submissions
   renew-lid NAME STRAND HEIGHT INDEX PREFIX [TO] [fee FEE]
                                      Sign the final payment for this parent and difficulty
-  renew-close HEX                    Attach the signed lid to its 63 submissions
-  renew-request STRAND DIRECTORY     Print the winning ticket for the lid sender
+  renew-close HEX                    Check the signed lid and solve the 23-bit closing proof
+  renew-request STRAND DIRECTORY     Print the winning ticket and closing nonce for the lid
   renew-release NAME MEMBER REQUEST  Check work locally and print one masked reply
   renew-reply STRAND DIRECTORY HEX   Check the lid sender’s reply
   renew-submit STRAND DIRECTORY      Verify and relay the opened batch
@@ -827,7 +827,9 @@ impl Console {
                 }
                 let level = wallet.work_level().level();
                 if level == 0 {
-                    println!("Wallet {name}   work level 0   no transaction PoW");
+                    println!(
+                        "Wallet {name}   work level 0   no payment PoW   ferry registration requires 12 bits"
+                    );
                 } else {
                     println!(
                         "Wallet {name}   work level {level}   {}x reference work   resets to 0 on reopen",

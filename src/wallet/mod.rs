@@ -156,7 +156,7 @@ impl Wallet {
         self.work_level
     }
 
-    /// Reopening the wallet restores level zero (no work). A prepared
+    /// Reopening the wallet restores level zero (no expansion). A prepared
     /// swap retains its original signed transaction across retries.
     pub fn set_work_level(&mut self, level: WorkLevel) {
         self.work_level = level;
