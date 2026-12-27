@@ -6,7 +6,7 @@ use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::{curve::Compressed, hash};
 use crate::difficulty::History;
 use crate::output::RingRecord;
-use crate::protocol::{OutputId, RETAIN, Strand, first_retained};
+use crate::protocol::{OutputId, RETAIN, REWARD_AGE, SPEND_AGE, SpendAges, Strand, first_retained};
 use crate::{Error, Hash, Result, require};
 use std::collections::BTreeMap;
 
@@ -87,9 +87,10 @@ impl Boundary {
 
     fn header(&self, out: &mut Vec<u8>) {
         self.strand.encode(out);
-        // The low 32 bits already cover every bounded height. Legacy
-        // boundaries have no early reward releases and retain identical bytes.
-        (self.height | (u64::from(self.pools.closing_advance) << 32)).encode(out);
+        // The high bytes pin both releases for replay after the parent expires.
+        let ages = self.pools.immature.ages;
+        (self.height | ((REWARD_AGE - ages.reward) << 32) | ((SPEND_AGE - ages.payment) << 40))
+            .encode(out);
         self.history.encode(out);
         self.pools.encode(out);
         self.raw_tip.encode(out);
@@ -157,10 +158,11 @@ impl Decode for Boundary {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let strand = Strand::decode(input)?;
         let position = u64::decode(input)?;
-        let advance = position >> 32;
+        let reward = (position >> 32) & 0xff;
+        let payment = position >> 40;
         require(
-            advance < crate::protocol::REWARD_AGE,
-            "invalid boundary reward lock",
+            reward < REWARD_AGE && payment < SPEND_AGE,
+            "invalid boundary spend ages",
         )?;
         let height = position & u64::from(u32::MAX);
         require(
@@ -169,7 +171,10 @@ impl Decode for Boundary {
         )?;
         let history = History::decode(input)?;
         let mut pools = PoolLedger::read(height, input)?;
-        pools.closing_advance = advance as u8;
+        pools.immature.ages = SpendAges {
+            reward: REWARD_AGE - reward,
+            payment: SPEND_AGE - payment,
+        };
         let raw_tip = input.array()?;
         #[cfg(feature = "paid-checkpoints")]
         let checkpoint = crate::zerosync::read_attachment(input)?;
@@ -227,6 +232,26 @@ impl Decode for Boundary {
 
 #[cfg(test)]
 impl Ledger {
+    // Keep only the final master for tests of ticket ancestry across the seal.
+    // The synthetic parent stands in for the preceding period's prefix.
+    pub(crate) fn test_retained_close(block: crate::block::Block) -> Result<Self> {
+        let mut chain =
+            Self::test_parent_at_cut(block.strand(), block.height(), 0, BTreeMap::new())?;
+        std::sync::Arc::make_mut(chain.pending.as_mut().unwrap()).height -= 1;
+        let sample = crate::difficulty::Sample {
+            timestamp: block.timestamp(),
+            difficulty: 1,
+            bytes: block.bytes().len(),
+        };
+        chain.commit(
+            super::Stored::Full(block.into()),
+            sample,
+            1,
+            Default::default(),
+        );
+        Ok(chain)
+    }
+
     // A sparse, synthetic seal for rollover tests. The next
     // master must pass normal replay checks using only these witnesses.
     pub(crate) fn test_parent_at_cut(
@@ -267,20 +292,34 @@ impl Ledger {
 }
 
 #[test]
-fn boundary_authenticates_the_closing_reward_lock() -> Result<()> {
-    use crate::protocol::{MAX_HEIGHT, REWARD_AGE};
+fn boundary_authenticates_both_closing_ages() -> Result<()> {
+    use crate::protocol::MAX_HEIGHT;
     let chain = Ledger::test_parent_at_cut(Strand::new(0)?, MAX_HEIGHT, 0, BTreeMap::new())?;
     let mut boundary = chain.pending.as_deref().unwrap().clone();
     let original = boundary.seal();
-    boundary.pools.closing_advance = (REWARD_AGE - 2) as u8;
+    let ages = SpendAges {
+        reward: 2,
+        payment: 1,
+    };
+    boundary.pools.immature.ages = ages;
     let bytes = boundary.bytes();
     let restored = Boundary::from_bytes(&bytes)?;
     assert_ne!(original, restored.seal());
     assert_eq!(restored.seal(), boundary.seal());
     assert_eq!(restored.height, MAX_HEIGHT);
-    assert_eq!(restored.pools.opening_reward_age(), 2);
-    boundary.pools.closing_advance = REWARD_AGE as u8;
-    assert!(Boundary::from_bytes(&boundary.bytes()).is_err());
+    assert_eq!(restored.pools.immature.ages, ages);
+    let replay = Ledger::start_replay(
+        chain.strand(),
+        Some(restored.into()),
+        boundary.seal(),
+        RETAIN as usize,
+    )?;
+    assert_eq!(replay.next_spend_ages(), ages.later(1));
+    for (byte, invalid) in [(5, REWARD_AGE), (6, SPEND_AGE)] {
+        let mut bad = bytes.clone();
+        bad[byte] = invalid as u8;
+        assert!(Boundary::from_bytes(&bad).is_err());
+    }
     Ok(())
 }
 

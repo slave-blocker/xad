@@ -6,8 +6,8 @@ use crate::amount::{CAPACITY, RESERVE, RETAINED_LIMIT, Ratio};
 use crate::block::SignedMaster;
 use crate::pool::MasterPool;
 use crate::protocol::{
-    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, REWARD_AGE, SpendAges,
-    Strand, first_retained, linear_height, next_height, previous_period, subsidy,
+    HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, SpendAges, Strand,
+    first_retained, linear_height, next_height, previous_period, subsidy,
 };
 use crate::transaction::{BATCH_SIZE, RENEWAL_FEE};
 use crate::{Error, Result, require};
@@ -47,17 +47,9 @@ pub(super) fn maximum_reduction(height: u64) -> u64 {
 // The old headers may be gone. For any fixed split, adding fees can only
 // increase each slot's value. Minimize over all permitted zero-fee splits
 // after rounding each slot separately. The retained trail uses actual slots.
-pub(super) fn locked_subsidies(
-    boundary: u64,
-    height: u64,
-    reduction: u64,
-    closing_age: u64,
-) -> u64 {
-    // At most the suffix still locked at the seal can remain locked.
-    // Older rewards may have been spent before the boundary.
-    let count = REWARD_AGE
-        .saturating_sub(height - boundary)
-        .min(closing_age);
+pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64, reward_age: u64) -> u64 {
+    // The signed lock spans both pools. Only its older suffix belongs here.
+    let count = reward_age.saturating_sub(height - boundary);
     if count == 0 {
         return 0;
     }
@@ -88,14 +80,6 @@ impl LiveSupply {
         let mut window = Window::new(tip)?;
         for master in masters {
             require(master.strand() == strand, "wrong supply strand")?;
-            if let Some(age) = master.opening_reward_age() {
-                if window.seen == 0 && master.height() > 1 {
-                    // When old headers are gone, the first signed statement
-                    // carries their last lock. Replay checks it against the seal.
-                    window.closing_age = age;
-                }
-                require(age == window.closing_age, "wrong opening reward lock")?;
-            }
             window.push(
                 master.height(),
                 master.reward(),
@@ -151,7 +135,6 @@ struct Window {
     length: u64,
     live: LiveSupply,
     immature: Immature,
-    closing_age: u64,
 }
 
 impl Window {
@@ -164,12 +147,11 @@ impl Window {
             seen: 0,
             length: tip - opening,
             immature: Immature::default(),
-            closing_age: REWARD_AGE,
             live: LiveSupply::default(),
         })
     }
 
-    fn renew(&mut self, boundary: u64, height: u64, moved: u64) -> Result<()> {
+    fn renew(&mut self, boundary: u64, height: u64, moved: u64, reward_age: u64) -> Result<()> {
         let live = &mut self.live;
         if self.seen < RETAIN {
             live.imported = add(live.imported, moved)?;
@@ -178,12 +160,8 @@ impl Window {
             } else {
                 RETAINED_LIMIT
             };
-            let locked = locked_subsidies(
-                boundary,
-                height,
-                maximum_reduction(boundary),
-                self.closing_age,
-            );
+            let locked =
+                locked_subsidies(boundary, height, maximum_reduction(boundary), reward_age);
             require(
                 add(live.imported, locked)? <= limit,
                 "impossible opening balance",
@@ -192,7 +170,7 @@ impl Window {
             // it would still owe every locked subsidy at full value.
             let full = add(
                 live.imported,
-                locked_subsidies(boundary, height, 0, self.closing_age),
+                locked_subsidies(boundary, height, 0, reward_age),
             )?;
             live.required_opening = live.required_opening.max(full.min(limit));
         } else {
@@ -201,8 +179,7 @@ impl Window {
                 .checked_sub(moved)
                 .ok_or(Error("excess internal renewal"))?;
             require(
-                live.previous
-                    >= locked_subsidies(boundary, height, live.reduction, self.closing_age),
+                live.previous >= locked_subsidies(boundary, height, live.reduction, reward_age),
                 "renewal consumes immature rewards",
             )?;
         }
@@ -259,7 +236,7 @@ impl Window {
             ages.youngest(),
         )?;
         if moved != 0 {
-            self.renew(boundary, height, moved)?;
+            self.renew(boundary, height, moved, ages.reward)?;
         }
         let live = &mut self.live;
         let issued = subsidy(height) + pool.prover_reward();
@@ -285,7 +262,6 @@ impl Window {
             if height >= HISTORY_LIMIT {
                 live.reduction = live.current.saturating_sub(RETAINED_LIMIT);
             }
-            self.closing_age = ages.reward;
             live.previous = live.current - live.reduction;
             live.current = 0;
         }

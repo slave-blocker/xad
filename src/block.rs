@@ -13,7 +13,7 @@ use crate::output::{Address, Output};
 use crate::pool::MasterPool;
 use crate::protocol::{
     BOOTSTRAP_HEIGHTS, MIN_BLOCK_OUTPUTS, REWARD_AGE, SPEND_AGE, SpendAges, Strand,
-    coinbase_outputs, previous_period, reward_share,
+    coinbase_outputs, reward_share,
 };
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
 use crate::transaction::{
@@ -506,38 +506,17 @@ impl SignedMaster {
         self.master.reward
     }
 
-    /// Minimum age of current-period payment outputs for this master.
+    /// Minimum age of payment outputs for this master, including renewals.
     /// The ticket's dependencies must justify any new early releases.
     pub fn payment_age(&self) -> u64 {
         SPEND_AGE - u64::from(self.master.slaves.last().expect("checked coinbase").advance)
     }
 
-    fn encoded_reward_age(&self) -> u64 {
-        REWARD_AGE
-            - u64::from(
-                self.master
-                    .slaves
-                    .last()
-                    .expect("checked coinbase")
-                    .reward_advance,
-            )
-    }
-
-    // The first master of a new period cannot spend current-period rewards.
-    // Carry the previous period's closing lock for a public supply replay.
-    pub(crate) fn opening_reward_age(&self) -> Option<u64> {
-        (self.height() == previous_period(self.height()) + 1).then(|| self.encoded_reward_age())
-    }
-
     pub fn spend_ages(&self) -> SpendAges {
-        let reward = if self.opening_reward_age().is_some() {
-            REWARD_AGE
-        } else {
-            self.encoded_reward_age()
-        };
+        let last = self.master.slaves.last().expect("checked coinbase");
         SpendAges {
             payment: self.payment_age(),
-            reward,
+            reward: REWARD_AGE - u64::from(last.reward_advance),
         }
     }
 
@@ -788,26 +767,14 @@ impl Block {
             }
             pool
         };
-        require(
-            packing.ages.valid() && (1..=REWARD_AGE).contains(&packing.opening_reward_age),
-            "invalid spend ages",
-        )?;
+        require(packing.ages.valid(), "invalid spend ages")?;
         let mut summaries = bodies
             .iter()
             .map(Slave::summary)
             .collect::<Result<Vec<_>>>()?;
         let last = summaries.last_mut().expect("just added coinbase");
         last.advance = (SPEND_AGE - packing.ages.payment) as u8;
-        let reward_age = if packing.height == previous_period(packing.height) + 1 {
-            require(
-                packing.ages == SpendAges::default(),
-                "early release at period start",
-            )?;
-            packing.opening_reward_age
-        } else {
-            packing.ages.reward
-        };
-        last.reward_advance = (REWARD_AGE - reward_age) as u8;
+        last.reward_advance = (REWARD_AGE - packing.ages.reward) as u8;
         let master = Master {
             strand,
             height: packing.height,

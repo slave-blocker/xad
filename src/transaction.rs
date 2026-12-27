@@ -11,7 +11,7 @@ use crate::crypto::{
     relation::Proof,
 };
 use crate::output::{Opening, Output, Payment, RingRecord, Role};
-use crate::protocol::{OutputId, References, Strand, previous_period, validate_transaction_rings};
+use crate::protocol::{OutputId, References, Strand, previous_period};
 use crate::{Error, Hash, RING_SIZE, Result, require, select};
 use rand::seq::SliceRandom;
 use rand_core::CryptoRngCore;
@@ -728,4 +728,4 @@ fn finish(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

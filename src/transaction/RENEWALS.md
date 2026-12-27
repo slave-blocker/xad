@@ -97,8 +97,10 @@ The miner keeps the signing key and calls `RenewalBatch::request` with
 the winning solution. The [lid wallet](renewal/release.rs) receives the
 public ticket and optional parent proof. It already has its signed lid,
 the prefix digest and the withheld share. It checks its own view of the
-strand, side references, P, d and C, then verifies the actual ticket
-work using the same verifier as a master. A qualifying hash must select
+strand, side references, P, d and C. The youngest directory member must
+be mature under the ticket's exact tips. All members share one period
+and maturity class. The wallet verifies the actual ticket work using
+the same verifier as a master. A qualifying hash must select
 the strand and satisfy the target at d. A native request with one renewal
 commitment takes 393 bytes by default, or 353 bytes on version 2.
 The reply carries C and the 92-byte masked share. The collector checks
@@ -192,9 +194,10 @@ counts as the first confirmation for each. After rollover, the reward
 can fund a payment at offset 2 with 59 [side confirmations](../node/MATURITY.md)
 and the receipt with nine. With only local confirmations they qualify
 at offsets 61 and 11 respectively. A complete eligible ring is required.
-Genesis alone starts with 60 reward-only masters. Prior-period inputs
-to the batch still need 60 local confirmations for rewards and 10 for
-payments.
+Genesis alone starts with 60 reward-only masters. For every old input
+and decoy, the same count continues across rollover. A payment with
+two local confirmations and eight dependent side confirmations can
+renew immediately. Miner and prover rewards need 60 in total.
 
 One complete group occupies one payment slave. Its 64 new outputs cover
 the [16-output minimum](../../README.md#rewards-and-payments). The default

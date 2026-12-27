@@ -5,6 +5,7 @@ use rand_core::OsRng;
 use std::collections::BTreeMap;
 
 pub(super) struct Chain {
+    pub(super) ages: crate::protocol::SpendAges,
     pub(super) height: u64,
     pub(super) anchor: Hash,
     pub(super) parent: Hash,
@@ -14,6 +15,9 @@ pub(super) struct Chain {
 }
 
 impl View for Chain {
+    fn spend_ages(&self) -> crate::protocol::SpendAges {
+        self.ages
+    }
     fn strand(&self) -> Strand {
         Strand::new(0).unwrap()
     }
@@ -58,6 +62,7 @@ impl Chain {
     pub(super) fn new(height: u64, shortfall: u64, owner: &Account) -> Self {
         let scale = DecimalScale::at_height(height).with_shortfall(shortfall);
         let mut chain = Self {
+            ages: Default::default(),
             height,
             anchor: [0; 32],
             parent: [0; 32],
@@ -69,7 +74,7 @@ impl Chain {
             let at = if height <= RETAIN {
                 1
             } else {
-                RETAIN + 1 + i as u64 * BLOCKS_PER_MONTH
+                previous_period(height - 1) + 1 + i as u64 * BLOCKS_PER_MONTH
             };
             let id = OutputId {
                 height: at,
@@ -112,6 +117,14 @@ impl Chain {
         tx.verify(self).unwrap();
         tx
     }
+}
+
+pub(crate) fn closing_payment() -> Transaction {
+    let owner = Account::generate(&mut OsRng);
+    let chain = Chain::new(crate::protocol::MAX_HEIGHT, 0, &owner);
+    let id = *chain.outputs.keys().next().unwrap();
+    let spend = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
+    chain.pay(&[spend], vec![Payment::ordinary(owner.address(), 999)])
 }
 
 #[test]

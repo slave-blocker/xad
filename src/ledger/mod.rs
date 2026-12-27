@@ -16,7 +16,8 @@ use crate::crypto::curve::Compressed;
 use crate::difficulty::{History, Sample};
 use crate::output::{Output, RingRecord};
 use crate::protocol::{
-    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, STRANDS, SpendAges, Strand,
+    GENESIS_BLOCKS, GenesisBlock, HISTORY_LIMIT, OutputId, RETAIN, REWARD_AGE, SPEND_AGE, STRANDS,
+    SpendAges, Strand,
 };
 use crate::ticket::VerifyWork;
 use crate::transaction::{Effects, Transaction, View};
@@ -338,21 +339,24 @@ impl Ledger {
         self.next_ages.payment
     }
 
-    pub(crate) fn opening_reward_age(&self) -> u64 {
-        self.pools.opening_reward_age()
-    }
-
     pub(crate) fn set_spend_ages(&mut self, ages: SpendAges) {
         self.next_ages = ages;
     }
 
+    // Use retained order even when the previous height was MAX_HEIGHT.
+    pub(crate) fn master_before(&self, at: u64, age: u64) -> Option<&SignedMaster> {
+        let rank = crate::protocol::distance(self.floor(), at)?.checked_sub(age)?;
+        let entry = self.entries.get(rank.checked_sub(1)? as usize)?;
+        Some(entry.block.master())
+    }
+
     pub(crate) fn inherited_ages(&self, at: u64) -> SpendAges {
-        if at - 1 == crate::protocol::previous_period(at) {
-            SpendAges::default()
-        } else {
-            self.master(at - 1)
-                .map_or_else(SpendAges::default, |m| m.spend_ages().later(1))
+        if let Some(parent) = self.master_before(at, 1) {
+            return parent.spend_ages().later(1);
         }
+        self.boundary()
+            .filter(|b| crate::protocol::next_height(b.height) == at)
+            .map_or_else(SpendAges::default, |b| b.pools.immature.ages.later(1))
     }
 
     /// Scale to use for payments and rewards in the next master.
@@ -432,7 +436,17 @@ impl Ledger {
     }
 
     pub(crate) fn needs_side_pins(&self) -> bool {
-        self.retained.as_ref().is_some_and(|b| b.has_side_links())
+        let Some(boundary) = &self.retained else {
+            return false;
+        };
+        // A retained renewal can rely on a funding master that has
+        // since expired, even if that master had no side links itself.
+        boundary.has_side_links()
+            || (1..REWARD_AGE).zip(self.masters()).any(|(offset, master)| {
+                let ages = master.spend_ages();
+                (offset..REWARD_AGE).contains(&ages.reward)
+                    || (offset..SPEND_AGE).contains(&ages.payment)
+            })
     }
 
     /// The final slave remains available for decoys and wallet scans after

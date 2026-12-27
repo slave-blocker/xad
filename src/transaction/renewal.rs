@@ -67,7 +67,7 @@ impl Directory {
         let boundary = previous_period(chain.next_height());
         let start = previous_period(id.height);
         require(
-            start != boundary && id.eligible(chain.next_height()),
+            start != boundary && id.eligible_with(chain.next_height(), chain.spend_ages()),
             "not an old receipt",
         )?;
         let source = Source::from_record(chain, id)?;
@@ -110,7 +110,7 @@ impl Directory {
             rings.len() == LANES && rings.windows(2).all(|p| p[0] < p[1]),
             "invalid renewal directory",
         )?;
-        validate_transaction_rings(&rings, at)?;
+        crate::protocol::validate_rings_with(&rings, at, view.spend_ages())?;
         let mut statement = Vec::new();
         view.strand().encode(&mut statement);
         view.next_scale().encode(&mut statement);

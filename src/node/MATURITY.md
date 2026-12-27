@@ -1,10 +1,10 @@
-# Payment and miner reward confirmations
+# Payment and reward confirmations
 
 ## Rule
 
 For an output created in master F, the first confirmation is F itself.
 A spending ticket needs nine more distinct masters that depend on F for
-a payment, or 59 more for a miner reward, including all its split slots.
+a payment, or 59 more for a miner or prover reward.
 Each may be a later master on F's strand or a master on any other strand
 that references F directly or through other masters. Each counts once,
 regardless of difficulty or how many paths reach it.
@@ -31,20 +31,25 @@ payments, so its previously zero payment count byte encodes
 `60 − reward age`. The two fields add no bytes. A zero advance preserves
 the original local lock. Difficulty cannot shorten either lock.
 
-At local height h, an age a allows current-period sources through `h − a`.
-For each class the first height in a period uses the full target, 10 or
-60. Subsequent heights inherit `min(target, previous age + 1)` so that
-the cutoff cannot move backwards. A miner may advance the cutoff when
-all newly released sources reach the target. The minimum age is one.
-At the first master after rollover the reward byte instead carries the
-preceding period's closing reward age for [pool accounting](../ledger/LIVE_SUPPLY.md).
-The effective new-period reward age there remains 60.
+An age of `a` permits sources at least `a` local masters back in retained
+order. Every master inherits `min(target, previous age + 1)` for each
+class, including the first master of a new period. A ticket can lower
+the age to release additional sources once they reach the target. The
+minimum is one. The [boundary seal](../ledger/LIVE_SUPPLY.md) records
+both closing ages so replay preserves releases across a cut.
+
+This changes consensus at rollover. Upgrade participating nodes together.
+Older nodes interpret the opening reward byte differently and can reject
+the same master. The master and seal sizes are unchanged.
 
 All 16 input ring members follow the same eligibility check. This covers
 payments made from renewal receipts, change and swap settlements. Only
 the first 60 heights after genesis prohibit payments during bootstrap.
-Prior-period batch inputs require 10 local confirmations for payments
-and 60 for miner rewards. Swap deadlines and expiry remain unchanged.
+Prior-period sources are eligible only for renewal. For example, a payment
+from the final master can enter the first batch of the next period with
+nine dependent side confirmations. All four rings must qualify. The
+new receipts start their own counts in the batch's master. Swap deadlines
+and expiry remain unchanged.
 
 The wallet and relay use the local tips as a preview. The command
 `sides STRAND HEIGHT` reports the total including local confirmations,
@@ -105,8 +110,10 @@ strand progress. It does not provide a trustless proof of discarded history.
 The [node tests](maturity/tests.rs) use a simulated ticket digest with
 real signed masters and transactions. They cover confirmation thresholds,
 stale tickets, overlapping paths, side forks, partial and complete
-histories, pruning and local snapshot restoration. The rollover test
-spends the first split reward in the second local master with 59 side
+histories, pruning and local snapshot restoration. A sparse rollover test
+checks the final payment and reward at nine and 59 side confirmations
+respectively, and rejects tickets one confirmation short. Another spends
+the first split reward in the second local master with 59 side
 confirmations and no renewal batch. The [wallet checks](../wallet/scan.rs)
 exercise the release of several split rewards at once. The
 [signed batch test](../transaction/renewal/tests.rs) starts at a sparse

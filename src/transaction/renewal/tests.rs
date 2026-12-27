@@ -30,9 +30,18 @@ fn parents(start: u64, reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, A
         DecimalScale::at_height(chain.height).with_shortfall(if reduced { 100 } else { 0 });
     let mut rings = vec![];
     let mut participants = vec![];
+    // At the first rollover, include a payment from the very last master.
+    // It needs the ticket's nine side confirmations even as a decoy.
+    if start == 0 {
+        chain.ages.payment = 1;
+    }
     for lane in 0..LANES {
         let ring = std::array::from_fn(|m| OutputId {
-            height: start + 61 + m as u64 * BLOCKS_PER_MONTH,
+            height: if start == 0 && m == RING_SIZE - 1 {
+                RETAIN
+            } else {
+                start + 61 + m as u64 * BLOCKS_PER_MONTH
+            },
             index: FIRST_PAYMENT_INDEX + 2 * lane as u32,
         });
         for id in ring {
@@ -63,6 +72,22 @@ fn parents(start: u64, reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, A
     assert_eq!(Directory::select(&chain, receipts, id)?.id, directory.id);
     assert!(Directory::select(&chain, || receipts().skip(1), id).is_err());
     Ok((chain, directory, participants))
+}
+
+#[test]
+fn all_renewal_lanes_must_be_mature_on_the_same_ticket() -> Result<()> {
+    let (mut chain, directory, people) = parents(0, false)?;
+    let first = people[0].0.id;
+    let last = people.last().unwrap().0.id;
+    let receipts = || chain.outputs.iter().map(|(&id, out)| (id, out));
+    chain.ages.payment = 2;
+    assert!(Directory::select(&chain, receipts, first).is_err());
+    assert!(Directory::select(&chain, receipts, last).is_err());
+    chain.ages.payment = 1;
+    for id in [first, last] {
+        assert_eq!(Directory::select(&chain, receipts, id)?.id, directory.id);
+    }
+    Ok(())
 }
 
 #[test]
@@ -279,26 +304,33 @@ fn check_signed_batch(start: u64) -> Result<()> {
     chain.anchor[0] ^= 1;
     let height = chain.next_height();
     let standard = crate::difficulty::History::default().weight_limit();
-    let mut packing = Packing::at_rollover(height, chain.next_scale(), standard);
+    let mut packing = Packing::for_test(height, chain.next_scale(), standard);
+    if start == 0 {
+        assert!(!packing.push_public(&tx, bytes.len()));
+    }
+    packing.ages = chain.ages;
     assert!(packing.push_public(&tx, bytes.len()));
     // Simulate the cached wire charge for a batch with additional ranges.
-    let mut extended = Packing::at_rollover(height, chain.next_scale(), standard);
+    let mut extended = Packing::for_test(height, chain.next_scale(), standard);
+    extended.ages = chain.ages;
     assert!(!extended.push_priority(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, crate::block::BATCH_BLOCK_FLOOR));
     assert!(extended.push_public(&tx, 1024 * 1024));
     assert!(!extended.push_public(&tx, bytes.len()));
     // With no mandatory batches at later heights, both passes can use
     // the available capacity. Only exercise packing here, not double spends.
-    let mut roomy = Packing::at_rollover(
+    let mut roomy = Packing::for_test(
         height,
         chain.next_scale(),
         crate::difficulty::MAX_BLOCK_BYTES,
     );
+    roomy.ages = chain.ages;
     assert!(roomy.push_priority(&tx, bytes.len()));
     assert!(roomy.push_public(&tx, bytes.len()));
     let miner = Account::generate(&mut OsRng);
     let block = Block::assemble(solution, height * 120, miner.address(), packing, &mut OsRng)?;
     let block = Block::from_bytes(&block.bytes())?;
+    assert_eq!(block.master().spend_ages(), chain.ages);
     struct Work;
     impl VerifyWork for Work {
         fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {

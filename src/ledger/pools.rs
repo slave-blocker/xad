@@ -109,10 +109,7 @@ pub struct PoolLedger {
     supply: Supply,
     // Proof issuance in the latest completed period, dropped at the next cut.
     opening_prover: u64,
-    immature: Immature,
-    // At a period seal, record how much of the 60-height reward queue
-    // was already released. The boundary authenticates this value.
-    pub(super) closing_advance: u8,
+    pub(super) immature: Immature,
 }
 
 // Keep reward and payment holds separate. One ticket can release several
@@ -124,7 +121,7 @@ const _: () = assert!(SPEND_AGE > 0 && SPEND_AGE < REWARD_AGE);
 pub(super) struct Immature {
     rewards: [u64; REWARD_AGE as usize],
     payments: [u64; SPEND_AGE as usize],
-    ages: SpendAges,
+    pub(super) ages: SpendAges,
     total: u64,
 }
 
@@ -164,7 +161,6 @@ impl Immature {
         require(
             ages.valid()
                 && !ages.stricter_than(self.ages.later(1))
-                && (height != previous_period(height) + 1 || ages == SpendAges::default())
                 && (height > crate::protocol::BOOTSTRAP_HEIGHTS || ages.reward == REWARD_AGE),
             "invalid maturity transition",
         )?;
@@ -192,10 +188,13 @@ impl Immature {
             required <= u128::from(credit),
             "immature claims exceed pool credit",
         )?;
-        // Check the final master in its original units. The next master
-        // has a different pool. Snapshots only store period boundaries.
+        // The next pool starts empty, but already released outputs must
+        // stay released when they become renewal inputs.
         if height.is_multiple_of(RETAIN) {
-            return Ok(Self::default());
+            return Ok(Self {
+                ages,
+                ..Self::default()
+            });
         }
         self.total = required as u64;
         self.rewards[(height % REWARD_AGE) as usize] = reward as u64;
@@ -254,10 +253,6 @@ impl Ledger {
 }
 
 impl PoolLedger {
-    pub(super) fn opening_reward_age(&self) -> u64 {
-        REWARD_AGE - u64::from(self.closing_advance)
-    }
-
     pub(super) fn check_live(&self, height: u64, live: LiveSupply) -> Result<()> {
         let first = first_retained(height);
         let previous = previous_period(height + 1);
@@ -333,12 +328,6 @@ impl PoolLedger {
     pub(super) fn apply(&mut self, stored: &Stored) -> Result<()> {
         let master = stored.master();
         let pool = master.pool();
-        if let Some(age) = master.opening_reward_age() {
-            require(
-                age == self.opening_reward_age(),
-                "wrong opening reward lock",
-            )?;
-        }
         self.apply_issuance(
             master.height(),
             pool.created(),
@@ -415,6 +404,7 @@ impl PoolLedger {
             "invalid or unfunded checkpoint subsidy",
         )?;
         require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
+        require(ages.valid(), "invalid maturity transition")?;
         let first = first_retained(height - 1);
         require(
             next_height(self.tip) == height
@@ -440,12 +430,7 @@ impl PoolLedger {
                 // Replay may no longer have the old payment frames. Even
                 // then the old pool must still cover its locked subsidies.
                 require(
-                    next >= locked_subsidies(
-                        boundary,
-                        height,
-                        self.supply.reduced,
-                        self.opening_reward_age(),
-                    ),
+                    next >= locked_subsidies(boundary, height, self.supply.reduced, ages.reward),
                     "renewal consumes immature rewards",
                 )?;
                 moved = amount;
@@ -473,11 +458,6 @@ impl PoolLedger {
         let immature = self
             .immature
             .advance_paid(height, credit, moved, fees, ages, prover)?;
-        let closing_advance = if height.is_multiple_of(RETAIN) {
-            (REWARD_AGE - ages.reward) as u8
-        } else {
-            self.closing_advance
-        };
         supply.remaining = supply
             .remaining
             .checked_add(credit)
@@ -507,7 +487,6 @@ impl PoolLedger {
             self.wrapped = wrapped;
             self.supply = supply;
             self.immature = immature;
-            self.closing_advance = closing_advance;
             return Ok(());
         }
 
@@ -522,7 +501,6 @@ impl PoolLedger {
         next.supply = supply;
         next.opening_prover = opening_prover;
         next.immature = immature;
-        next.closing_advance = closing_advance;
         next.cut(height, discard)?;
         *self = next;
         Ok(())
@@ -595,7 +573,6 @@ impl PoolLedger {
             opening_prover: 0,
             balances: VecDeque::new(),
             immature: Immature::default(),
-            closing_advance: 0,
         };
         #[cfg(feature = "paid-checkpoints")]
         {

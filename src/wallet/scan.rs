@@ -14,7 +14,7 @@ use crate::block::SignedMaster;
 use crate::ledger::Ledger;
 use crate::output::{Output, Role};
 use crate::protocol::{
-    FIRST_PAYMENT_INDEX, OutputId, RETAIN, REWARD_AGE, previous_period, reward_share, subsidy,
+    FIRST_PAYMENT_INDEX, OutputId, RETAIN, previous_period, reward_share, subsidy,
 };
 use crate::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
@@ -284,13 +284,6 @@ impl Observations {
         let mut available = u128::from(balance);
         let mut required = self.live.get(&boundary).copied().unwrap_or_default();
         let mut reward_height = boundary;
-        // A reward already released before rollover may have been spent.
-        // Only the suffix still locked in the last master is guaranteed.
-        let locked_at_boundary = chain
-            .master(boundary)
-            .ok_or(Error("missing final reward"))?
-            .spend_ages()
-            .reward;
         let current = previous_period(chain.height());
         for master in chain
             .masters()
@@ -298,7 +291,7 @@ impl Observations {
             .take_while(|m| previous_period(m.height()) == current)
         {
             let height = master.height();
-            let locked = locked_at_boundary.min(REWARD_AGE.saturating_sub(height - current));
+            let locked = master.spend_ages().reward.saturating_sub(height - current);
             while reward_height > boundary - locked {
                 let reward = chain.master(reward_height).ok_or(Error("missing reward"))?;
                 let total = DecimalScale::at_height(reward_height).reward_at(
@@ -439,7 +432,8 @@ impl Period {
 mod tests {
     use super::*;
     use crate::protocol::{
-        HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, SPEND_AGE, TAIL_SUBSIDY, coinbase_outputs,
+        HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, REWARD_AGE, SPEND_AGE, TAIL_SUBSIDY,
+        coinbase_outputs,
     };
 
     #[test]

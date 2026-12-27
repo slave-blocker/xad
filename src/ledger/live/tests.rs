@@ -1,7 +1,7 @@
 use super::*;
 use crate::codec::{Decode, Encode, Reader};
 use crate::ledger::PoolLedger;
-use crate::protocol::{LOOP_START, SPEND_AGE, TAIL_SUBSIDY};
+use crate::protocol::{LOOP_START, REWARD_AGE, SPEND_AGE, TAIL_SUBSIDY};
 
 const INITIAL: u64 = RETAIN * INITIAL_SUBSIDY;
 // These fixtures omit checkpoint rewards. The reserve also budgets for
@@ -387,12 +387,14 @@ fn only_a_full_opening_can_have_reduced_locked_rewards() {
     let full = (REWARD_AGE - 1) * INITIAL_SUBSIDY;
     assert!(locked < full);
     let mut window = Window::new(b + RETAIN).unwrap();
-    window.renew(b, b + 1, RETAINED_LIMIT - locked).unwrap();
+    window
+        .renew(b, b + 1, RETAINED_LIMIT - locked, REWARD_AGE)
+        .unwrap();
     assert_eq!(window.live.required_opening, RETAINED_LIMIT);
     let mut window = Window::new(b + RETAIN).unwrap();
-    window.renew(b, b + 1, EARLY).unwrap();
+    window.renew(b, b + 1, EARLY, REWARD_AGE).unwrap();
     assert_eq!(window.live.required_opening, EARLY + full);
-    assert!(window.renew(b, b + 2, RETAINED_LIMIT).is_err());
+    assert!(window.renew(b, b + 2, RETAINED_LIMIT, REWARD_AGE).is_err());
 }
 
 #[test]
@@ -401,10 +403,10 @@ fn internal_renewals_cannot_count_the_same_backing_twice() {
     window.seen = RETAIN + REWARD_AGE - 1;
     window.live.previous = INITIAL;
     window
-        .renew(RETAIN, RETAIN + REWARD_AGE, INITIAL - 1)
+        .renew(RETAIN, RETAIN + REWARD_AGE, INITIAL - 1, REWARD_AGE)
         .unwrap();
     assert_eq!(
-        window.renew(RETAIN, RETAIN + REWARD_AGE + 1, 2),
+        window.renew(RETAIN, RETAIN + REWARD_AGE + 1, 2, REWARD_AGE),
         Err(Error("excess internal renewal")),
     );
 }
@@ -578,21 +580,18 @@ fn payment_queue_releases_multiple_holds_once_and_resets_at_a_cut() -> Result<()
             },
         )?;
     }
-    assert_eq!(holds, Immature::default());
+    let closing = SpendAges {
+        payment: 1,
+        ..SpendAges::default()
+    };
+    assert_eq!(holds.ages, closing);
+    let first = HISTORY_LIMIT + 1;
     assert!(
         holds
-            .advance(
-                HISTORY_LIMIT + 1,
-                TAIL_SUBSIDY,
-                0,
-                0,
-                SpendAges {
-                    payment: 1,
-                    ..SpendAges::default()
-                }
-            )
+            .advance(first, TAIL_SUBSIDY, 0, 0, SpendAges::default())
             .is_err()
     );
+    holds.advance(first, TAIL_SUBSIDY, 0, 0, closing.later(1))?;
     Ok(())
 }
 
@@ -735,22 +734,51 @@ fn reward_release_can_fund_fees_but_cannot_relock_or_exceed_the_credit() -> Resu
 #[test]
 fn old_reward_reserve_uses_the_unreleased_suffix_at_the_seal() -> Result<()> {
     let mut ledger = opening(RETAIN, INITIAL)?;
-    ledger.closing_advance = (REWARD_AGE - 3) as u8;
+    let closing = SpendAges {
+        reward: 3,
+        ..SpendAges::default()
+    };
+    ledger.immature.ages = closing;
     let limit = INITIAL - 3 * INITIAL_SUBSIDY;
     for offset in 1..=REWARD_AGE {
         assert_eq!(
-            locked_subsidies(RETAIN, RETAIN + offset, 0, ledger.opening_reward_age()),
+            locked_subsidies(RETAIN, RETAIN + offset, 0, closing.later(offset).reward),
             3.min(REWARD_AGE - offset) * INITIAL_SUBSIDY
         );
     }
     let h = RETAIN + 1;
     let too_much = pool(h, &[(RETAIN, limit + 1)], BATCH_FEES);
+    let invalid = SpendAges {
+        reward: u64::MAX,
+        ..closing
+    };
+    assert!(
+        ledger
+            .apply_amounts_with_ages(
+                h,
+                too_much.created(),
+                BATCH_FEES,
+                too_much.deductions(),
+                invalid
+            )
+            .is_err()
+    );
     assert_eq!(
-        ledger.apply_amounts(h, too_much.created(), BATCH_FEES, too_much.deductions()),
+        ledger.apply_amounts_with_ages(
+            h,
+            too_much.created(),
+            BATCH_FEES,
+            too_much.deductions(),
+            closing.later(1)
+        ),
         Err(Error("renewal consumes immature rewards"))
     );
-    let max = pool(h, &[(RETAIN, limit)], BATCH_FEES);
-    ledger.apply_amounts(h, max.created(), BATCH_FEES, max.deductions())?;
-    assert_eq!(ledger.pool_balance(RETAIN), Some(3 * INITIAL_SUBSIDY));
+    // A ticket releasing one more reward raises both replay ceilings equally.
+    let max = pool(h, &[(RETAIN, limit + INITIAL_SUBSIDY)], BATCH_FEES);
+    ledger.apply_amounts_with_ages(h, max.created(), BATCH_FEES, max.deductions(), closing)?;
+    assert_eq!(ledger.pool_balance(RETAIN), Some(2 * INITIAL_SUBSIDY));
+    let mut window = Window::new(HISTORY_LIMIT)?;
+    window.push(h, subsidy(h) + BATCH_FEES, &max, 1, closing)?;
+    assert_eq!(window.live.required_opening, INITIAL);
     Ok(())
 }

@@ -53,6 +53,7 @@ impl Decode for RenewalLid {
 /// Only the public lid has a wire encoding. Keep this object at the sender.
 pub struct PendingLid {
     lid: RenewalLid,
+    youngest: OutputId,
     prefix: Hash,
     share: Share,
 }
@@ -86,7 +87,19 @@ impl PendingLid {
             parent: view.tip(),
             member,
         };
-        Ok(Self { lid, prefix, share })
+        // A checked directory has a single source period and maturity class.
+        let youngest = *directory
+            .rings
+            .iter()
+            .flatten()
+            .max()
+            .expect("checked directory");
+        Ok(Self {
+            lid,
+            youngest,
+            prefix,
+            share,
+        })
     }
 
     pub fn lid(&self) -> &RenewalLid {
@@ -106,9 +119,17 @@ impl PendingLid {
                 .all(|s| node.history.knows(s, &request.ticket.parent(s))),
             "unknown renewal ticket reference",
         )?;
+        let strand = self.lid.strand();
+        let view = node.ledger(strand);
+        let tips = Strand::all().map(|s| request.ticket.parent(s));
+        let ages = node.history.ticket_ages(strand, view.next_height(), tips);
+        require(
+            self.youngest.eligible_with(view.next_height(), ages),
+            "insufficient renewal ticket confirmations",
+        )?;
         // Work binds the exact ticket bytes. Receipt selection is local to
         // miners. Nodes validate the proof and its payment with the block.
-        self.release_with(request, node.ledger(self.lid.strand()), engine)
+        self.release_with(request, view, engine)
     }
 
     pub(super) fn release_with(

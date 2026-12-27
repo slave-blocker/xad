@@ -360,6 +360,7 @@ mod tests {
         let waiting = AvailableRings::from_index(1, at, SpendAges::default(), index);
         assert!(waiting.current.is_none());
         assert!(!waiting.coin(reward, 100)?.spendable);
+        assert!(!waiting.coin(old, 100)?.renewable);
 
         let ages = SpendAges {
             reward: 1,
@@ -368,7 +369,8 @@ mod tests {
         let ready = AvailableRings::from_index(1, at, ages, index);
         assert!(ready.coin(reward, 100)?.spendable);
         assert!(ready.previous.is_some());
-        assert!(!ready.coin(old, 100)?.renewable);
+        let renewed = ready.coin(old, 100)?;
+        assert!(renewed.renewable && !renewed.spendable);
         Ok(())
     }
 

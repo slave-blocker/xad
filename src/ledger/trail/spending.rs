@@ -3,7 +3,7 @@
 use super::{Trail, records::Frame};
 use crate::amount::{DecimalScale, Ratio};
 use crate::ledger::{Ledger, PoolLedger};
-use crate::protocol::{REWARD_AGE, SpendAges, previous_period};
+use crate::protocol::{SpendAges, previous_period};
 use crate::{Error, Result, require};
 
 /// Gross public debits, in the units of the master that paid them.
@@ -103,22 +103,14 @@ impl Trail {
             ..SpendPool::default()
         };
         let scale = pools.scale(next_height);
-        // Old-period outputs already released before the boundary may
-        // have been spent. Do not count those same obligations again.
-        let mut locks = ages;
-        let mut period = boundary;
         for frame in self.frames.iter().rev() {
             let age = crate::protocol::distance(frame.height, next_height)
                 .ok_or(Error("spend pool order"))?;
-            if age >= REWARD_AGE {
+            if age >= ages.reward.max(ages.payment) {
                 break;
             }
-            if previous_period(frame.height) != period {
-                period = previous_period(frame.height);
-                locks = SpendAges::default();
-            }
             // Round each still-locked reward slot separately at the cut.
-            let reward = if age < locks.reward {
+            let reward = if age < ages.reward {
                 DecimalScale::at_height(frame.height).reward_at(
                     frame.reward,
                     frame.reward_outputs(),
@@ -127,14 +119,11 @@ impl Trail {
             } else {
                 0
             };
-            let held = if age < locks.payment {
+            let held = if age < ages.payment {
                 payment_hold(frame, scale)
             } else {
                 0
             };
-            let prior = frame.ages.later(age);
-            locks.payment = locks.payment.min(prior.payment);
-            locks.reward = locks.reward.min(prior.reward);
             let remaining = if previous_period(frame.height) != boundary {
                 &mut pool.previous_ceiling
             } else {

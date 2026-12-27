@@ -125,16 +125,15 @@ to replay both ages.
 ticket commits to 10 distinct confirmations for payments and 60 for
 rewards. Local and side confirmations count equally.
 
-Let `H` be the final master of the preceding period and `c` its closing
-reward age. Only the newest `c` rewards were still locked there. An
-earlier release may already have funded a payment. The first master
-after rollover carries `60 − c` in its coinbase count byte. Its actual
-current-period reward age is 60. The [boundary](boundary.rs) also pins
-the advance in the high bits of its height field, without extra bytes.
+The [boundary](boundary.rs) pins both closing ages in the high bits
+of its height field without extra bytes. Each age can increase by at
+most one per local master, including at rollover. An earlier release
+may already have funded a payment and cannot be locked again.
 
-The verifier checks every import prefix. Old rewards need 60 local
-confirmations for batch renewal. At offset `t` the guaranteed number of
-locked old rewards is `min(c, max(0, 60 − t))`. For a reduction
+The verifier checks every import prefix. At offset `t`, the signed
+reward age `r` leaves `max(0, r − t)` rewards locked in the previous
+pool. For example, at offset one the default age of 60 leaves 59 old
+rewards locked. An age of one releases them all. For a reduction
 `d`, a slot of value `x` retains `floor(x × L / (L + d))` atoms. Rounding
 applies to each output individually. The retained payment trail uses
 the actual signed split and reward, including fees.

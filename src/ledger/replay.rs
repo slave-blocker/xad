@@ -228,6 +228,7 @@ impl Ledger {
             ledger.pools = boundary.pools.clone();
             ledger.pending = Some(boundary);
             ledger.replaying = true;
+            ledger.next_ages = ledger.inherited_ages(ledger.next_height());
         }
         require(ledger.tip == expected_parent, "unrecognized boundary")?;
         Ok(ledger)

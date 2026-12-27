@@ -259,7 +259,7 @@ proof. The miner and prover can use the same wallet or different wallets.
 
 ### When can I spend it?
 
-Current payments and change need **10 confirmations**. Miner and prover
+Payments and change need **10 confirmations**. Miner and prover
 rewards need **60**. Count the funding master and each later master
 that depends on it, directly or indirectly. Each counts once. The
 spending ticket must include those dependencies. The spending master
@@ -267,7 +267,12 @@ itself contributes zero.
 
 For example, the funding master, four later local masters and five
 dependent masters on other strands make ten. All 16 ring members must
-qualify. Old outputs used in a renewal need the same counts **locally**.
+qualify.
+
+**Confirmations carry over into the next horizon.** A payment with two
+local confirmations and eight dependent side confirmations can enter a
+renewal batch immediately. The new output starts its own count at one
+when the batch confirms. It needs nine more before you can spend it.
 Use `sides STRAND HEIGHT` to preview [maturity](src/node/MATURITY.md).
 
 <a name="zerosync-across-eight-strands"></a>

@@ -7,7 +7,7 @@ use crate::crypto::curve::WIDTH;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::pool::{HEADER_BYTES, SLOT_BYTES};
 use crate::protocol::{
-    MIN_BLOCK_OUTPUTS, REWARD_AGE, STRANDS, SpendAges, coinbase_outputs, previous_period, subsidy,
+    MIN_BLOCK_OUTPUTS, STRANDS, SpendAges, coinbase_outputs, previous_period, subsidy,
 };
 use crate::transaction::{BATCH_SIZE, MAX_LEVEL, Transaction, WorkLevel};
 use crate::{Hash, Result, require};
@@ -85,7 +85,6 @@ impl Block {
 pub(crate) struct Packing {
     pub(super) height: u64,
     pub(crate) ages: SpendAges,
-    pub(crate) opening_reward_age: u64,
     pub(super) scale: DecimalScale,
     pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
@@ -123,20 +122,19 @@ impl Packing {
         } else {
             chain.pool_balance(chain.height()).expect("retained tip")
         };
-        let mut packing = Self::new(
+        Self::new(
             height,
             limit,
             chain.weight_baseline(),
             chain.next_scale(),
             carry,
-        );
-        packing.opening_reward_age = chain.opening_reward_age();
-        packing
+        )
     }
 
     #[cfg(test)]
-    pub(crate) fn at_rollover(height: u64, scale: DecimalScale, limit: usize) -> Self {
-        Self::new(height, limit, limit / 2, scale, 0)
+    pub(crate) fn for_test(height: u64, scale: DecimalScale, limit: usize) -> Self {
+        let carry = (height - previous_period(height) - 1) * subsidy(height);
+        Self::new(height, limit, limit / 2, scale, carry)
     }
 
     fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale, carry: u64) -> Self {
@@ -148,7 +146,6 @@ impl Packing {
             height,
             scale,
             ages: SpendAges::default(),
-            opening_reward_age: REWARD_AGE,
             bodies: Vec::new(),
             has_batch: false,
             payment_outputs: 0,

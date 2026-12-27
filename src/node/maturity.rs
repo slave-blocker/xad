@@ -8,8 +8,7 @@ pub(crate) mod tests;
 use super::{History, Node};
 use crate::block::SignedMaster;
 use crate::protocol::{
-    BOOTSTRAP_HEIGHTS, HISTORY_LIMIT, REWARD_AGE, SPEND_AGE, STRANDS, SpendAges, Strand,
-    previous_period,
+    BOOTSTRAP_HEIGHTS, HISTORY_LIMIT, REWARD_AGE, SPEND_AGE, STRANDS, SpendAges, Strand, distance,
 };
 use crate::ticket::Tips;
 use crate::{Error, Result, require};
@@ -159,18 +158,17 @@ impl History {
         })
     }
 
-    pub(super) fn ticket_ages(&self, strand: Strand, at: u64, tips: Tips) -> SpendAges {
+    pub(crate) fn ticket_ages(&self, strand: Strand, at: u64, tips: Tips) -> SpendAges {
         let local = self.ledger(strand);
         let mut ages = local.inherited_ages(at);
-        let offset = at - previous_period(at);
-        if at <= BOOTSTRAP_HEIGHTS || offset == 1 {
+        if at <= BOOTSTRAP_HEIGHTS {
             return ages;
         }
         let Some(reached) = self.index.ancestors(self, &tips) else {
             return ages;
         };
         let parent = u64::from(reached[strand.index()]);
-        if parent < offset - 1 || local.rank(at - 1) != Some(parent) {
+        if distance(local.floor(), at) != Some(parent + 1) {
             return ages;
         }
         let confirmations = |distance: u64| {
@@ -179,7 +177,7 @@ impl History {
         };
         // Any descendant confirming a younger master also confirms every
         // earlier master. Search for the newest qualifying coinbase.
-        let limit = ages.reward.min(offset);
+        let limit = ages.reward.min(parent + 1);
         let (mut low, mut high) = (1, limit);
         while low < high {
             let middle = low.midpoint(high);
@@ -193,9 +191,9 @@ impl History {
             ages.reward = low;
         }
         // Payment heights can be sparse. Inspect at most nine of them.
-        for distance in 1..ages.payment.min(offset) {
+        for distance in 1..ages.payment.min(parent + 1) {
             if local
-                .master(at - distance)
+                .master_before(at, distance)
                 .is_some_and(|m| m.payment_count() > 0)
                 && confirmations(distance) >= SPEND_AGE
             {
@@ -215,17 +213,13 @@ impl History {
         if ages == inherited {
             return Ok(());
         }
-        let offset = at - previous_period(at);
-        require(
-            !ages.stricter_than(inherited)
-                && (ages.reward == inherited.reward || ages.reward < offset)
-                && (ages.payment == inherited.payment
-                    || (ages.payment < offset
-                        && chain
-                            .master(at - ages.payment)
-                            .is_some_and(|m| m.payment_count() > 0))),
-            "invalid output release",
-        )?;
+        require(!ages.stricter_than(inherited), "invalid output release")?;
+        if ages.payment != inherited.payment {
+            let source = chain
+                .master_before(at, ages.payment)
+                .ok_or(TOO_FEW_CONFIRMATIONS)?;
+            require(source.payment_count() > 0, "invalid output release")?;
+        }
         let tips = Strand::all().map(|side| master.ticket_tip(side));
         require(
             !self.ticket_ages(s, at, tips).stricter_than(ages),

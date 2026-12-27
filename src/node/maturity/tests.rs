@@ -396,6 +396,70 @@ fn reward_release_requires_sixty_and_tracks_the_spending_ticket() -> Result<()> 
 }
 
 #[test]
+fn last_payment_and_reward_can_renew_in_the_first_master_after_wrap() -> Result<()> {
+    use crate::protocol::{FIRST_PAYMENT_INDEX, MAX_HEIGHT, OutputId, REWARD_AGE};
+
+    let mut node = Node::new();
+    let local = Strand::new(0)?;
+    let side = Strand::new(1)?;
+    let miner = Wallet::new();
+    let mut packing = Packing::for_test(
+        MAX_HEIGHT,
+        crate::amount::DecimalScale::at_height(MAX_HEIGHT),
+        600_000,
+    );
+    let tx = crate::transaction::tests::closing_payment();
+    assert!(packing.push_public(&tx, tx.bytes().len()));
+    let last = Block::assemble(
+        test_solution_for(node.tips(), local),
+        120,
+        miner.address(),
+        packing,
+        &mut OsRng,
+    )?;
+    *node.history.ledger_mut(local) = Ledger::test_retained_close(last)?;
+    node.history.index = super::ConfirmationIndex::build(&node.history)?;
+    let reward = OutputId {
+        height: MAX_HEIGHT,
+        index: 0,
+    };
+    let payment = OutputId {
+        index: FIRST_PAYMENT_INDEX,
+        ..reward
+    };
+    for i in 1..REWARD_AGE {
+        let tips = node.tips();
+        mine(&mut node, side, tips, 120 * i, &miner)?;
+        let chain = node.ledger(local);
+        let eligible =
+            |id: OutputId| id.eligible_with(chain.next_height(), chain.next_spend_ages());
+        assert_eq!(eligible(payment), i + 1 >= SPEND_AGE);
+        assert_eq!(eligible(reward), i + 1 >= REWARD_AGE);
+        if i + 1 == SPEND_AGE || i + 1 == REWARD_AGE {
+            let mut early = Packing::for_chain(chain, chain.weight_limit());
+            early.ages = chain.next_spend_ages();
+            let stale = Block::assemble(
+                test_solution_for(tips, local),
+                240,
+                miner.address(),
+                early,
+                &mut OsRng,
+            )?;
+            assert_eq!(
+                node.history.check_spend_ages(stale.master()),
+                Err(super::TOO_FEW_CONFIRMATIONS)
+            );
+        }
+    }
+    let tips = node.tips();
+    let first = mine(&mut node, local, tips, 240, &miner)?;
+    assert_eq!(first.master().payment_age(), 1);
+    assert_eq!(first.master().spend_ages().reward, 1);
+    assert_eq!(node.ledger(local).next_spend_ages().reward, 2);
+    Ok(())
+}
+
+#[test]
 fn first_reward_after_wrap_can_fund_the_second_master_without_renewals() -> Result<()> {
     use crate::protocol::{MAX_HEIGHT, TAIL_SUBSIDY};
     let mut node = Node::new();
@@ -407,7 +471,7 @@ fn first_reward_after_wrap_can_fund_the_second_master_without_renewals() -> Resu
         Ledger::test_parent_at_cut(local, MAX_HEIGHT, 0, Default::default())?;
     let tips = node.tips();
     let mut wrong = Packing::for_chain(node.ledger(local), node.ledger(local).weight_limit());
-    wrong.opening_reward_age = 1;
+    wrong.ages.reward = 1;
     let wrong = Block::assemble(
         test_solution_for(tips, local),
         120,
@@ -417,7 +481,7 @@ fn first_reward_after_wrap_can_fund_the_second_master_without_renewals() -> Resu
     )?;
     assert_eq!(
         node.accept_with(wrong, &mut Work, 120),
-        Err(Error("wrong opening reward lock"))
+        Err(super::TOO_FEW_CONFIRMATIONS)
     );
     let first = mine(&mut node, local, tips, 120, &miner)?;
     let h = first.height();

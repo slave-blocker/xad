@@ -346,12 +346,6 @@ impl OutputId {
         if !ages.valid() {
             return false;
         }
-        // Earlier periods still require local maturity for batch inputs.
-        let ages = if previous_period(self.height) == previous_period(at) {
-            ages
-        } else {
-            SpendAges::default()
-        };
         let age = if self.index < FIRST_PAYMENT_INDEX {
             ages.reward
         } else {
@@ -420,6 +414,7 @@ pub(crate) fn validate_references_with(ids: &References, at: u64, ages: SpendAge
 
 /// Checking every input separately would still allow a transaction to
 /// combine one legal older ring with a legal current one.
+#[cfg(test)]
 pub(crate) fn validate_transaction_rings<'a>(
     rings: impl IntoIterator<Item = &'a References>,
     at: u64,
