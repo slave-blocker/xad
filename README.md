@@ -612,25 +612,41 @@ still be uncertain. The strength of that privacy remains unproved.
 
 ### Payment proofs
 
-Each payment carries its evidence in the slave block. Validators
-[check it](src/transaction.rs) before accepting the master.
+> **TL;DR — Knowing the discrete log of H alone cannot change the
+> ordinary payment balance equation.** XAD checks independently bound
+> amounts on BLS12-381, even if everyone knows the scalar `h` in
+> Curve41417's `H = hG`. For validated inputs
+> worth 10,000 atoms and a fee of 5, all outputs including change must
+> total **exactly 9,995 atoms**. Swap claims and refunds rely on Curve41417
+> for the amount link to the lock. A blanket guarantee against hidden
+> inflation under total cryptographic failure remains unproved.
+
+The [mempool](src/node/admission.rs) and [full block validator](src/block.rs)
+both [verify the embedded proofs](src/transaction.rs). The receiving
+[wallet](src/output.rs) checks that the amount it opens matches the
+output's independent binding and bounds.
 
 | Check | What it covers |
 |---|---|
 | [CLSAG on Curve41417](src/crypto/clsag.rs) | Authorization within the ring. Key images let nodes reject repeated spends. |
 | [Commitments and Bulletproofs+](src/crypto/range.rs) | The committed amounts balance with the public fee and the values lie within range. |
-| [Compact BLS12-381 proofs](src/transaction/fail_stop/funding/compact.rs) | For unlocked inputs, link selected ledger credits to one-use serials and check their sum against the new credits plus the fee. Each renewal member carries its own proof. |
-| [Public accounting](src/ledger/pools.rs) | Enforce integer debits, carry, expiry, reductions and scheduled issuance. Neither pool may go negative. |
+| [Ordinary payments](src/transaction/fail_stop/funding/compact.rs) | The compact proof links selected ledger credits to one-use serials and checks that their sum equals outputs plus fee. This includes funding a swap lock. |
+| [Renewals](src/transaction/renewal.rs) | Validators check all 64 members, round down each amount subject to a reduction, and match new credits plus fees to the old pool debit. |
+| [Swap settlement](src/transaction.rs) | A claim or refund consumes a named lock once. The compact proof checks the new credit's range only. Curve41417 carries the balance check. |
+| [Public accounting](src/ledger/pools.rs) | Integer checks reject overdrafts. Only the scheduled miner subsidy and eligible prover reward add issuance. Fees come from existing funds. |
 
-A batch also binds its aggregate to the old pool debit. Swap claims and
-refunds consume a named lock. The public coinbase has an exact,
-independently checked allocation.
+**What is exact?** In the [independent binding](src/transaction/fail_stop/funding.rs),
+the masks cancel when comparing amounts. The [pairing verifier](src/transaction/fail_stop/algebra.rs)
+checks each equation separately. With valid parameters, correct group
+arithmetic and amounts bounded against wraparound, even a one-atom
+difference fails the balance equality. The [v6 argument](src/transaction/fail_stop/FUNDING.md#exact-scope-and-privacy)
+covers the older detached proof. Establishing that every accepted v10
+compact proof implies those balance and range conditions is a separate step.
 
-For example, take a current credit of 10,000 atoms and a five-atom fee.
-The independently bound new credits must add up to **exactly 9,995**.
-The equality has no rounding tolerance. Proving that every confidential
-receipt stays backed throughout the whole system, even if all cryptographic
-assumptions fail together, remains an open problem.
+**At a cutoff**, a running node [reconciles the pools](src/ledger/live.rs)
+before discarding history. A fresh [ZeroSync node](#what-happens-at-a-cut)
+replays the retained blocks from a sealed boundary. The checkpoint
+does not recheck payment proofs in discarded slaves.
 
 <details>
 <summary>🔎 Optional detached checks</summary>
