@@ -1,45 +1,60 @@
 # XAD — yacc (yet another crypto currency)
 
+## A note from the creator
+
+> The creator of this repo used a prompt box to purify its input from all
+> profanities, and will never ever code another line himself.
+
+**Eight proof-of-work strands. One wallet. A local network you can run in a single process.**
+
+XAD is a Monero-inspired experiment in digital cash, written in Rust.
+Can a blockchain run forever if it keeps throwing away half its history?
+
+[Run XAD](#build-and-run) · [Send XAD](#paying-an-offline-recipient) · [Sizes](#transaction-sizes) · [Fees](#sender-work-and-fees) · [Mining](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Expiry](#when-do-my-coins-expire) · [Security](#security-disclaimer)
+
+## ⛏️ Eight strands, one ticket
+
+- 🧵 **Every node follows all eight chains.** Each chain, called a strand, keeps its own blocks, payment queue and expiry calendar.
+- ⏱️ **Independent clocks.** The target is one master every two minutes per strand, or one every 15 seconds across the network.
+- 🎟️ **Mining tickets** name the latest block on every strand. The last three bits of the winning RandomX hash pick [which strand to extend](#protocol).
+- 🎩📋 **Master blocks handle the paperwork.** Each signed master lists its slave blocks, their hashes, payment counts and key images.
+- 📦🥵 **Slave blocks do the heavy lifting.** They carry the payments and proofs. The last one delivers the miner's paycheck.
+- 🕸️ **Confirmations travel across strands.** A block on strand 7 can help a payment on strand 2 [mature sooner](#when-can-i-spend-it).
+- 🪙 **Optional Monero merge mining.** One RandomX calculation can meet both XAD and Monero targets. Each currency keeps its own rewards.
+
+## 🥷 Payments and privacy
+
+- 💍 **Rings of 16.** Each ordinary input puts one real source among 15 decoys. The wallet signs with CLSAG on Curve41417.
+- 📨 **Pay someone in their sleep.** Bob shares his address and goes to bed. Alice can [send XAD](#paying-an-offline-recipient) without waking him up.
+- 🌱 **Dandelion++ relay.** A payment can pass privately from node to node before the network broadcasts it.
+- ⚡ **Want more room? Do some work.** One [sender stamp](#sender-work-and-fees) can open up extra space in both the relay queue and the block.
+- 🔁 **Cross-strand atomic swaps.** Two wallets can [trade between strands](#wallets-and-swaps) with confidential amounts and a separate refund deadline on each strand.
+
+## 🧾 ZeroSync and prover rewards
+
+- 📸 **Eight tips, one proof.** A single [ZeroSync checkpoint](#zerosync-across-eight-strands) captures the latest master on every strand.
+- 🔗 **Checkpoint work survives a cut.** Each recursive receipt carries forward the cumulative SHA-256d work. A new node checks the receipt and [replays the retained blocks](#what-happens-at-a-cut).
+- 💰 **One new master, one atom.** A proof covering 100 new masters earns its prover 100 atoms when it settles. The miner keeps the full subsidy and fees.
+- 🤝 **Peer reputation.** Nodes compare public payment queues. Verified checkpoint advances break ties. Payments in the private relay phase stay out of the score.
+
+## 🔍 Supply, storage and expiry
+
 **What comes after block 691,200?**
 
 **Block 1.** 😁 Zero is taken. Genesis lives there.
 
-XAD is a Monero-inspired experiment in digital cash. Can a blockchain
-run forever if it keeps throwing away half its history?
-
-🧵 **Eight strands, one wallet.** Every node follows all eight. The
-target is one master block every two minutes per strand, or one every
-15 seconds across the network.
-
-💍 **Private amounts, public accounting.** Each ordinary payment input
-uses a ring of 16 outputs. Anyone can add up the public monetary pools.
-
-✂️ **At 32 months, the oldest 16 go.** Unspent outputs expire with
-their history. Before the cut, renew to yourself or pay someone else
-in a [batch of 64](#renewing-a-balance).
-
-🧾 **One ZeroSync proof covers all eight strands.** The prover earns
-one atom per newly covered master when the proof settles. The miner
-keeps the full block subsidy and fees.
-
-[Run XAD](#build-and-run) · [Send XAD](#paying-an-offline-recipient) · [Sizes](#transaction-sizes) · [Fees](#sender-work-and-fees) · [Mining](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Expiry](#when-do-my-coins-expire) · [Security](#security-disclaimer)
+- 🧮 **Private amounts, public accounting.** Anyone can [add up the public pools](#checking-live-supply-after-a-cut) in whole atoms, right down to the last 0.0001 XAD.
+- 🔎 **Proofs travel with each payment.** Nodes check [authorization, amount ranges and balance](#payment-proofs) before accepting the block.
+- ✂️ **Rolling history.** When a strand holds 32 months of blocks, it drops the oldest 16. The survivors [keep their block numbers](#one-strand-across-five-cuts).
+- ♻️ **Pay yourself or pay someone else.** Spend normally in the [16-month horizon](#when-do-my-coins-expire) when you receive the funds. In the next, [renew in a batch of 64](#renewing-a-balance) before they expire.
+- 💾 **Keep less on disk.** Each node chooses how many verified slave blocks to keep locally. Pruning leaves balances and deadlines unchanged.
+- 🛑 **A verified failure halts all eight strands.** Each node checks the [evidence](#reporting-a-verified-failure) for itself before it stops.
 
 > [!WARNING]
 > **Experimental and unaudited.** The Rust console runs an isolated
 > network in one process, with no network sockets. Use disposable data.
 > Start a fresh chain for v10 payments and the default paid checkpoints.
 > Earlier network snapshots, validation pins and balances are incompatible.
-
-## 🥷 What does a payment look like?
-
-| Feature | What it means for you |
-|---|---|
-| 📨 **Offline payments** | Give someone your address and go to sleep. Your wallet can find the payment later. |
-| 💍 **Rings of 16** | Your wallet groups each real input with 15 decoys from the same strand and [16-month horizon](#when-outputs-expire). |
-| 🌱 **Dandelion++** | Your payment can travel privately between nodes before they announce it publicly. |
-| 🧮 **Public accounting** | Nodes check the payment proofs. Anyone can [check the public totals](#checking-live-supply-after-a-cut). |
-| ⚡ **Sender work** | A [work stamp](#sender-work-and-fees) can help your payment fit in a busy queue or a larger block. |
-| 🔁 **Atomic swaps** | A payment and its change stay on one strand. Use a [swap](#wallets-and-swaps) to trade across strands. |
 
 <a name="build-and-run"></a>
 ## 🛠️ Build and run
@@ -647,11 +662,6 @@ then forwards the evidence. Inspection remains available through `status`.
 ---
 
 [🧪 Benchmarks and test commands](BENCHMARKS.md) · [📚 ZeroSync guide](zerosync/README.md) · [🧮 Supply rules](src/ledger/LIVE_SUPPLY.md)
-
-## A note from the creator
-
-> The creator of this repo used a prompt box to purify its input from all
-> profanities, and will never ever code another line himself.
 
 ## Monero donations
 
