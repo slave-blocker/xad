@@ -315,30 +315,43 @@ cover the latest tips.
 <a name="when-outputs-expire"></a>
 ## ✂️ Blockchain lifecycle
 
-Each strand grows to **32 months** of history, drops the oldest **16 months**
-and keeps the newest **16 months**. The first cut comes at month 32.
-Every later cut takes another 16 months because half the chain is already there.
+Follow **one strand** from its first master block. Each month adds
+21,600 masters. When the strand holds **32 months** of history, it
+discards the oldest 16 months and keeps the newest 16. It takes just
+**16 more months** to fill up again.
 
-Read each row from left to right. At a cut, the strand discards the
-**previously retained** blocks and keeps the **newly mined** blocks.
+Read the middle column from **oldest to newest**. The right column
+counts how many masters the strand holds at that moment. Genesis stays
+at block 0 and is excluded from the count.
 
-| Months since launch | Previously retained blocks | Newly mined blocks | Length before cut | Length after cut |
-|---|---|---|---|---|
-| 0–16 | Genesis only | 1 → 345,600 | 16 months (345,600) | No cut |
-| 16–32 | 1 → 345,600 | 345,601 → 691,200 | 32 months (691,200) | 16 months (345,600) |
-| 32–48 | 345,601 → 691,200 | 1 → 345,600 | 32 months (691,200) | 16 months (345,600) |
-| 48–64 | 1 → 345,600 | 345,601 → 691,200 | 32 months (691,200) | 16 months (345,600) |
-| 64–80 | 345,601 → 691,200 | 1 → 345,600 | 32 months (691,200) | 16 months (345,600) |
-| 80–96 | 1 → 345,600 | 345,601 → 691,200 | 32 months (691,200) | 16 months (345,600) |
+| Strand age | Master numbers still on the strand | Total masters |
+|---|---|---:|
+| 16 months | 1 → 345,600 | 345,600 |
+| 32 months, before cut | 1 → 691,200 | 691,200 |
+| ✂️ 32 months, after cut | 345,601 → 691,200 | 345,600 |
+| One master later | 345,601 → 691,200 → **1** | 345,601 |
+| 33 months | 345,601 → 691,200 → 1 → 21,600 | 367,200 |
+| 40 months | 345,601 → 691,200 → 1 → 172,800 | 518,400 |
+| 48 months, before cut | 345,601 → 691,200 → 1 → 345,600 | 691,200 |
+| ✂️ 48 months, after cut | 1 → 345,600 | 345,600 |
+| 49 months | 1 → 367,200 | 367,200 |
+| 64 months, before cut | 1 → 691,200 | 691,200 |
+| ✂️ 64 months, after cut | 345,601 → 691,200 | 345,600 |
+| 65 months | 345,601 → 691,200 → 1 → 21,600 | 367,200 |
+| 80 months, before cut | 345,601 → 691,200 → 1 → 345,600 | 691,200 |
+| ✂️ 80 months, after cut | 1 → 345,600 | 345,600 |
+| 81 months | 1 → 367,200 | 367,200 |
+| 96 months, before cut | 1 → 691,200 | 691,200 |
+| ✂️ 96 months, after cut | 345,601 → 691,200 | 345,600 |
 
-The last two rows repeat forever. Each month is **21,600 master blocks**.
-Genesis stays at block 0 and is excluded from the counts.
+**Why does block 1 come back?** Surviving masters keep their numbers.
+The first cut frees numbers 1 through 345,600 for reuse. The very next
+master gets number **1**, bringing the total to **345,601**.
 
-**Why does block 1 come back?** The first cut frees numbers 1 through
-345,600 for reuse. The next master is numbered **1** and brings the
-retained chain to **345,601 masters**. Each payment signs the ID of the
-last master before its period, so nodes can identify the period even
-when block numbers repeat.
+At month 48, blocks 345,601 through 691,200 are now the oldest, so
+they go. Blocks 1 through 345,600 stay. This pattern repeats forever.
+Each payment signs the ID of the last master before its period, so
+nodes can tell the periods apart even when block numbers repeat.
 
 The [mining subsidy](#rewards-and-payments) drops **once**, from 26.4 to
 0.6 XAD per master immediately after the first cut. It stays there through
