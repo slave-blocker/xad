@@ -313,22 +313,36 @@ cover the latest tips.
 [Checkpoint rules, issuance limits and competing proofs](zerosync/PAID.md)
 
 <a name="when-outputs-expire"></a>
-## ✂️ When outputs expire
+## ✂️ Blockchain lifecycle
 
-Each strand keeps its own calendar. One month is **21,600 masters**.
-One period is **16 months**, or 345,600 masters. When the strand holds
-two full periods, it discards the older one. The surviving half already
-counts toward the next cut.
+Each strand grows to **32 months** of history, drops the oldest **16 months**
+and keeps the newest **16 months**. The first cut comes at month 32.
+Every later cut takes another 16 months because half the chain is already there.
 
-| Months since launch | Block at the cut | Oldest surviving block | Next block |
-|---:|---:|---:|---:|
-| 32 | 691,200 | 345,601 | 1 |
-| 48 | 345,600 | 1 | 345,601 |
-| 64 | 691,200 | 345,601 | 1 |
+Read each row from left to right. At a cut, the strand discards the
+**previously retained** blocks and keeps the **newly mined** blocks.
 
-The last two rows repeat. Each payment signs the ID of the last master
-before its period. That distinguishes two blocks numbered 1. The high
-subsidy never restarts.
+| Months since launch | Previously retained blocks | Newly mined blocks | Length before cut | Length after cut |
+|---|---|---|---|---|
+| 0–16 | Genesis only | 1 → 345,600 | 16 months (345,600) | No cut |
+| 16–32 | 1 → 345,600 | 345,601 → 691,200 | 32 months (691,200) | 16 months (345,600) |
+| 32–48 | 345,601 → 691,200 | 1 → 345,600 | 32 months (691,200) | 16 months (345,600) |
+| 48–64 | 1 → 345,600 | 345,601 → 691,200 | 32 months (691,200) | 16 months (345,600) |
+| 64–80 | 345,601 → 691,200 | 1 → 345,600 | 32 months (691,200) | 16 months (345,600) |
+| 80–96 | 1 → 345,600 | 345,601 → 691,200 | 32 months (691,200) | 16 months (345,600) |
+
+The last two rows repeat forever. Each month is **21,600 master blocks**.
+Genesis stays at block 0 and is excluded from the counts.
+
+**Why does block 1 come back?** The first cut frees numbers 1 through
+345,600 for reuse. The next master is numbered **1** and brings the
+retained chain to **345,601 masters**. Each payment signs the ID of the
+last master before its period, so nodes can identify the period even
+when block numbers repeat.
+
+The [mining subsidy](#rewards-and-payments) drops **once**, from 26.4 to
+0.6 XAD per master immediately after the first cut. It stays there through
+every later cut.
 
 ### Renewing a balance
 
