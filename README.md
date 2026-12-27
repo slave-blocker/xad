@@ -1,4 +1,4 @@
-# 🧬 XAD — yacc (yet another crypto currency)
+# XAD — yacc (yet another crypto currency)
 
 **What comes after block 691,200?**
 
