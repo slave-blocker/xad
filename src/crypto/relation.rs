@@ -92,6 +92,18 @@ impl Proof {
         )
     }
 
+    // Off-chain proof of control of a proposed seat. Never a spend authorization.
+    pub(crate) fn reserve(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
+        Self::sign(b"renewal/reserve/v1", message, secret, rng)
+    }
+
+    pub(crate) fn verify_reservation(&self, message: &Hash, public: Point) -> Result<()> {
+        require(
+            self.valid(b"renewal/reserve/v1", message, public),
+            "invalid seat reservation",
+        )
+    }
+
     pub fn sign_template(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
         Self::sign(b"relay/subtemplate", message, secret, rng)
     }

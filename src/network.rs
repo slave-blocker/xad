@@ -27,6 +27,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// Simulated monotonic time for local reservation deadlines.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.clock
+    }
+
     pub fn add(&mut self, peer: Peer, node: Node) -> Result<()> {
         require(!self.nodes.contains_key(&peer), "node already exists")?;
         self.nodes.insert(peer, node);

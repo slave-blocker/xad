@@ -46,7 +46,7 @@ Can a blockchain run forever if it keeps throwing away half its history?
 - 🧮 **Private amounts, public accounting.** Anyone can [add up the public pools](#checking-live-supply-after-a-cut) in whole atoms, right down to the last 0.0001 XAD.
 - 🔎 **Proofs travel with each payment.** Nodes check [authorization, amount ranges and balance](#payment-proofs) before accepting the block.
 - ✂️ **Rolling history.** When a strand holds 32 months of blocks, it drops the oldest 16. The survivors [keep their block numbers](#one-strand-across-five-cuts).
-- ♻️ **Pay yourself or pay someone else.** Spend normally in the [16-month horizon](#when-do-my-coins-expire) when you receive the funds. In the next, [renew in a batch of 64](#renewing-a-balance) before they expire.
+- ⛴️ **Renew with willing owners.** Spend normally in the [16-month horizon](#when-do-my-coins-expire) when you receive the funds. In the next, [reserve a seat](#renewing-a-balance) to pay yourself or someone else before expiry.
 - 💾 **Keep less on disk.** Each node chooses how many verified slave blocks to keep locally. Pruning leaves balances and deadlines unchanged.
 - 🛑 **A verified failure halts all eight strands.** Each node checks the [evidence](#reporting-a-verified-failure) for itself before it stops.
 
@@ -468,10 +468,32 @@ her original 1.0000 XAD. She can renew to herself or pay Bob directly.
 > deadlines. A pending submission alone cannot save an output. Once
 > its history expires, even an archive cannot restore the money.
 
-The batch uses four rings of 16, with one candidate per month in each
-ring. The first 63 senders can disconnect after submitting. The last
-sender signs the closing payment, called the **lid**, and stays online
-to release the last masked share after verifying a winning ticket.
+#### ⛴️ Join a temporary ferry
+
+The ferry is a renewal batch for **64 old outputs**. A wallet can fill
+more than one seat. Owners volunteer four outputs from each of the 16
+old months, all on the same strand and in the same output category.
+The wallets check the roster against their own ledgers.
+
+| Step | What happens |
+|---|---|
+| 🎟️ Reserve | Run `ferry join alice 0 2 HEIGHT INDEX` for node 0, strand 2. Keep Alice's wallet open. A reservation alone cannot spend anything. |
+| 🔄 Fill | Check `ferry status`. Before signing, someone else with a compatible receipt can fill a vacated seat. |
+| 🔏 Sign | With 63 ordinary reservations and one closing reservation, the wallets automatically mask and sign. Once the console reports the ferry closed, the first 63 can disconnect. |
+| ⛏️ Close and mine | The closing wallet, called the **lid**, stays online. It checks a winning ticket before sending its final share. The coordinator submits the completed batch for relay. |
+
+Use `ferry lid carol 0 2 HEIGHT INDEX` to volunteer for the closing role.
+Both commands accept a recipient and fee. To send Bob the renewed balance
+less five atoms, run `ferry join alice 0 2 HEIGHT INDEX bob fee 5`.
+The usual one-atom minimum applies. These commands run in the isolated
+console with open wallets. Reservations expire after five minutes of
+simulated time. To cancel before signing, run `ferry leave alice 2 HEIGHT INDEX`.
+
+**Privacy and availability.** A reservation identifies an old output to
+the coordinator. It carries no amount or destination. The batch total
+becomes public. The coordinator can stall, and a month with too few
+eligible volunteers can still prevent completion. [Ferry rules, timeouts
+and local reputation](src/transaction/RENEWALS.md#temporary-ferries).
 
 **Missed a block within the same period?** The collector can keep the
 first 63 submissions in order if they remain eligible. Only the last
@@ -479,7 +501,7 @@ sender needs to sign again for the new parent. Once the period ends,
 none of those submissions carry over.
 
 <details>
-<summary>♻️ Coordinate a renewal in the console</summary>
+<summary>♻️ Manual alternative using groups chosen by output rank</summary>
 
 In this example the collector and miner share a node. Use one destination
 per payment. The lid sender must keep the last share private and never

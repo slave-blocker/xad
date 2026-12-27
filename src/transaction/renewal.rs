@@ -10,8 +10,12 @@ use bls12_381::Scalar as Fr;
 use rand_core::OsRng;
 use std::collections::BTreeMap;
 pub(crate) const RENEWAL_FEE: u64 = PAYMENT_FEE;
+mod booking;
+mod ferry;
 mod masks;
 mod release;
+pub use booking::{Ferry, FerryBooking, FerryLid, FerryReservation};
+pub use ferry::{FerryRoster, FerrySeat};
 use masks::Share;
 pub use release::{PendingLid, RenewalLid, RenewalReply, RenewalRequest};
 

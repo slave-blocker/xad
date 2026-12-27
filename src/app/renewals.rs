@@ -25,6 +25,7 @@ impl Console {
                         .try_into()
                         .map_err(|_| Error("invalid output index"))?,
                 };
+                self.check_unreserved(chain.strand(), id)?;
                 let wallet = self.wallet(name)?;
                 if *cmd == "renew-lid" {
                     let [prefix, destination @ ..] = args else {

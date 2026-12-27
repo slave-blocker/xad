@@ -34,8 +34,8 @@ mod expiry;
 mod renewal;
 pub(crate) use renewal::RENEWAL_FEE;
 pub use renewal::{
-    BATCH_SIZE, PendingLid, RenewalBatch, RenewalLid, RenewalReply, RenewalRequest,
-    RenewalSubmission,
+    BATCH_SIZE, Ferry, FerryBooking, FerryLid, FerryReservation, FerryRoster, FerrySeat,
+    PendingLid, RenewalBatch, RenewalLid, RenewalReply, RenewalRequest, RenewalSubmission,
 };
 mod references;
 mod wire;

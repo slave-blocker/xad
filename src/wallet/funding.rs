@@ -120,7 +120,22 @@ impl Wallet {
         transaction::PendingLid::for_coin(chain, spend, recipient, fee, self.work_level, prefix)
     }
 
-    fn renewal_spend(&self, chain: &Ledger, id: OutputId, fee: u64) -> Result<Spend> {
+    /// Reserve an old receipt without choosing its ring partners in advance.
+    /// The role, bid, recipient and work level cannot be set by the collector.
+    pub fn reserve_ferry(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        round: Hash,
+        recipient: Address,
+        fee: u64,
+        lid: bool,
+    ) -> Result<transaction::FerryBooking> {
+        let spend = self.renewal_spend(chain, id, fee)?;
+        transaction::FerryBooking::new(chain, &spend, round, recipient, fee, self.work_level, lid)
+    }
+
+    pub(crate) fn renewal_spend(&self, chain: &Ledger, id: OutputId, fee: u64) -> Result<Spend> {
         check_fee(fee)?;
         require(
             older_period(chain.first_height(), chain.next_height())

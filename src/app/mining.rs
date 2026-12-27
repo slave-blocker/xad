@@ -46,6 +46,7 @@ impl Console {
                 let seed = decode(seed, 32)?
                     .try_into()
                     .map_err(|_| Error("expected 32-byte seed"))?;
+                self.reclose_ferries();
                 let node = self.network.node(local)?;
                 let mut request = MergeRequest::new(node.tips(), seed, &mut OsRng);
                 #[cfg(feature = "paid-checkpoints")]
@@ -123,18 +124,32 @@ impl Console {
         );
         if let Some(solution) = result.xad {
             self.merge = None;
-            let mut waiting = false;
-            for ((peer, strand, directory), batch) in &self.renewals {
-                if *peer == local && *strand == solution.strand() && batch.covers(&solution) {
-                    println!(
+            let covered: Vec<_> = self
+                .renewals
+                .iter()
+                .filter(|((peer, strand, _), batch)| {
+                    *peer == local && *strand == solution.strand() && batch.covers(&solution)
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for &key @ (_, strand, directory) in &covered {
+                match self.open_ferry(key, &solution) {
+                    Ok(true) => println!(
+                        "Ferry {} submitted. Use merge finish when public.",
+                        hex(&directory)
+                    ),
+                    Err(error) => eprintln!(
+                        "Ticket held. Ferry {} was not submitted ({error}).",
+                        hex(&directory)
+                    ),
+                    Ok(false) => println!(
                         "Winning ticket held. Use renew-request {} {}",
                         strand.index(),
-                        hex(directory)
-                    );
-                    waiting = true;
+                        hex(&directory)
+                    ),
                 }
             }
-            if waiting {
+            if !covered.is_empty() {
                 self.merge = Some((local, Work::Won(solution)));
             } else {
                 self.finish_win(wallet, solution)?;

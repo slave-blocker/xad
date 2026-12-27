@@ -11,7 +11,10 @@ use rand::seq::SliceRandom;
 
 // A sparse parent view with independent receipts, not an assertion that
 // all intervening masters or the historical issuance were replayed.
-fn parents(start: u64, reduced: bool) -> Result<(Chain, Directory, Vec<(Spend, Address)>)> {
+pub(super) fn parents(
+    start: u64,
+    reduced: bool,
+) -> Result<(Chain, Directory, Vec<(Spend, Address)>)> {
     let owner = Account::generate(&mut OsRng);
     let mut chain = Chain::new(61, 0, &owner);
     let id = *chain.outputs.keys().next().unwrap();

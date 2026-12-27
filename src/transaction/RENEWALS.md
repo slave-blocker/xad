@@ -12,7 +12,8 @@ amount after conversion and the chosen fee. Each of the first 63 submissions
 contains one signed 1 → 1 payment and a masked contribution.
 The CLSAG statement includes the directory ID, a digest of the share,
 the fee bid and the sender's [work stamp](WORK.md).
-These senders can disconnect immediately. The 64th sender keeps one
+These senders can disconnect after submitting their signed payments.
+The 64th sender keeps one
 masked contribution private until checking the ticket.
 Neither the source index nor private opening should accompany it.
 
@@ -23,12 +24,79 @@ on the same strand. `Wallet::renewal_submission_to_with_fee` takes an
 explicit bid of at least one atom. The sender chooses the destination and
 fee before signing. The recipient needs no online session or follow-up message.
 
+## Temporary ferries
+
+The [console](../app/ferries.rs) runs both rounds on its isolated network.
+Select the wallet's node with `node use`. The coordinator can be that node
+or a directly connected peer. A node that also mines can coordinate a
+batch without a separate service. Its payout wallet can volunteer for
+the lid if it owns a qualifying receipt.
+
+| Command | Effect |
+|---|---|
+| `ferry join alice 0 2 HEIGHT INDEX` | Reserve an ordinary seat with coordinator 0 on strand 2. Renew to Alice at the default fee. |
+| `ferry join alice 0 2 HEIGHT INDEX bob fee 5` | Instead pay Bob the net receipt at a signed fee of five atoms. An offline address works too. |
+| `ferry lid carol 0 2 HEIGHT INDEX` | Reserve the closing seat. The same optional destination and fee apply. |
+| `ferry status` | Show occupied seats by month, whether a lid volunteered, and each signed directory. |
+| `ferry leave alice 2 HEIGHT INDEX` | Cancel a reservation before signing. |
+| `ferry score alice` | Show Alice's local experience with each coordinator this session. |
+
+1. **Reserve.** The wallet checks ownership, maturity, unspent state and
+   the net amount. It keeps the destination, fee and work level locally.
+   The [reservation](renewal/booking.rs) identifies an old output and proves
+   control of its one-time key for one random round and role. It cannot
+   authorize a spend. One wallet can reserve multiple distinct receipts.
+2. **Match.** One waiting group per coordinator, strand, period and category
+   accepts 63 ordinary seats and one lid. Each seat lasts five minutes
+   on the simulated clock advanced by `tick`. Closing the wallet or losing
+   its link cancels an unsigned reservation. A new volunteer can replace
+   it. A full ferry waits for the participants' strand tips to agree.
+3. **Sign.** Wallets check the reservations against their own ledgers and
+   reconstruct the [same four rings](renewal/ferry.rs). In each old month
+   sort the four outputs by height and index. The first output of each
+   month goes into ring one, the second into ring two, and so on. The
+   console shuffles signed ordinary submissions before sending them to
+   the collector. Only the lid gets the prefix digest to sign. No
+   reservation bytes or scores enter blocks or the public mempool.
+4. **Mine.** Use the coordinator's existing `merge prepare`, `merge load`
+   and `merge try` commands. On a matching win, the lid wallet checks the
+   actual ticket on its node. The console sends its reply to the
+   coordinator and submits the completed transaction for ordinary relay.
+   Let the private stem become public before `merge finish NAME`.
+   The normal inclusion rules still apply. After a missed parent,
+   preparing again refreshes only the lid for the same prefix.
+
+**After signing, the seats are fixed.** Keep the lid wallet open and
+connected. Closing it discards the local ferry. Reservations and active
+rounds are in memory. Dropping a group or restarting cannot revoke signed
+payments. Avoid signing the same receipt for overlapping groups. Different
+aggregate totals can disclose more than a single total.
+
+**Privacy limits.** The roster reveals which old outputs volunteered,
+including the lid role. It contains no amount, recipient or spending image.
+Signing a reservation proves control at that moment. It cannot guarantee
+that a participant will finish or that its receipt is still unspent.
+Keep reservations separate from signed payment delivery. A coordinator
+that can correlate senders across both rounds may link an old output to
+a renewal. Shuffling within a local simulation gives no network anonymity
+guarantee. Anyone knowing 63 amounts can deduce the last one.
+
+The console counts each successfully closed group once per wallet and peer.
+Its local score adds one for closure, deducts one per two reservation
+timeouts and deducts three for an invalid roster at a matching tip.
+Timeouts can also mean low demand. Mining luck never enters the score.
+It is a local service hint, separate from public relay reputation and
+consensus. Neither score establishes that peers are independent.
+
+## Manual groups
+
 Use `renew-share NAME STRAND HEIGHT INDEX [TO] [fee FEE]`. For example,
 `renew-share alice 2 HEIGHT INDEX bob fee 5` sends the converted amount
 less five atoms to Bob. Omit `bob` to renew to Alice. The fee can also be
 written as `0.0005XAD`.
 
-The wallet ranks old outputs by height and index within each month. Public
+In this manual path the wallet ranks old outputs by height and index
+within each month. Public
 rewards, the first output of each unlocked two-output split, and other
 unlocked credits have separate rankings. This keeps both sides of one
 split out of a single group. Each group uses four consecutive ranks across
@@ -218,6 +286,15 @@ funding period.
 
 ## Local verification
 
+The [ferry tests](renewal/booking.rs) exercise owner and role checks,
+invalid manifests, and an entire signed settlement after substituting a
+volunteer's output for an absent one before signing. They use a sparse
+ledger view and a simulated winning digest.
+
+```sh
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --release --locked --offline --lib ferry -- --include-ignored
+```
+
 Use the local toolchain and dependency cache. The signed tests cover the
 first renewal period and the [phase wrap](../ledger/LIVE_SUPPLY.md)
 with a sparse parent view and a simulated ticket digest. They sign and
@@ -245,4 +322,4 @@ cargo test --release --locked --offline --all-targets --all-features -- \
 
 The embedded digit parameters are pinned in
 [`radix.bin`](fail_stop/funding/compact/radix.bin). Their generation and the
-joint use of one-time keys for CLSAG and pairwise pads remain unaudited.
+joint use of one-time keys for CLSAG, seat proofs and pairwise pads remain unaudited.

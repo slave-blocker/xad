@@ -1,3 +1,4 @@
+mod ferries;
 mod files;
 mod mining;
 mod renewals;
@@ -155,6 +156,12 @@ pub const HELP: &str = "XAD isolated development console
   renew-submit STRAND DIRECTORY      Verify and relay the opened batch
   renew-forget NAME MEMBER           Discard a pending lid share
   renew-drop STRAND DIRECTORY        Discard an unfinished local batch
+  ferry join NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE]
+                                     Reserve a seat and auto-sign when all 64 are ready
+  ferry lid NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE]
+                                     Stay online to close the group and check winning work
+  ferry leave NAME STRAND HEIGHT INDEX  Cancel before signing
+  ferry status | ferry score NAME    Check local reservations and coordinator history
   offer FROM TO SEND_STRAND AMOUNT DEADLINE RECEIVE_STRAND AMOUNT DEADLINE
   accept NAME FROM OFFER_ID          Accept a local swap offer
   offers NAME | swap NAME OFFER_ID   List offers or refresh settlement state
@@ -264,6 +271,7 @@ pub struct Console {
     wallets: BTreeMap<String, Unlocked>,
     pending_lids: BTreeMap<(String, xad::Hash), PendingLid>,
     renewals: BTreeMap<(Peer, Strand, xad::Hash), RenewalBatch>,
+    ferries: ferries::Ferries,
 }
 
 impl Console {
@@ -277,6 +285,7 @@ impl Console {
             merge: None,
             wallets: BTreeMap::new(),
             renewals: BTreeMap::new(),
+            ferries: Default::default(),
             pending_lids: BTreeMap::new(),
         })
     }
@@ -1046,6 +1055,7 @@ impl Console {
                 .node(*peer)
                 .is_ok_and(|node| batch.refresh(node.ledger(*strand)))
         });
+        self.refresh_ferries()?;
         let node = self.network.node(self.selected)?;
         for strand in Strand::all() {
             let chain = node.ledger(strand);
@@ -1113,6 +1123,7 @@ impl Console {
                 Ok(())
             }
             ["merge", rest @ ..] => self.mining(rest),
+            ["ferry", args @ ..] => self.ferry(args),
             [cmd, ..] if cmd.starts_with("renew-") => self.renew(words),
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
             [
