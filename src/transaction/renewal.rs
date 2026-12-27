@@ -1,7 +1,7 @@
 //! A batch is one atomic payment in the pool and in a slave. Its 64
-//! component signatures are independent. Incomplete submissions can never
-//! be included as standalone transactions. The first 63 senders can leave.
-//! The lid sender holds back one share until the ticket wins.
+//! component signatures are independent. Each sender can leave
+//! after submitting one signed payment and its masked contribution.
+//! Only a complete, registered batch can be included in a block.
 use super::work::FerryWork;
 use super::*;
 use crate::ledger::Ledger;
@@ -10,15 +10,13 @@ use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, RETAIN};
 use bls12_381::Scalar as Fr;
 use rand_core::OsRng;
 use std::collections::BTreeMap;
-pub(crate) const RENEWAL_FEE: u64 = PAYMENT_FEE;
+
 mod booking;
 mod ferry;
 mod masks;
-mod release;
-pub use booking::{Ferry, FerryBooking, FerryLid, FerryReservation};
+pub use booking::FerryReservation;
 pub use ferry::{FerryRoster, FerrySeat};
 use masks::Share;
-pub use release::{PendingLid, RenewalLid, RenewalReply, RenewalRequest};
 
 const LANES: usize = 4;
 pub const BATCH_SIZE: usize = LANES * RING_SIZE;
@@ -58,54 +56,14 @@ struct Directory {
 }
 
 impl Directory {
-    fn for_coin(chain: &Ledger, id: OutputId) -> Result<Self> {
-        Self::select(chain, || chain.outputs(), id)
-    }
-
-    // Use stable monthly ranks including spent outputs. Two passes keep
-    // memory bounded even if a period contains millions of payments.
-    fn select<'a, I: Iterator<Item = (OutputId, &'a Output)>>(
-        chain: &impl View,
-        outputs: impl Fn() -> I,
-        id: OutputId,
-    ) -> Result<Self> {
-        let boundary = previous_period(chain.next_height());
-        let start = previous_period(id.height);
+    fn check_registered(&self, view: &impl View) -> Result<()> {
         require(
-            start != boundary && id.eligible_with(chain.next_height(), chain.spend_ages()),
-            "not an old receipt",
-        )?;
-        let source = Source::from_record(chain, id)?;
-        let matching = || {
-            outputs().filter_map(|(i, output)| {
-                (i.height > start
-                    && i.height <= start + RETAIN
-                    && output.terms().is_none()
-                    && Source::new(i, output.bounds.is_some_and(|b| b.first_split)) == source)
-                    .then_some(i)
-            })
-        };
-        let month = |i: OutputId| ((i.height - start - 1) / BLOCKS_PER_MONTH) as usize;
-        let rank = matching()
-            .filter(|&i| month(i) == month(id))
-            .position(|i| i == id)
-            .ok_or(Error("missing renewal receipt"))?;
-        let first = rank / LANES * LANES;
-        let mut counts = [0usize; RING_SIZE];
-        let mut rings = vec![[id; RING_SIZE]; LANES];
-        for i in matching() {
-            let m = month(i);
-            let next = counts[m];
-            if (first..first + LANES).contains(&next) {
-                rings[next - first][m] = i;
-            }
-            counts[m] += 1;
-        }
-        require(
-            counts.iter().all(|n| *n >= first + LANES),
-            "incomplete monthly renewal directory",
-        )?;
-        Self::checked(chain, rings)
+            self.rings
+                .iter()
+                .flatten()
+                .all(|&id| view.ferry_state(id) == Some(FerryState::Registered)),
+            "unconfirmed or redeemed ferry seat",
+        )
     }
 
     fn checked(view: &impl View, rings: Vec<References>) -> Result<Self> {
@@ -144,25 +102,23 @@ impl Directory {
             }
         }
         Ok(Self {
-            id: hash(b"renewal/directory/v7", &[&statement]),
+            id: hash(b"renewal/paid-directory/v1", &[&statement]),
             rings,
             keys,
         })
     }
 }
 
-// The collector can order the first 63 independently stamped submissions.
+// The collector orders all 64 independently stamped submissions.
 fn link(tip: Hash, row: Hash) -> Hash {
     hash(b"renewal/link/v10", &[&tip, &row])
 }
 
-const PREFIX_SIZE: usize = BATCH_SIZE - 1;
-
-fn lid_statement(view: &impl View, directory: Hash, prefix: Hash) -> Result<Hash> {
+fn closing_statement(view: &impl View, directory: Hash, prefix: Hash) -> Result<Hash> {
     let difficulty = view.difficulty()?;
     require(difficulty > 0, "zero renewal difficulty")?;
     Ok(hash(
-        b"renewal/lid/v1",
+        b"renewal/close/v2",
         &[&directory, &prefix, &view.tip(), &difficulty.to_le_bytes()],
     ))
 }
@@ -195,15 +151,16 @@ impl Decode for RenewalSubmission {
 }
 
 impl RenewalSubmission {
-    pub(crate) fn for_coin(
+    pub(crate) fn for_roster(
         chain: &Ledger,
+        roster: &FerryRoster,
         spend: Spend,
         to: Address,
         fee: u64,
         level: WorkLevel,
     ) -> Result<Self> {
-        let directory = Directory::for_coin(chain, spend.id)?;
-        Self::make(chain, &directory, spend, to, fee, level, None)
+        chain.check_assignment(spend.id, roster)?;
+        Self::make(chain, &roster.checked(chain)?, spend, to, fee, level)
     }
 
     fn make(
@@ -213,8 +170,8 @@ impl RenewalSubmission {
         to: Address,
         fee: u64,
         level: WorkLevel,
-        prefix: Option<Hash>,
     ) -> Result<Self> {
+        directory.check_registered(view)?;
         let slot = directory
             .rings
             .iter()
@@ -222,17 +179,14 @@ impl RenewalSubmission {
             .position(|&id| id == spend.id)
             .ok_or(Error("missing renewal slot"))?;
         let value = spend.units(view.next_scale())?;
-        check_payment_fee(fee, 1)?;
+        check_fee_bounds(fee, RENEWAL_FEE)?;
         require(value > fee, "renewal does not cover fee")?;
         let amount = value - fee;
         let (output, mask) =
             Payment::ordinary(to, amount).seal(view.strand(), view.next_scale(), &mut OsRng)?;
         let share = Share::masked(directory, slot, spend.opening.secret, value, mask)?;
         let mode = Mode::Member {
-            directory: match prefix {
-                None => directory.id,
-                Some(prefix) => lid_statement(view, directory.id, prefix)?,
-            },
+            directory: directory.id,
             commitment: share.commitment(),
         };
         let member = finish(
@@ -304,20 +258,11 @@ impl Transaction {
     }
 }
 
-// The signed lid ID covers the ordered prefix, parent and ticket difficulty.
-// Keep its solved nonce and commitment together until that parent changes.
-struct ClosedLid {
-    lid: RenewalLid,
-    nonce: u32,
-    commitment: Hash,
-}
-
 /// Miner-local, one instance per candidate directory. A failed submission
 /// leaves the prior work and all counters intact.
 pub struct RenewalBatch {
     directory: Hash,
-    closed: Option<ClosedLid>,
-    reply: Option<Share>,
+    closed: Option<Box<Seal>>,
     prefix: Hash,
     members: Vec<RenewalSubmission>,
     effects: Effects,
@@ -329,7 +274,6 @@ impl RenewalBatch {
         Self {
             directory,
             closed: None,
-            reply: None,
             prefix: directory,
             members: Vec::new(),
             effects: Effects::default(),
@@ -338,7 +282,7 @@ impl RenewalBatch {
     }
 
     pub fn count(&self) -> usize {
-        self.members.len() + usize::from(self.closed.is_some())
+        self.members.len()
     }
 
     pub fn append(&mut self, chain: &Ledger, submission: RenewalSubmission) -> Result<()> {
@@ -347,7 +291,7 @@ impl RenewalBatch {
 
     fn push(&mut self, view: &impl View, submission: RenewalSubmission) -> Result<()> {
         require(
-            self.count() < PREFIX_SIZE && submission.directory() == self.directory,
+            self.count() < BATCH_SIZE && submission.directory() == self.directory,
             "wrong or completed directory",
         )?;
         submission.member.check_sender_work()?;
@@ -368,84 +312,89 @@ impl RenewalBatch {
         Ok(())
     }
 
-    pub fn prefix(&self) -> Result<Hash> {
-        require(
-            self.members.len() == PREFIX_SIZE,
-            "need 63 renewal submissions",
-        )?;
-        Ok(self.prefix)
+    pub fn close(&mut self, chain: &Ledger) -> Result<()> {
+        self.close_with(chain)
     }
 
-    pub fn close(&mut self, chain: &Ledger, lid: RenewalLid) -> Result<()> {
-        self.close_with(chain, lid)
-    }
-
-    fn close_with(&mut self, view: &impl View, lid: RenewalLid) -> Result<()> {
+    fn close_with(&mut self, view: &impl View) -> Result<()> {
         self.expire(view.tip());
         require(self.closed.is_none(), "batch already closed")?;
-        let statement = lid_statement(view, self.directory, self.prefix()?)?;
-        require(
-            lid.directory == self.directory
-                && lid.parent == view.tip()
-                && lid.member.member_directory()? == statement,
-            "wrong renewal lid",
-        )?;
-        let ring = lid.member.core.inputs[0].ids;
-        require(
-            self.counts.len() == LANES && self.counts.get(&ring) == Some(&(RING_SIZE - 1)),
-            "wrong final renewal ring",
-        )?;
+        require(self.count() == BATCH_SIZE, "need 64 renewal submissions")?;
         let directory = Directory::checked(view, self.counts.keys().copied().collect())?;
         require(
             directory.id == self.directory,
             "different renewal directory",
         )?;
-        // Earlier submissions may have been collected over several masters.
+        directory.check_registered(view)?;
+        // A reorganization can remove a registration or invalidate an input.
         let mut effects = Effects::default();
         for row in &self.members {
             effects.merge(row.member.effects(view)?)?;
         }
-        lid.member.check_sender_work()?;
-        effects.merge(lid.member.effects(view)?)?;
-        lid.member.verify_payment(view)?;
-        let (nonce, commitment) = FerryWork::Close.solve(&lid.id())?;
-        self.closed = Some(ClosedLid {
-            lid,
-            nonce,
-            commitment,
-        });
+        // A signed share digest does not establish that the shares cancel.
+        // Check both aggregate openings before spending the miner's work.
+        let fees = std::array::from_fn(|i| self.members[i].member.fee());
+        let core = self.batch_core(view, &fees)?;
+        let mut total = self.members[0].share.clone();
+        for row in &self.members[1..] {
+            total.add(&row.share);
+        }
+        let moved = total.value;
+        compact::check_aggregate(&core.outputs, core.fee, moved, total.audit)?;
+        let proof = Proof::prove_debit(&core.projection_message(moved), total.ordinary, &mut OsRng);
+        core.verify_debit(moved, proof)?;
+        let statement = closing_statement(view, self.directory, self.prefix)?;
+        let (closing_nonce, tip) = FerryWork::Close.solve(&statement)?;
+        self.closed = Some(Box::new(Seal {
+            moved,
+            proof,
+            audit: total.audit,
+            parent: view.tip(),
+            fees,
+            stamps: std::array::from_fn(|i| self.members[i].member.core.stamp),
+            closing_nonce,
+            tip,
+        }));
         Ok(())
     }
 
     fn expire(&mut self, parent: Hash) {
-        if self.closed.as_ref().is_some_and(|c| c.lid.parent != parent) {
+        if self.closed.as_ref().is_some_and(|c| c.parent != parent) {
             self.closed = None;
-            self.reply = None;
         }
     }
 
-    /// Keep a missed batch available for a new lid. Retire a spent prefix.
+    /// Keep confirmed submissions across missed blocks. The collector can
+    /// close again without asking any passenger to come back online.
     pub fn refresh(&mut self, chain: &Ledger) -> bool {
         self.expire(chain.tip());
         !self.effects.images.iter().any(|image| chain.spent(image))
             && self
-                .members
-                .first()
-                .is_none_or(|row| row.member.period_anchor() == chain.period_anchor())
+                .counts
+                .keys()
+                .flatten()
+                .all(|&id| chain.ferry_registered(id))
+            && self.members.first().is_none_or(|row| {
+                row.member.period_anchor() == chain.period_anchor()
+                    && row.member.scale() == chain.next_scale()
+                    && row.member.strand() == chain.strand()
+            })
     }
 
-    fn closed(&self) -> Result<&ClosedLid> {
-        self.closed.as_ref().ok_or(Error("missing renewal lid"))
+    fn closed(&self) -> Result<&Seal> {
+        self.closed
+            .as_deref()
+            .ok_or(Error("missing renewal closure"))
     }
 
     pub fn commitment(&self) -> Result<Hash> {
-        Ok(self.closed()?.commitment)
+        Ok(self.closed()?.tip)
     }
 
     pub fn commitment_at(&self, chain: &Ledger) -> Result<Hash> {
         let closed = self.closed()?;
-        require(closed.lid.parent == chain.tip(), "stale renewal lid")?;
-        Ok(closed.commitment)
+        require(closed.parent == chain.tip(), "stale renewal closure")?;
+        Ok(closed.tip)
     }
 
     /// Build a complete transaction and recheck every member at the current
@@ -458,62 +407,41 @@ impl RenewalBatch {
 
     fn combine(&self, view: &impl View) -> Result<Transaction> {
         let closed = self.closed()?;
-        let lid = &closed.lid;
-        require(
-            lid.parent == view.tip()
-                && lid.member.member_directory()?
-                    == lid_statement(view, self.directory, self.prefix()?)?,
-            "stale renewal lid",
-        )?;
-        let mut total = self.reply.clone().ok_or(Error("missing lid reply"))?;
-        let fees =
-            std::array::from_fn(|i| self.members.get(i).map_or(&lid.member, |s| &s.member).fee());
-        let mut core = Core {
+        require(closed.parent == view.tip(), "stale renewal closure")?;
+        Ok(Transaction {
+            core: self.batch_core(view, &closed.fees)?,
+            projection: Projection::Batch(Box::new(closed.clone())),
+            auth: self
+                .members
+                .iter()
+                .map(|row| row.member.auth[0].clone())
+                .collect(),
+        })
+    }
+
+    fn batch_core(&self, view: &impl View, fees: &[u64; BATCH_SIZE]) -> Result<Core> {
+        Ok(Core {
             strand: view.strand(),
             scale: view.next_scale(),
             boundary: previous_period(view.next_height()),
             stamp: Stamp::default(),
             anchor: view.period_anchor(),
-            fee: batch_fee(&fees)?,
-            inputs: vec![],
-            outputs: vec![],
-            proofs: vec![],
-        };
-        let mut auth = Vec::new();
-        let mut stamps = [Stamp::default(); BATCH_SIZE];
-        for row in &self.members {
-            total.add(&row.share);
-        }
-        let rows = self
-            .members
-            .iter()
-            .map(|s| &s.member)
-            .chain(std::iter::once(&lid.member));
-        for (i, tx) in rows.enumerate() {
-            core.inputs.push(tx.core.inputs[0].clone());
-            core.outputs.push(tx.core.outputs[0].clone());
-            core.proofs.push(tx.core.proofs[0].clone());
-            auth.push(tx.auth[0].clone());
-            stamps[i] = tx.core.stamp;
-        }
-        let moved = total.value;
-        compact::check_aggregate(&core.outputs, core.fee, moved, total.audit)?;
-        let proof = Proof::prove_debit(&core.projection_message(moved), total.ordinary, &mut OsRng);
-        core.verify_debit(moved, proof)?;
-        let seal = Seal {
-            moved,
-            proof,
-            audit: total.audit,
-            parent: view.tip(),
-            fees,
-            stamps,
-            closing_nonce: closed.nonce,
-            tip: closed.commitment,
-        };
-        Ok(Transaction {
-            core,
-            projection: Projection::Batch(Box::new(seal)),
-            auth,
+            fee: batch_fee(fees)?,
+            inputs: self
+                .members
+                .iter()
+                .map(|row| row.member.core.inputs[0].clone())
+                .collect(),
+            outputs: self
+                .members
+                .iter()
+                .map(|row| row.member.outputs()[0].clone())
+                .collect(),
+            proofs: self
+                .members
+                .iter()
+                .map(|row| row.member.core.proofs[0].clone())
+                .collect(),
         })
     }
 }
@@ -521,12 +449,13 @@ impl RenewalBatch {
 fn batch_fee(fees: &[u64; BATCH_SIZE]) -> Result<u64> {
     let mut total = 0u64;
     for &fee in fees {
-        check_payment_fee(fee, 1)?;
+        // A higher bid from another passenger cannot cover a shortfall.
+        check_fee_bounds(fee, RENEWAL_FEE)?;
         total = total
             .checked_add(fee)
             .ok_or(Error("renewal fee overflow"))?;
     }
-    check_payment_fee(total, BATCH_SIZE)?;
+    check_fee_bounds(total, MIN_BATCH_FEE)?;
     Ok(total)
 }
 
@@ -623,21 +552,14 @@ impl Seal {
         let mut members = Vec::with_capacity(BATCH_SIZE);
         let mut tip = directory.id;
         for (i, &stamp) in self.stamps.iter().enumerate() {
-            let statement = if i == PREFIX_SIZE {
-                lid_statement(view, directory.id, tip)?
-            } else {
-                directory.id
-            };
-            let member = tx.member(i, statement, self.fees[i], stamp);
+            let member = tx.member(i, directory.id, self.fees[i], stamp);
             member.member_directory()?;
             member.check_sender_work()?;
-            tip = if i == PREFIX_SIZE {
-                FerryWork::Close.check(&member.id(), self.closing_nonce)?
-            } else {
-                link(tip, member.id())
-            };
+            tip = link(tip, member.id());
             members.push(member);
         }
+        let statement = closing_statement(view, directory.id, tip)?;
+        let tip = FerryWork::Close.check(&statement, self.closing_nonce)?;
         require(tip == self.tip, "invalid renewal work chain")?;
         tx.core.verify_debit(self.moved, self.proof)?;
         compact::check_aggregate(tx.outputs(), tx.fee(), self.moved, self.audit)?;

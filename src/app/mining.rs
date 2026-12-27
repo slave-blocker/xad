@@ -10,7 +10,6 @@ use xad::{Error, Result};
 pub(super) enum Work {
     Requested(MergeRequest),
     Loaded(Job),
-    Won(Solution),
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -51,14 +50,8 @@ impl Console {
                 let mut request = MergeRequest::new(node.tips(), seed, &mut OsRng);
                 #[cfg(feature = "paid-checkpoints")]
                 request.bind_checkpoint(node)?;
-                let closed = self
-                    .renewals
-                    .iter()
-                    .filter(|((peer, _, _), _)| *peer == local)
-                    .filter_map(|((_, strand, _), batch)| {
-                        batch.commitment_at(node.ledger(*strand)).ok()
-                    });
-                let groups = node.renewal_candidates(closed);
+                // Only publicly relayed batches can enter the template.
+                let groups = node.renewal_candidates([]);
                 if !groups.is_empty() {
                     request.bind_renewals(groups)?;
                 }
@@ -90,17 +83,7 @@ impl Console {
                     nonce.parse().map_err(|_| Error("invalid Monero nonce"))?,
                 )?;
             }
-            ["finish", wallet] => {
-                self.wallet(wallet)?;
-                let held = self
-                    .merge
-                    .take_if(|(peer, work)| *peer == local && matches!(work, Work::Won(_)));
-                let Some((_, Work::Won(solution))) = held else {
-                    return Err(Error("no winning ticket on this node"));
-                };
-                self.finish_win(wallet, solution)?;
-            }
-            _ => return Err(Error("expected merge prepare, load, try or finish")),
+            _ => return Err(Error("expected merge prepare, load or try")),
         }
         Ok(())
     }
@@ -124,36 +107,7 @@ impl Console {
         );
         if let Some(solution) = result.xad {
             self.merge = None;
-            let covered: Vec<_> = self
-                .renewals
-                .iter()
-                .filter(|((peer, strand, _), batch)| {
-                    *peer == local && *strand == solution.strand() && batch.covers(&solution)
-                })
-                .map(|(key, _)| *key)
-                .collect();
-            for &key @ (_, strand, directory) in &covered {
-                match self.open_ferry(key, &solution) {
-                    Ok(true) => println!(
-                        "Ferry {} submitted. Use merge finish when public.",
-                        hex(&directory)
-                    ),
-                    Err(error) => eprintln!(
-                        "Ticket held. Ferry {} was not submitted ({error}).",
-                        hex(&directory)
-                    ),
-                    Ok(false) => println!(
-                        "Winning ticket held. Use renew-request {} {}",
-                        strand.index(),
-                        hex(&directory)
-                    ),
-                }
-            }
-            if !covered.is_empty() {
-                self.merge = Some((local, Work::Won(solution)));
-            } else {
-                self.finish_win(wallet, solution)?;
-            }
+            self.finish_win(wallet, solution)?;
         } else {
             println!("XAD -");
         }

@@ -2,6 +2,8 @@
 //! acceptance path is available in normal builds.
 mod boundary;
 mod compact;
+mod ferries;
+pub use ferries::{FERRY_CHOICES, FERRY_ROUND_BLOCKS, FerryRound};
 mod live;
 mod pools;
 mod replay;
@@ -20,13 +22,13 @@ use crate::protocol::{
     SpendAges, Strand,
 };
 use crate::ticket::VerifyWork;
-use crate::transaction::{Effects, Transaction, View};
+use crate::transaction::{Effects, FerryState, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use boundary::Boundary;
 pub use compact::StorageStats;
 use compact::Stored;
 #[cfg(test)]
-pub(crate) use compact::check_pruned_batch;
+pub(crate) use compact::{check_pruned_batch, check_pruned_registration};
 pub use live::LiveSupply;
 pub use pools::{PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
@@ -64,6 +66,9 @@ pub struct Ledger {
     images: BTreeMap<Compressed, u64>,
     keys: BTreeMap<Compressed, u64>,
     locks: BTreeMap<OutputId, u64>,
+    // Both registration and redemption happen within one spending period.
+    seats: BTreeMap<OutputId, FerryState>,
+    ferry_round: OnceLock<Result<Arc<FerryRound>>>,
     // At most one active proof from the previous cutoff and one set being
     // prepared for the next cutoff. Only a historical replay opens witnesses.
     retained: Option<Arc<Boundary>>,
@@ -72,6 +77,21 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Confirmed in an earlier master on this branch, still available.
+    pub fn ferry_registered(&self, id: OutputId) -> bool {
+        self.ferry_state(id) == Some(FerryState::Registered)
+    }
+
+    pub fn ferry_redeemed(&self, id: OutputId) -> bool {
+        self.ferry_state(id) == Some(FerryState::Redeemed)
+    }
+
+    pub fn ferry_seats(&self) -> impl Iterator<Item = OutputId> + '_ {
+        self.seats
+            .iter()
+            .filter_map(|(&id, &state)| (state == FerryState::Registered).then_some(id))
+    }
+
     pub fn genesis_block(strand: Strand) -> &'static GenesisBlock {
         &GENESIS_BLOCKS[strand.index()]
     }
@@ -97,6 +117,8 @@ impl Ledger {
             images: BTreeMap::new(),
             keys: BTreeMap::new(),
             locks: BTreeMap::new(),
+            seats: BTreeMap::new(),
+            ferry_round: OnceLock::new(),
             retained: None,
             pending: None,
             replaying: false,
@@ -609,6 +631,10 @@ impl Ledger {
             .extend(effects.keys.into_iter().map(|k| (k, self.height)));
         self.locks
             .extend(effects.locks.into_iter().map(|id| (id, self.height)));
+        self.seats.extend(effects.seats);
+        if ferries::starts_round(self.height) {
+            self.ferry_round.take();
+        }
         self.tip = block.master().raw_id();
         #[cfg(feature = "paid-checkpoints")]
         let referenced = self
@@ -632,6 +658,9 @@ impl Ledger {
         });
 
         if self.height.is_multiple_of(RETAIN) {
+            // All registered sources now expire. The sealed suffix starts
+            // with an empty registry, even when height labels wrap.
+            self.seats.clear();
             // Every cutoff also seals the parent for the next cutoff.
             // Finish the old replay and discard expired state first.
             if self.height >= HISTORY_LIMIT {
@@ -695,6 +724,10 @@ impl Ledger {
 }
 
 impl View for Ledger {
+    fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
+        self.seats.get(&id).copied()
+    }
+
     fn spend_ages(&self) -> SpendAges {
         self.next_ages
     }

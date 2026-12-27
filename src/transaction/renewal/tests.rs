@@ -9,11 +9,27 @@ use crate::ticket::{VerifyWork, test_bound_solution, test_solution};
 use crate::transaction::tests::Chain;
 use rand::seq::SliceRandom;
 
-fn invalid_closing_nonce(lid: &RenewalLid) -> u32 {
-    let id = lid.id();
-    (0..=u32::MAX)
-        .find(|&n| FerryWork::Close.check(&id, n).is_err())
-        .unwrap()
+struct Work;
+impl VerifyWork for Work {
+    fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
+        [0; 32]
+    }
+}
+
+#[test]
+fn ferry_fees_apply_to_each_registration_and_each_settled_member() -> Result<()> {
+    check_payment_fee(1, 1)?;
+    check_payment_fee(64, BATCH_SIZE)?;
+    assert!(check_payment_fee(63, BATCH_SIZE).is_err());
+    assert_eq!(MIN_BATCH_FEE, 128);
+    let mut bids = [2; BATCH_SIZE];
+    assert_eq!(batch_fee(&bids)?, 128);
+    bids[0] = 3;
+    assert_eq!(batch_fee(&bids)?, 129);
+    bids[BATCH_SIZE - 1] = 1;
+    assert_eq!(bids.iter().sum::<u64>(), 128);
+    assert!(batch_fee(&bids).is_err());
+    Ok(())
 }
 
 // A sparse parent view with independent receipts, not an assertion that
@@ -69,6 +85,7 @@ pub(super) fn parents(
             let record = output.record();
             assert!(RingRecord::from_bytes(&record.bytes())? == record);
             chain.outputs.insert(id, output);
+            chain.seats.insert(id, FerryState::Registered);
             participants.push((
                 chain.spend(&recipient, id, Action::Ordinary, Role::Ordinary),
                 recipient.address(),
@@ -77,26 +94,19 @@ pub(super) fn parents(
         rings.push(ring);
     }
     let directory = Directory::checked(&chain, rings)?;
-    let receipts = || chain.outputs.iter().map(|(&id, out)| (id, out));
-    let id = participants.last().unwrap().0.id;
-    assert_eq!(Directory::select(&chain, receipts, id)?.id, directory.id);
-    assert!(Directory::select(&chain, || receipts().skip(1), id).is_err());
     Ok((chain, directory, participants))
 }
 
 #[test]
 fn all_renewal_lanes_must_be_mature_on_the_same_ticket() -> Result<()> {
-    let (mut chain, directory, people) = parents(0, false)?;
-    let first = people[0].0.id;
-    let last = people.last().unwrap().0.id;
-    let receipts = || chain.outputs.iter().map(|(&id, out)| (id, out));
+    let (mut chain, directory, _) = parents(0, false)?;
     chain.ages.payment = 2;
-    assert!(Directory::select(&chain, receipts, first).is_err());
-    assert!(Directory::select(&chain, receipts, last).is_err());
+    assert!(Directory::checked(&chain, directory.rings.clone()).is_err());
     chain.ages.payment = 1;
-    for id in [first, last] {
-        assert_eq!(Directory::select(&chain, receipts, id)?.id, directory.id);
-    }
+    assert_eq!(
+        Directory::checked(&chain, directory.rings)?.id,
+        directory.id
+    );
     Ok(())
 }
 
@@ -112,27 +122,190 @@ fn signed_renewal_batch_after_wrap() -> Result<()> {
     check_signed_batch(MAX_HEIGHT - RETAIN)
 }
 
+// Replay the first current rewards above a synthetic sealed parent. The
+// registration fee comes from an unrelated payer's real spend. Only ticket
+// hashing is stubbed here, not payment or registration verification.
+fn paid_parent(chain: &Chain, people: &[(Spend, Address)]) -> Result<Ledger> {
+    use crate::protocol::REWARD_AGE;
+    use crate::wallet::Wallet;
+    let strand = chain.strand();
+    let mut node = crate::node::Node::new();
+    *node.history.ledger_mut(strand) = Ledger::test_parent_at_cut(
+        strand,
+        MAX_HEIGHT,
+        40_000,
+        chain
+            .outputs
+            .iter()
+            .map(|(&id, out)| (id, out.record()))
+            .collect(),
+    )?;
+    let payer = Wallet::new();
+    for offset in 1..=REWARD_AGE {
+        let now = (LOOP_START + offset) * 120;
+        let block = node.assemble(test_solution(node.tips()), now, &payer)?;
+        node.accept_with(block, &mut Work, now)?;
+    }
+    let view = node.ledger(strand);
+    let mut seats = people
+        .iter()
+        .map(|(spend, _)| FerryReservation::new(view, spend))
+        .collect::<Result<Vec<_>>>()?;
+    let fee = seats.len() as u64;
+    assert!(payer.register_ferry(view, seats.clone(), fee - 1).is_err());
+    seats.reverse();
+    let tx = payer.register_ferry(view, seats, fee)?;
+    let bytes = tx.bytes();
+    let tx = Transaction::from_bytes(&bytes)?;
+    assert_eq!(tx.bytes(), bytes);
+    assert_eq!(tx.migration(), 0);
+    assert_eq!(tx.fee(), fee);
+    assert_eq!(tx.ferry_registrations().len(), people.len());
+    assert!(
+        tx.ferry_registrations()
+            .windows(2)
+            .all(|p| p[0].output() < p[1].output())
+    );
+    let mut underpaid = tx.clone();
+    underpaid.core.fee -= 1;
+    assert!(underpaid.effects(view).is_err());
+    let mut duplicate = tx.clone();
+    if let Projection::Registration(seats) = &mut duplicate.projection {
+        seats[1] = seats[0];
+    }
+    assert!(duplicate.effects(view).is_err());
+    // Each authorization is covered by the payer's signature as well.
+    let mut stripped = tx.clone();
+    stripped.projection = Projection::Current;
+    assert!(stripped.verify(view).is_err());
+    let mut effects = tx.effects(view)?;
+    let mut twice = effects.clone();
+    twice.images.clear();
+    twice.keys.clear();
+    assert_eq!(effects.merge(twice), Err(Error("conflicting ferry seat")));
+    effects.forget(&tx);
+    assert!(effects.seats.is_empty());
+    let id = people[0].0.id;
+    let now = view.next_height() * 120;
+    node.submit(tx.clone(), 0)?;
+    node.tick(600_000);
+    assert_eq!(node.public_ferries(strand).count(), 0);
+    assert!(!node.ledger(strand).ferry_registered(id));
+    let block = node.assemble(test_solution(node.tips()), now, Wallet::new().address())?;
+    assert_eq!(block.fees()?, fee);
+    assert_eq!(block.transactions().count(), 1);
+    assert_eq!(block.reward(), subsidy(block.height()) + fee);
+    crate::ledger::check_pruned_registration(&block, node.ledger(strand), people.len())?;
+    node.accept_with(Block::from_bytes(&block.bytes())?, &mut Work, now)?;
+    let view = node.ledger(strand);
+    assert!(!view.ferry_confirmed_at(block.height(), &tx.id()));
+    assert_eq!(view.ferry_seats().count(), people.len());
+    assert!(view.ferry_registered(id));
+    assert_eq!(
+        tx.effects(view).err(),
+        Some(Error("seat already registered"))
+    );
+    assert!(FerryReservation::new(view, &people[0].0).is_err());
+    let mut rival = view.clone();
+    rival.set_slave_window(0)?;
+    rival.begin_branch(view.height() - 1, view.height())?;
+    assert!(!rival.ferry_registered(id));
+    assert!(tx.effects(&rival).is_ok());
+    // The registration block is only a snapshot. All 64 owners must
+    // wait for a later master before they can know their assignment.
+    assert!(view.matched_ferry(id)?.is_none());
+    let mut pruned = view.clone();
+    pruned.set_slave_window(0)?;
+    let seed = node.assemble(test_solution(node.tips()), now + 120, &payer)?;
+    pruned.append(seed.clone(), &mut Work, now + 120)?;
+    node.accept_with(seed, &mut Work, now + 120)?;
+    let view = node.ledger(strand);
+    let round = view.ferry_round()?.unwrap();
+    assert_eq!(round.snapshot_height(), block.height());
+    assert_eq!(round.seed_height(), view.height());
+    assert_eq!(round.id(), pruned.ferry_round()?.unwrap().id());
+    assert_eq!(round.group_count(), people.len() / BATCH_SIZE);
+    if people.len() == BATCH_SIZE {
+        let roster = view.matched_ferry(id)?.unwrap();
+        assert_eq!(pruned.matched_ferry(id)?.unwrap().bytes(), roster.bytes());
+        let signed = node.propose_ferry(round.id(), &roster)?;
+        node.verify_ferry_proposal(&signed)?;
+        assert!(node.propose_ferry([3; 32], &roster).is_err());
+        let mut wallet_score = crate::node::FerryReputation::default();
+        wallet_score.observe(&node, &signed, round.id(), &roster, id, true)?;
+        assert_eq!(wallet_score.matched(), 1);
+    }
+    let mut fork = pruned.clone();
+    fork.begin_branch(block.height(), view.height())?;
+    assert!(fork.ferry_round()?.unwrap().id() != round.id());
+    assert!(fork.matched_ferry(id)?.is_none());
+    if people.len() == BATCH_SIZE {
+        check_readiness(view, &pruned, &fork, &people[0].0, round.id())?;
+    }
+    Ok(view.clone())
+}
+
+fn check_readiness(
+    view: &Ledger,
+    pruned: &Ledger,
+    fork: &Ledger,
+    spend: &Spend,
+    partition: Hash,
+) -> Result<()> {
+    use crate::wallet::{FerryReadiness, READINESS_TTL_MS};
+    let ready = FerryReadiness::for_spend(view, spend, partition, 1)?;
+    let copy = FerryReadiness::from_bytes(&ready.bytes())?;
+    assert_eq!(copy.output(), spend.id);
+    assert_eq!(copy.partition(), partition);
+    assert_eq!(
+        copy.directory(),
+        view.matched_ferry(spend.id)?.unwrap().directory()
+    );
+    assert_eq!(copy.strand(), view.strand());
+    assert_eq!(copy.tip(), view.tip());
+    assert_eq!(copy.issued_ms(), 1);
+    copy.verify(view, 1)?;
+    copy.verify(pruned, READINESS_TTL_MS)?;
+    assert!(copy.verify(view, 0).is_err());
+    assert!(copy.verify(view, READINESS_TTL_MS + 1).is_err());
+    assert!(copy.verify(fork, 1).is_err());
+    assert!(FerryReadiness::for_spend(view, spend, [3; 32], 1).is_err());
+    assert!(FerryReadiness::for_spend(fork, spend, partition, 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn ferry_registration_is_paid_confirmed_and_reversible() -> Result<()> {
+    let (chain, _, people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    paid_parent(&chain, &people[..2])?;
+    Ok(())
+}
+
 fn check_signed_batch(start: u64) -> Result<()> {
     let (mut chain, mut dir, mut people) = parents(start, false)?;
     let replay = if start != 0 {
         assert_eq!(chain.height, LOOP_START + 1);
-        let parent = Ledger::test_parent_at_cut(
-            chain.strand(),
-            MAX_HEIGHT,
-            40_000,
-            chain
-                .outputs
-                .iter()
-                .map(|(&id, out)| (id, out.record()))
-                .collect(),
-        )?;
-        chain.anchor = parent.tip();
+        let parent = paid_parent(&chain, &people)?;
+        chain.anchor = parent.period_anchor();
+        chain.height = parent.next_height();
         chain.parent = parent.tip();
+        chain.difficulty = parent.difficulty()?;
+        chain.seats = parent
+            .ferry_seats()
+            .map(|id| (id, FerryState::Registered))
+            .collect();
         let anchored = Directory::checked(&chain, dir.rings)?;
         assert_ne!(anchored.id, dir.id);
+        assert_eq!(
+            anchored.id,
+            parent.matched_ferry(people[0].0.id)?.unwrap().directory()
+        );
         dir = anchored;
         Some(parent)
     } else {
+        // This sparse view models paid registrations in the first master.
+        chain.height += 1;
+        chain.ages.payment = 2;
         None
     };
     let expected = people.iter().map(|(s, _)| s.opening.amount).sum::<u64>();
@@ -146,11 +319,10 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let fees = bid + (BATCH_SIZE as u64 - 1) * RENEWAL_FEE;
     let net = people[0].0.units(chain.next_scale())? - bid;
     people[0].1 = Address::from_bytes(&receiver.address().bytes())?;
-    let (last, destination) = people.pop().unwrap();
     for (spend, to) in people {
         let level = WorkLevel::new(u8::from(batch.count() == 0))?;
         let fee = if batch.count() == 0 { bid } else { RENEWAL_FEE };
-        let sub = RenewalSubmission::make(&chain, &dir, spend, to, fee, level, None)?;
+        let sub = RenewalSubmission::make(&chain, &dir, spend, to, fee, level)?;
         let bytes = sub.bytes();
         let copy = RenewalSubmission::from_bytes(&bytes)?;
         if batch.count() == 0 {
@@ -162,6 +334,9 @@ fn check_signed_batch(start: u64) -> Result<()> {
             let mut other = RenewalBatch::new([0; 32]);
             assert!(other.push(&chain, copy.clone()).is_err());
         }
+        if batch.count() == BATCH_SIZE - 1 {
+            assert!(batch.close_with(&chain).is_err());
+        }
         batch.push(&chain, copy)?;
         if batch.count() == 1 {
             assert!(batch.push(&chain, sub).is_err());
@@ -170,125 +345,66 @@ fn check_signed_batch(start: u64) -> Result<()> {
             assert!(batch.commitment().is_err());
         }
     }
-    let prefix = batch.prefix()?;
-    assert_eq!(batch.count(), 63);
-    assert!(batch.push(&chain, batch.members[0].clone()).is_err());
-    let sign_lid = |view: &Chain, prefix| {
-        let spend = Spend {
-            id: last.id,
-            action: last.action,
-            opening: Opening {
-                secret: last.opening.secret,
-                debit: last.opening.debit,
-                amount: last.opening.amount,
-                mask: last.opening.mask,
-            },
-        };
-        PendingLid::make(
-            view,
-            &dir,
-            spend,
-            destination,
-            RENEWAL_FEE,
-            WorkLevel::default(),
-            prefix,
-        )
-    };
-    struct Digest(Hash);
-    impl VerifyWork for Digest {
-        fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
-            self.0
-        }
-    }
-    // A competing parent at the same height misses this batch.
-    chain.parent[0] ^= 1;
-    chain.difficulty = 2;
-    let missed = sign_lid(&chain, prefix)?;
-    batch.close_with(&chain, missed.lid().clone())?;
-    let old_id = batch.commitment()?;
-    let old_solution = test_bound_solution([chain.tip(); 8], old_id);
-    let old_request = batch.request(&old_solution)?;
-    let mut weak = [0xff; 32];
-    weak[31] = 0;
-    assert!(
-        missed
-            .release_with(&old_request, &chain, &mut Digest(weak))
-            .is_err()
-    );
-    let old_reply = missed.release_with(&old_request, &chain, &mut Digest([0; 32]))?;
-    batch.add_reply(RenewalReply::from_bytes(&old_reply.bytes())?)?;
-    chain.parent[0] ^= 1;
-    assert!(
-        missed
-            .release_with(&old_request, &chain, &mut Digest([0; 32]))
-            .is_err()
-    );
-    assert!(batch.combine(&chain).is_err());
-    batch.expire(chain.tip());
-    assert_eq!(batch.count(), 63);
-    assert_eq!(batch.prefix()?, prefix);
-    assert!(batch.reply.is_none());
-    assert!(batch.close_with(&chain, missed.lid().clone()).is_err());
-    chain.difficulty = 1;
-    let wrong = sign_lid(&chain, [99; 32])?;
-    assert!(batch.close_with(&chain, wrong.lid().clone()).is_err());
-    let pending = sign_lid(&chain, prefix)?;
-    let lid = RenewalLid::from_bytes(&pending.lid().bytes())?;
-    chain.difficulty = 2;
-    assert!(batch.close_with(&chain, lid.clone()).is_err());
-    chain.difficulty = 1;
-    batch.close_with(&chain, lid)?;
     assert_eq!(batch.count(), BATCH_SIZE);
-    assert!(batch.add_reply(old_reply).is_err());
-    let mut tips = [[0; 32]; crate::protocol::STRANDS];
-    tips[chain.strand().index()] = chain.tip();
+    assert!(batch.push(&chain, batch.members[0].clone()).is_err());
+    let required = dir.rings[3][15];
+    chain.seats.remove(&required);
+    assert!(batch.close_with(&chain).is_err());
+    chain.seats.insert(required, FerryState::Registered);
+    // A bad contribution should fail before the 23-bit closing search.
+    batch.members[0].share.value ^= 1;
+    assert_eq!(
+        batch.close_with(&chain),
+        Err(Error("wrong aggregate funding amount"))
+    );
+    assert!(batch.commitment().is_err());
+    batch.members[0].share.value ^= 1;
+    // A competing parent at the same height misses this batch. The
+    // collector can repeat the closing work with the same 64 members.
+    chain.parent[0] ^= 1;
+    batch.close_with(&chain)?;
+    let old_id = batch.commitment()?;
+    assert!(batch.close_with(&chain).is_err());
+    chain.parent[0] ^= 1;
+    assert!(batch.combine(&chain).is_err());
+    batch.close_with(&chain)?;
     let commitment = batch.commitment()?;
     assert_ne!(commitment, old_id);
-    assert!(batch.combine(&chain).is_err());
-    assert!(batch.request(&test_solution(tips)).is_err());
+    let mut tips = Strand::all().map(Ledger::genesis);
+    tips[chain.strand().index()] = chain.tip();
     let solution = test_bound_solution(tips, commitment);
-    let request = batch.request(&solution)?.bytes();
-    assert!(request.len() < 512);
-    assert!(RenewalRequest::from_bytes(&request[..request.len() - 1]).is_err());
-    let request = RenewalRequest::from_bytes(&request)?;
-    assert!(
-        pending
-            .release_with(&request, &chain, &mut Digest([1; 32]))
-            .is_err()
-    );
-    assert!(
-        wrong
-            .release_with(&request, &chain, &mut Digest([0; 32]))
-            .is_err()
-    );
-    let reply = pending
-        .release_with(&request, &chain, &mut Digest([0; 32]))?
-        .bytes();
-    let mut altered = reply.clone();
-    altered[32] ^= 1;
-    assert!(
-        batch
-            .add_reply(RenewalReply::from_bytes(&altered)?)
-            .is_err()
-    );
-    batch.add_reply(RenewalReply::from_bytes(&reply)?)?;
-    assert!(batch.add_reply(RenewalReply::from_bytes(&reply)?).is_err());
     let signed = batch.combine(&chain)?;
     assert_eq!(signed.renewal_commitment(), Some(commitment));
     let bytes = signed.bytes();
+    assert_eq!(batch.combine(&chain)?.bytes(), bytes);
+    let mut retired = signed.projection.bytes();
+    assert_eq!(retired[0], 7);
+    retired[0] = 5;
+    assert!(Projection::from_bytes(&retired).is_err());
     let tx = Transaction::from_bytes(&bytes)?;
     assert_eq!(tx.bytes(), bytes);
     assert_eq!(tx.migration(), expected);
     chain.parent[1] ^= 1;
     assert!(tx.verify(&chain).is_err());
     chain.parent[1] ^= 1;
-    chain.difficulty = 2;
+    chain.difficulty += 1;
     assert!(tx.verify(&chain).is_err());
-    chain.difficulty = 1;
+    chain.difficulty -= 1;
+    chain.seats.remove(&required);
+    assert_eq!(
+        tx.verify(&chain).err(),
+        Some(Error("unconfirmed or redeemed ferry seat"))
+    );
+    chain.seats.insert(required, FerryState::Redeemed);
+    assert!(tx.verify(&chain).is_err());
+    chain.seats.insert(required, FerryState::Registered);
     assert_eq!(tx.work_level().level(), 0);
     let mut weak_close = tx.clone();
     if let Projection::Batch(seal) = &mut weak_close.projection {
-        seal.closing_nonce = invalid_closing_nonce(pending.lid());
+        let statement = closing_statement(&chain, dir.id, batch.prefix)?;
+        seal.closing_nonce = (0..=u32::MAX)
+            .find(|&n| FerryWork::Close.check(&statement, n).is_err())
+            .unwrap();
     }
     assert_eq!(
         Transaction::from_bytes(&weak_close.bytes())?
@@ -304,6 +420,17 @@ fn check_signed_batch(start: u64) -> Result<()> {
     }
     assert!(swapped.verify(&chain).is_err());
     assert_eq!(tx.fee(), fees);
+    let mut underpaid = tx.clone();
+    if let Projection::Batch(seal) = &mut underpaid.projection {
+        seal.fees[0] += 1;
+        seal.fees[1] -= 1;
+    }
+    // Keep the header and total intact. One member still paid only one atom.
+    assert!(Transaction::from_bytes(&underpaid.bytes()).is_err());
+    assert_eq!(
+        underpaid.verify(&chain).err(),
+        Some(Error("payment fee outside monetary bounds"))
+    );
     let mut mismatched = tx.clone();
     if let Projection::Batch(seal) = &mut mismatched.projection {
         seal.fees[0] += 1;
@@ -352,13 +479,9 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let block = Block::assemble(solution, height * 120, miner.address(), packing, &mut OsRng)?;
     let block = Block::from_bytes(&block.bytes())?;
     assert_eq!(block.master().spend_ages(), chain.ages);
-    struct Work;
-    impl VerifyWork for Work {
-        fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
-            [0; 32]
-        }
-    }
-    block.master().verify(chain.anchor, 1, &mut Work)?;
+    block
+        .master()
+        .verify(chain.parent, chain.difficulty, &mut Work)?;
     block.verify_payments(&chain)?;
     assert_eq!(block.slave_count(), 2);
     assert_eq!(
@@ -373,15 +496,17 @@ fn check_signed_batch(start: u64) -> Result<()> {
     assert_eq!(block.master().images().count(), BATCH_SIZE);
     assert_eq!(block.master().signed_payment_count(), BATCH_SIZE);
     assert_eq!(block.master().renewal_batches(), 1);
+    assert_eq!(block.reward(), subsidy(height) + fees);
     assert_eq!(block.slave(0).unwrap().transactions()[0].id(), tx.id());
     let pool = block.master().pool();
     let pool = MasterPool::from_bytes(&pool.bytes())?;
     pool.check_migrations(height, std::iter::once(&tx))?;
+    let carry = (height - previous_period(height) - 1) * subsidy(height);
     assert_eq!(
         pool.deductions().collect::<Vec<_>>(),
-        vec![(previous_period(height), expected)]
+        vec![(previous_period(height), expected), (height - 1, carry)]
     );
-    assert_eq!(pool.created(), expected + subsidy(height));
+    assert_eq!(pool.created(), carry + expected + subsidy(height));
     assert_eq!(pool.fees(), fees);
     let mut wrong = tx.clone();
     if let Projection::Batch(seal) = &mut wrong.projection {
@@ -411,11 +536,39 @@ fn check_signed_batch(start: u64) -> Result<()> {
         *node.history.ledger_mut(strand) = replay.clone();
         node.connect(1, crate::relay::Direction::Outgoing)?;
         let stem = node.submit(tx.clone(), 0)?.expect("one outgoing stem");
+        let txid = tx.id();
+        use crate::node::FerryReputation;
+        let roster = replay.matched_ferry(required)?.unwrap();
+        let round = replay.ferry_round()?.unwrap().id();
+        let proposal = node.propose_ferry(round, &roster)?;
+        let mut history = FerryReputation::default();
+        history.observe(&node, &proposal, round, &roster, required, true)?;
+        history.submitted(strand, roster.directory(), height, txid);
+        history.observe_public(
+            strand,
+            &FerryReputation::shared_public(&node, &node, strand),
+        );
+        assert_eq!(history.service(&replay).published, 0);
+        assert_eq!(node.public_ferries(strand).count(), 0);
         let quiet = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
         assert_eq!(quiet.transactions().count(), 0);
         assert_eq!(quiet.coinbase().outputs().len(), 16);
         quiet.verify_payments(&replay)?;
         node.receive(1, stem.packet, 1)?;
+        assert_eq!(
+            node.public_ferries(strand).collect::<Vec<_>>(),
+            vec![(txid, commitment)]
+        );
+        let visible = FerryReputation::shared_public(&node, &node, strand);
+        assert_eq!(visible.len(), 1);
+        assert!(
+            FerryReputation::shared_public(&crate::node::Node::new(), &node, strand).is_empty()
+        );
+        history.observe_public(strand, &visible);
+        let service = history.service(&replay);
+        assert_eq!((service.published, service.settled), (BATCH_SIZE, 0));
+        assert_eq!(history.signature_limit(&service, visible.len()), 1);
+        assert!(!replay.ferry_confirmed_at(height, &txid));
         let unbound = node.assemble(test_solution(node.tips()), height * 120, miner.address())?;
         assert_eq!(unbound.master().renewal_batches(), 0);
         let selected = node.assemble(
@@ -426,9 +579,23 @@ fn check_signed_batch(start: u64) -> Result<()> {
         assert_eq!(selected.master().renewal_batches(), 1);
         assert_eq!(selected.transactions().next().unwrap().id(), tx.id());
         let before = replay.supply().remaining;
+        let earlier = replay.pool_balance(MAX_HEIGHT).unwrap();
+        let rank = replay.rank(replay.height()).unwrap() + 1;
+        let work = replay.work() + u128::from(replay.difficulty()?);
+        assert!(replay.ferry_registered(required));
         replay.append(block, &mut Work, height * 120)?;
+        assert_eq!(replay.ferry_state(required), Some(FerryState::Redeemed));
+        assert_eq!(replay.ferry_seats().count(), 0);
+        assert!(!batch.refresh(&replay));
         for window in [RETAIN, 0] {
             replay.set_slave_window(window)?;
+            let service = history.service(&replay);
+            assert_eq!(service.settled, BATCH_SIZE);
+            assert_eq!(history.signature_limit(&service, 0), 1);
+            assert_eq!(history.signature_limit(&service, 1), 2);
+            assert!(replay.ferry_confirmed_at(height, &txid));
+            assert!(!replay.ferry_confirmed_at(height, &commitment));
+            assert!(!replay.ferry_confirmed_at(height - 1, &txid));
             let coins = receiver.coins(&replay)?;
             assert_eq!(coins.len(), 1);
             assert_eq!(
@@ -443,16 +610,21 @@ fn check_signed_batch(start: u64) -> Result<()> {
         }
         assert_eq!(replay.period_anchor(), chain.anchor);
         assert_eq!(replay.rank(MAX_HEIGHT), Some(0));
-        assert_eq!(replay.rank(height), Some(1));
-        assert_eq!(replay.resolve_number(RETAIN + 1), Some(height));
+        assert_eq!(replay.rank(height), Some(rank));
+        assert_eq!(replay.resolve_number(RETAIN + rank), Some(height));
         assert_eq!(replay.supply().remaining, before + subsidy(height));
-        assert_eq!(replay.pool_balance(MAX_HEIGHT), Some(before - expected));
+        assert_eq!(replay.pool_balance(MAX_HEIGHT), Some(earlier - expected));
         assert_eq!(
             replay.pool_balance(height),
-            Some(expected + subsidy(height))
+            Some(carry + expected + subsidy(height))
         );
-        assert_eq!(replay.work(), 1);
-        // The sparse fixture deliberately supplies only the first master.
+        assert_eq!(replay.work(), work);
+        let mut rewound = replay.clone();
+        rewound.begin_branch(height - 1, height)?;
+        assert_eq!(history.service(&rewound).settled, 0);
+        assert!(!rewound.ferry_confirmed_at(height, &txid));
+        assert_eq!(rewound.ferry_seats().count(), BATCH_SIZE);
+        // Only a prefix of the retained period was supplied.
         assert!(replay.finish_branch(height).is_err());
         crate::node::maturity::tests::respend_renewal(replay, &receiver, net)?;
     }
@@ -475,12 +647,19 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
         receiver.address(),
         RENEWAL_FEE,
         WorkLevel::default(),
-        None,
     )?;
     let tx = RenewalSubmission::from_bytes(&sub.bytes())?.member;
     assert_eq!(tx.work_level().level(), 0);
     assert_eq!(tx.core.stamp.bits(), 0);
     let mut batch = RenewalBatch::new(dir.id);
+    let mut underpaid = sub.clone();
+    underpaid.member.core.fee = 1;
+    assert!(RenewalSubmission::from_bytes(&underpaid.bytes()).is_err());
+    assert_eq!(
+        batch.push(&chain, underpaid),
+        Err(Error("payment fee outside monetary bounds"))
+    );
+    assert_eq!(batch.count(), 0);
     // Claiming expansion still requires a valid stamp before admission.
     let mut weak = sub.clone();
     for nonce in 0..256 {
@@ -531,98 +710,156 @@ fn win_ticket(
 }
 
 #[test]
-fn lid_wallet_checks_real_ticket_against_its_own_node() -> Result<()> {
+fn real_randomx_ticket_binds_closure_before_mining() -> Result<()> {
     use crate::ticket::{Candidate, RandomX};
-
-    // Test the final sender in isolation with a fixed prefix digest.
-    let (chain, dir, mut people) = parents(MAX_HEIGHT - RETAIN, false)?;
-    let strand = chain.strand();
-    let mut node = crate::node::Node::new();
-    *node.history.ledger_mut(strand) = Ledger::test_parent_at_cut(
-        strand,
-        MAX_HEIGHT,
-        40_000,
-        chain
-            .outputs
-            .iter()
-            .map(|(&id, out)| (id, out.record()))
-            .collect(),
-    )?;
+    let node = crate::node::Node::new();
+    let view = node.ledger(Strand::new(0)?);
     let mut engine = RandomX::new()?;
-    #[cfg(feature = "paid-checkpoints")]
-    {
-        // Put a real master above the sparse boundary so the ticket has a
-        // retained parent. The first paid receipt can arrive after a cut.
-        let first = win_ticket(
-            Candidate::new(node.tips(), &mut OsRng),
-            node.ledger(strand),
-            &mut engine,
-        )?;
-        let block = node.assemble(first, 120, Account::generate(&mut OsRng).address())?;
-        node.accept(block, &mut engine, 120)?;
-        let fixture = Block::from_bytes(include_bytes!("../../../tests/paid/first.block"))?;
-        let root = fixture.master().attachment.as_ref().unwrap();
-        assert!(node.import_zerosync(root.as_bytes())?);
-    }
-    let view = node.ledger(strand);
-    let directory = Directory::checked(view, dir.rings)?;
-    let (spend, to) = people.pop().unwrap();
-    let pending = PendingLid::make(
-        view,
-        &directory,
-        spend,
-        to,
-        RENEWAL_FEE,
-        WorkLevel::default(),
-        [42; 32],
-    )?;
+    let statement = closing_statement(view, [42; 32], [43; 32])?;
+    let (_, commitment) = FerryWork::Close.solve(&statement)?;
     let mut candidate = Candidate::new(node.tips(), &mut OsRng);
-    let lid = RenewalLid::from_bytes(&pending.lid().bytes())?;
-    assert_eq!(lid.member.core.stamp.bits(), 0);
-    let (closing_nonce, commitment) = FerryWork::Close.solve(&lid.id())?;
     candidate.bind_renewals(vec![commitment])?;
-    #[cfg(feature = "paid-checkpoints")]
-    candidate.bind_checkpoint(&node)?;
     let solution = win_ticket(candidate, view, &mut engine)?;
-    let mut wire = solution.ticket().bytes();
-    let last_commitment_byte = wire.len() - 1;
-    wire.push(0); // native work
-    let mut weak = wire.clone();
-    invalid_closing_nonce(pending.lid()).encode(&mut weak);
-    let invalid = RenewalRequest::from_bytes(&weak)?;
+    assert_eq!(solution.ticket().renewals(), &[commitment]);
+    let block = node.assemble(solution, 120, Account::generate(&mut OsRng).address())?;
+    block
+        .master()
+        .verify(view.tip(), view.difficulty()?, &mut engine)?;
+    Ok(())
+}
+
+#[test]
+fn ferry_signatures_for_two_rosters_conflict_on_the_same_receipt() -> Result<()> {
+    let (mut chain, directory, _) = parents(RETAIN, false)?;
+    let owner = Account::generate(&mut OsRng);
+    let beneficiary = Account::generate(&mut OsRng);
+    let last = directory.rings[LANES - 1][0];
+    let id = OutputId {
+        index: last.index + 2,
+        ..last
+    };
+    let (mut output, mask) = Payment::ordinary(owner.address(), 123).seal(
+        chain.strand(),
+        DecimalScale::at_height(id.height),
+        &mut OsRng,
+    )?;
+    output.bounds = chain.outputs[&last].bounds;
+    output.binding = Some(Box::new(fail_stop::funding::Binding::normalized(123, mask)));
+    chain.outputs.insert(id, output);
+    chain.seats.insert(id, FerryState::Registered);
+
+    // One extra registered source in month one. Both independently valid
+    // rings contain the same owner's old output and differ by one decoy.
+    let mut rings = directory.rings.clone();
+    rings[LANES - 1][0] = id;
+    let first = Directory::checked(&chain, rings.clone())?;
+    rings[LANES - 2][0] = last;
+    let second = Directory::checked(&chain, rings)?;
+    assert_ne!(first.id, second.id);
+    let submit = |group: &Directory| {
+        RenewalSubmission::make(
+            &chain,
+            group,
+            chain.spend(&owner, id, Action::Ordinary, Role::Ordinary),
+            beneficiary.address(),
+            RENEWAL_FEE,
+            WorkLevel::default(),
+        )
+    };
+    let a = submit(&first)?;
+    let b = submit(&second)?;
+    assert_ne!(a.id(), b.id());
+    assert!(a.member.images().eq(b.member.images()));
+    let mut one = RenewalBatch::new(first.id);
+    let mut two = RenewalBatch::new(second.id);
+    one.push(&chain, a)?;
+    two.push(&chain, b)?;
+    let mut combined = one.effects.clone();
     assert_eq!(
-        pending.release(&invalid, &node, &mut engine).err(),
-        Some(Error("invalid renewal closing work"))
+        combined.merge(two.effects),
+        Err(Error("duplicate key image"))
     );
-    closing_nonce.encode(&mut wire);
-    assert_eq!(
-        wire.len(),
-        if cfg!(feature = "paid-checkpoints") {
-            397
-        } else {
-            357
+    Ok(())
+}
+
+#[test]
+fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
+    use crate::network::Network;
+    use crate::node::Node;
+    use crate::wallet::{FerryCandidate, FerryReadiness, READINESS_TTL_MS};
+    let (parent, _, people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let view = paid_parent(&parent, &people)?;
+    let mut network = Network::default();
+    let strand = view.strand();
+    let partition = view.ferry_round()?.unwrap().id();
+    for peer in 0..=3 {
+        let mut node = Node::new();
+        *node.history.ledger_mut(strand) = view.clone();
+        network.add(peer, node)?;
+        if peer != 0 {
+            network.connect(0, peer)?;
         }
-    );
-    let request = RenewalRequest::from_bytes(&wire)?;
-    let reply = pending.release(&request, &node, &mut engine)?;
-    assert_eq!(reply.bytes().len(), 124);
-    #[cfg(feature = "paid-checkpoints")]
-    {
-        // Same validated chain, no local copy of the pending receipt.
-        assert_ne!(solution.ticket().checkpoint, [0; 32]);
-        let wallet_node = crate::node::Node::with_history(node.history.clone());
-        assert!(wallet_node.zerosync().is_none());
-        let again = pending.release(&request, &wallet_node, &mut engine)?;
-        assert_eq!(again.bytes(), reply.bytes());
     }
-    // A different commitment must still fail before releasing any share.
-    wire[last_commitment_byte] ^= 1;
-    let wrong = RenewalRequest::from_bytes(&wire)?;
+    let seat = people[63].0.id;
+    let discover = |net: &Network| -> Result<FerryCandidate> {
+        let mut candidates = FerryCandidate::discover(net, 0, strand, seat)?;
+        assert_eq!(candidates.len(), 1);
+        Ok(candidates.remove(0))
+    };
+    let signals = people
+        .iter()
+        .map(|(spend, _)| FerryReadiness::for_spend(&view, spend, partition, 0))
+        .collect::<Result<Vec<_>>>()?;
+    let empty = discover(&network)?;
+    assert_eq!((empty.ready(), empty.observers()), (0, 0));
+    // Reports split between two miners do not constitute a ready collector.
+    for (i, signal) in signals[..63].iter().enumerate() {
+        let miner = 1 + (i % 2) as u64;
+        assert_eq!(network.signal_ferry(0, Some(miner), signal)?, vec![miner]);
+    }
+    let split = discover(&network)?;
     assert_eq!(
-        pending.release(&wrong, &node, &mut engine).err(),
-        Some(Error("wrong renewal commitment"))
+        (split.unique_ready(), split.ready(), split.observers()),
+        (63, 32, 2)
     );
-    let other = crate::node::Node::new();
-    assert!(pending.release(&request, &other, &mut engine).is_err());
+    assert!(!split.missing_only_me());
+    // Each miner receives the same authenticated seat. Duplicates count once.
+    for signal in &signals[..63] {
+        assert_eq!(network.signal_ferry(0, None, signal)?.len(), 4);
+    }
+    network.signal_ferry(0, None, &signals[0])?;
+    let almost = discover(&network)?;
+    assert_eq!(
+        (almost.ready(), almost.unique_ready(), almost.observers()),
+        (63, 63, 4)
+    );
+    assert!(almost.missing_only_me());
+    let other = FerryCandidate::discover(&network, 0, strand, people[0].0.id)?;
+    assert_eq!(other[0].other_ready(), 62);
+    assert!(!other[0].missing_only_me());
+    network.signal_ferry(0, None, &signals[63])?;
+    // A wallet can narrow the recipients without changing the registered seat.
+    network.signal_ferry(0, Some(2), &signals[63])?;
+    let full = discover(&network)?;
+    assert_eq!((full.ready(), full.best_collector()), (64, Some(2)));
+    assert_eq!(full.ready_at(1), 63);
+    assert!(!full.missing_only_me());
+    assert_eq!(network.node(2)?.public_ferries(strand).count(), 0);
+    network.disconnect(0, 2)?;
+    assert_eq!(discover(&network)?.ready(), 63);
+    network.connect(0, 2)?;
+    assert_eq!(discover(&network)?.ready_at(2), 0);
+    network.withdraw_ferry(0, strand, partition, people[1].0.id);
+    assert_eq!(discover(&network)?.ready(), 62);
+    network.tick(READINESS_TTL_MS / 2)?;
+    let refresh = FerryReadiness::for_spend(&view, &people[0].0, partition, network.elapsed_ms())?;
+    network.signal_ferry(0, None, &refresh)?;
+    // Replayed old signals cannot supersede the newer one.
+    assert!(network.signal_ferry(0, None, &signals[0])?.is_empty());
+    network.tick(READINESS_TTL_MS / 2)?;
+    assert_eq!(discover(&network)?.ready(), 1);
+    network.tick(READINESS_TTL_MS / 2)?;
+    assert_eq!(discover(&network)?.ready(), 0);
+    assert!(network.signal_ferry(0, None, &signals[0]).is_err());
     Ok(())
 }

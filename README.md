@@ -53,8 +53,9 @@ Can a blockchain run forever if it keeps throwing away half its history?
 > [!WARNING]
 > **Experimental and unaudited.** The Rust console runs an isolated
 > network in one process, with no network sockets. Use disposable data.
-> Start a fresh chain for the new ferry work rules and paid checkpoints.
+> Start a fresh chain for paid ferry registrations and paid checkpoints.
 > Older renewal batches and local validation pins are incompatible.
+> In particular, a ferry with any one-atom renewal bid now fails validation.
 
 <a name="build-and-run"></a>
 ## 🛠️ Build and run
@@ -186,9 +187,10 @@ also varies with the amount bounds of the ring members.
 priority among eligible payments.** Alice signs her total fee and work
 stamp together. She pays once, when the payment lands in a block.
 
-- **Fee.** The wallet default and consensus minimum are one atom per
-  signed payment. An empty relay queue asks for one atom per started
-  16 KiB. A busy queue can ask for more.
+- **Fee.** The wallet bids the consensus minimum by default. Ordinary
+  payments cost one atom, as does each seat registration. Ferry settlement
+  costs two atoms per passenger. An empty relay queue asks for one atom
+  per started 16 KiB. A busy queue can ask for more.
 - **Work.** `work alice 2` selects level 2 for new payments. Reopening
   the wallet resets the setting to 0. Existing signatures keep their level.
 - **Quote.** `relay 2 16384` asks about a 16,384-byte payment on strand 2.
@@ -271,9 +273,10 @@ dependent masters on other strands make ten. All 16 ring members must
 qualify.
 
 **Confirmations carry over into the next horizon.** A payment with two
-local confirmations and eight dependent side confirmations can enter a
-renewal batch immediately. The new output starts its own count at one
-when the batch confirms. It needs nine more before you can spend it.
+local confirmations and eight dependent side confirmations is mature.
+A renewal still needs a paid registration in a previous master of the
+new horizon. The new output starts its own count at one when the batch
+confirms. It needs nine more before you can spend it.
 Use `sides STRAND HEIGHT` to preview [maturity](src/node/MATURITY.md).
 
 <a name="zerosync-across-eight-strands"></a>
@@ -290,6 +293,7 @@ history named by the mining ticket.
 | RandomX | Which strand a ticket can extend and which validated branch wins [fork choice](src/node/choice.rs) |
 | SHA-256d | How much cumulative work a checkpoint adds to the history used for [bootstrap](zerosync/PAID.md#fresh-node-bootstrap) |
 | Sender stamp | How far into an expanded queue or block a payment can fit |
+| Ferry registration work | Whether an old output has the 12-bit proof required alongside its paid registration |
 | Ferry closing proof | Whether a miner has completed the extra work for a specific group of 64 renewals on this parent |
 
 ### Where does the receipt live?
@@ -454,7 +458,8 @@ removes transactions [signed for B](src/transaction.rs) from its
 | What missed the last block of B? | What happens when C starts? |
 |---|---|
 | ♻️ **Renewal batch** spending outputs from A | All 64 unspent outputs expire. The batch cannot be retried. |
-| 📨 **Ordinary payment** spending outputs from B | The recipient gets nothing. The sender keeps the unspent B outputs and can sign a fresh renewal in C. |
+| 🎟️ **Seat registration** for an output from A | The registration expires. If the registration already confirmed, the fee stays paid. |
+| 📨 **Ordinary payment** spending outputs from B | The recipient gets nothing. The sender keeps the unspent B outputs and can register them for renewal in C. |
 
 ### Renewing a balance
 
@@ -472,78 +477,102 @@ her original 1.0000 XAD. She can renew to herself or pay Bob directly.
 
 #### ⛴️ Join a temporary ferry
 
-The ferry is a renewal batch for **64 old outputs**. A wallet can fill
-more than one seat. Owners volunteer four outputs from each of the 16
-old months, all on the same strand and in the same output category.
-The wallets check the roster against their own ledgers.
+Run `coins alice 2` to find an old receipt and its deadline. Then run
+`renew alice 2 HEIGHT INDEX` to renew it to Alice. To pay Bob instead
+and bid five atoms on settlement, use `renew alice 2 HEIGHT INDEX bob fee 5`.
+An offline address also works. Keep Alice’s wallet open until a ferry closes.
+The console simulates coordination on the isolated network.
 
-| Step | What happens |
+| Stage | What the wallet does |
 |---|---|
-| 🎟️ Reserve | Run `ferry join alice 0 2 HEIGHT INDEX` for node 0, strand 2. Alice's wallet solves a 12-bit puzzle to reserve a seat. Keep it open. |
-| 🔄 Fill | Check `ferry status`. Before signing, someone else with a compatible receipt can fill a vacated seat. |
-| 🔏 Sign | Each wallet masks its contribution and signs its payment. The last wallet, called the **lid**, also signs the order of the first 63. |
-| ⛏️ Close | The mining node solves a **23-bit** puzzle over the signed lid, then includes the result in its mining ticket. The first 63 wallets can disconnect. |
-| 🎫 Mine | The lid stays online. It checks the closing proof and winning RandomX ticket before releasing the last share. The coordinator submits the batch for relay. |
+| 🎟️ Register | Reuse a confirmed seat, or prove control of the old output, solve 12 bits of work and pay for a seat from current funds. |
+| 🧾 Match | Every four masters, snapshot the confirmed seats. Use the following master’s hash to compute up to three distinct matches per seat. The wallet checks signed readiness for each list of four outputs from each of 16 months. |
+| ⛴️ Board | Check the coordinator’s signed list of 64 seats. Try complete groups first. With one passenger missing, wallets can send advance signatures to proven coordinators. Only complete batches enter relay. |
+| ⛏️ Close and mine | The collector solves a 23-bit puzzle for the current parent and relays the complete batch. A miner binds its commitment into a RandomX ticket before searching for a winning nonce. |
 
-**At level 0, each wallet solves just the reservation puzzle**, averaging
-4,096 hashes per seat, including the lid. Levels 1–10 add optional payment
-work for expansion. The miner's separate closing proof averages 8,388,608
-hashes per ferry. Both puzzles use SHAKE256 and leave RandomX difficulty
-and fees unchanged.
+**Start early.** The last registration must confirm three masters before
+the cutoff to qualify for the last match. Even then, a missing passenger,
+a quiet month or a missed block can prevent settlement. Check `ferry status`
+and `ferry score alice`. Run `ferry leave alice 2 HEIGHT INDEX` to stop
+future signing. Earlier signatures cannot be withdrawn. The queue, scores
+and signing limits disappear on exit.
 
-Use `ferry lid carol 0 2 HEIGHT INDEX` to volunteer for the closing role.
-Both commands accept a recipient and fee. To send Bob the renewed balance
-less five atoms, run `ferry join alice 0 2 HEIGHT INDEX bob fee 5`.
-The usual one-atom minimum applies. These commands run in the isolated
-console with open wallets. Reservations expire after five minutes of
-simulated time. To cancel before signing, run `ferry leave alice 2 HEIGHT INDEX`.
+**Find a ferry that needs your seat.** After registration, run
+`ferry ready alice 2 HEIGHT INDEX` to see which rosters the wallet can
+build, how many seats have signalled at one collector, and how many
+masters remain. If the other 63 seats are ready together, the wallet
+identifies your output as the missing seat. Use `renew` to board it.
+If you already ran `renew`, the wallet is doing this automatically.
 
-**Privacy and availability.** A reservation identifies an old output to
-the coordinator. It carries no amount or destination. The batch total
-becomes public. The coordinator can stall, and a month with too few
-eligible volunteers can still prevent completion. [Ferry rules, timeouts
-and local reputation](src/transaction/RENEWALS.md#temporary-ferries).
+Each open, queued wallet sends short-lived, signed readiness notices for
+compatible rosters to its node and connected collectors. A notice proves
+control of a seat and reveals interest in that roster. It cannot spend
+funds. Multiple miners can report the same seats. The wallet counts them
+once and distinguishes a split group from one ready at the same collector.
+Even 64/64 still requires payment signatures, closure and confirmation.
+Run the same command after signing to follow the batch on the current branch.
 
-**Missed a block within the same period?** The collector can keep the
-first 63 submissions in order if they remain eligible. The lid signs
-again for the new parent and the miner repeats the closing work. Once
-the period ends, none of those submissions carry over.
+**Narrow the choices.** Run `ferry choices 2 HEIGHT INDEX` to see which
+lists fit the current passengers. Add `with H I` to `renew` to require
+another specific confirmed output. For a queued, registered seat, use
+`ferry prefer alice 2 HEIGHT INDEX H I` to set the requirement or omit
+`H I` to clear it. These signals stay off-chain. They can reveal relationships
+to the coordinator and may leave no compatible match.
+
+**Check the collector.** Run `ferry pool 2` to compare public ferry IDs
+with connected nodes. One complete ferry can start on an empty network.
+A coordinator must currently carry a public ferry also visible to Alice’s
+node and have a history of public settlements to get additional signatures.
+The wallet signs at most three different lists per output in a session
+under the [local limits](src/transaction/RENEWALS.md#local-coordinator-history).
+Overlapping lists can expose more information about individual amounts.
+
+**Two fees apply.** The wallet uses these minimums unless you bid more.
+
+| When the fee is paid | Minimum | Who receives it |
+|---|---:|---|
+| Registration confirms | 1 atom per seat from current funds | The miner who includes the registration, even if the ferry never settles |
+| The complete ferry confirms | 2 atoms per passenger from the old receipt | The miner who includes the ferry, earning at least 128 atoms for 64 passengers |
+
+Failed matches cost no extra fee. If Alice has only old receipts,
+`renew alice 2 HEIGHT INDEX payer carol registration-fee 3` uses Carol’s
+current funds to pay three atoms for registration. Alice’s receipt must
+cover the settlement fee and leave at least one atom after conversion.
+Registration publishes the old output reference. A miner can collect
+its own registration fees.
+
+To register several seats together, use `ferry register alice 2 H1 I1 H2 I2`.
+After confirmation, use `renew` for each output or pin a coordinator
+with `ferry join alice 0 2 HEIGHT INDEX`. If a block misses an automatic
+ferry, the collector can reuse eligible submissions. The next `merge prepare`
+repeats closing work for the new parent. Allow private relay to finish
+and prepare again if the batch was still private.
 
 <details>
-<summary>♻️ Manual alternative using groups chosen by output rank</summary>
-
-In this example the collector and miner share a node. Use one destination
-per payment. The lid sender must keep the last share private and never
-submit an ordinary share for that source.
+<summary>♻️ Manual proposals and independent submissions</summary>
 
 | Who | Console command | Action |
 |---|---|---|
-| Alice | `coins alice 2` | Find a batch candidate, its height, index and deadline. |
-| Alice | `renew-share alice 2 HEIGHT INDEX` | Sign a renewal to herself at the default fee. |
-| Alice | `renew-share alice 2 HEIGHT INDEX ADDRESS_HEX fee 5` | Alternatively, sign a payment to Bob. An open wallet name works too. |
-| Collector | `renew-add HEX` | Check a signed submission and display its directory ID and count. |
-| Collector | `renew-prefix 2 DIRECTORY` | After 63 submissions, give this digest to the last sender. |
-| Last sender | `renew-lid carol 2 HEIGHT INDEX PREFIX [TO] [fee FEE]` | Sign the lid for the current parent. Keep the member ID and send the lid hex. |
-| Collector | `renew-close HEX` | Check the lid and solve the 23-bit closing proof. |
-| Miner | `merge prepare SEED_HEX`, `merge load DIFF_HEX BLOCK HASHING`, `merge try NAME NONCE` | Include closed groups in the ticket. A win for a local group pauses assembly. |
-| Miner | `renew-request 2 DIRECTORY` | Give the winning ticket and closing nonce to the last sender. |
-| Last sender | `renew-release carol MEMBER REQUEST` | Verify work locally and send back the masked reply. |
-| Collector | `renew-reply 2 DIRECTORY HEX` | Check the last share against the signed lid. |
-| Collector | `renew-submit 2 DIRECTORY` | Verify and relay the opened batch. |
-| Miner | `merge finish NAME` | Assemble the held win with eligible public payments. |
-| Collector | `renew-drop 2 DIRECTORY` | Discard a group locally. |
+| Miner | `ferry seats 2` | Find eligible confirmed seats by month and group. |
+| Miner | `ferry propose 2 HEIGHT INDEX [CHOICE]` | Send the signed list for this choice off-chain. |
+| Owner | `ferry review alice 0 2 HEIGHT INDEX HEX` | Authenticate node 0’s proposal, check the assignment and record the result. |
+| Owner | `renew-share alice 2 HEIGHT INDEX [TO] [fee FEE]` | Verify the current assignment and return one signed submission. An optional `roster HEX` before the recipient accepts the raw list from `ferry roster`. |
+| Collector | `renew-add HEX` | Verify each submission and display the directory ID and count. |
+| Collector | `renew-close 2 DIRECTORY` | Solve the closing proof after 64 submissions. |
+| Collector | `renew-submit 2 DIRECTORY` | Verify and relay the complete batch. |
+| Miner | `merge prepare SEED_HEX`, `merge load DIFF_HEX BLOCK HASHING`, `merge try NAME NONCE` | Prepare after public relay. A win assembles the eligible payments immediately. |
 
-Let a private relay stem become public before `merge finish`. If the
-next block misses the group, the lid and reply expire. To retry within
-the same period, use the new lid with `renew-close` and prepare fresh
-work. Use `renew-forget carol MEMBER` to discard an old pending lid.
+After a missed manual batch, repeat `renew-close` and `renew-submit`
+on the new parent. `renew-drop 2 DIRECTORY` discards local batch state.
+It cannot revoke a signature already sent.
 
 </details>
 
-The block reveals the gross total, fees and spent set. Anyone who knows
-63 amounts can deduce the last one. Public rewards or a collector who
-controls the lid can reveal the total early. A miner can learn the total
-and still withhold the block. [Renewal rules and privacy limits](src/transaction/RENEWALS.md)
+**Privacy and availability.** A collector with all shares learns the gross
+total before mining. Anyone knowing 63 amounts can deduce the last one.
+Registration prices seats. It cannot prove independent ownership or force
+a collector to publish. A missing signer or undersupplied month can stall
+a ferry. See [renewal rules and privacy limits](src/transaction/RENEWALS.md).
 
 ### Checking live supply after a cut
 

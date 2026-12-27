@@ -393,7 +393,11 @@ fn a_migration_can_require_more_than_one_old_source() {
 
 #[test]
 fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
-    use crate::{RING_SIZE, protocol::RETAIN, transaction::BATCH_SIZE};
+    use crate::{
+        RING_SIZE,
+        protocol::RETAIN,
+        transaction::{BATCH_SIZE, MIN_BATCH_FEE},
+    };
     let mut trail = Trail::default();
     let mut rows = Vec::new();
     for lane in 0..BATCH_SIZE / RING_SIZE {
@@ -406,7 +410,7 @@ fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
         rows.extend(std::iter::repeat_n(ring, RING_SIZE));
     }
     let transfer = Transfer {
-        fee: BATCH_SIZE as u64,
+        fee: MIN_BATCH_FEE,
         moved: 100 * BATCH_SIZE as u64,
         outputs: BATCH_SIZE as u8,
         rows,
@@ -419,6 +423,9 @@ fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
     };
     check(&transfer)?;
     let mut invalid = Transfer::from_bytes(&transfer.bytes())?;
+    invalid.fee -= 1;
+    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
+    invalid.fee += 1;
     invalid.moved += 1;
     assert!(check(&invalid).is_err());
     invalid.moved -= 1;

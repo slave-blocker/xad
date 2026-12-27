@@ -1,18 +1,33 @@
-//! Only a complete batch may debit the older pool. Tags 1–3 are retired.
+//! Only a complete batch may debit the older pool. Tags 1–3 and the old lid batch tag 5 are retired.
 use super::*;
 
 #[derive(Clone)]
 pub(super) enum Projection {
     Current,
+    Registration(Vec<FerryReservation>),
     Member(Hash),
     Batch(Box<renewal::Seal>),
 }
 
 impl Projection {
+    pub(super) fn check_fee(&self, fee: u64) -> Result<()> {
+        match self {
+            Self::Current => check_payment_fee(fee, 1),
+            Self::Registration(seats) => check_payment_fee(fee, seats.len()),
+            Self::Member(_) => check_fee_bounds(fee, RENEWAL_FEE),
+            Self::Batch(seal) => seal.check_fees(fee),
+        }
+    }
+
     pub(super) fn check_counts(&self, inputs: usize, outputs: usize) -> Result<()> {
         let valid = match self {
             Self::Current => {
                 (1..=PAYMENT_LIMIT).contains(&inputs) && (1..=PAYMENT_LIMIT).contains(&outputs)
+            }
+            Self::Registration(seats) => {
+                (1..=BATCH_SIZE).contains(&seats.len())
+                    && (1..=PAYMENT_LIMIT).contains(&inputs)
+                    && (1..=PAYMENT_LIMIT).contains(&outputs)
             }
             Self::Member(_) => inputs == 1 && outputs == 1,
             Self::Batch(_) => inputs == BATCH_SIZE && outputs == BATCH_SIZE,
@@ -29,8 +44,12 @@ impl Encode for Projection {
                 out.push(4);
                 directory.encode(out);
             }
+            Self::Registration(seats) => {
+                out.push(6);
+                crate::codec::put_list(seats, out);
+            }
             Self::Batch(seal) => {
-                out.push(5);
+                out.push(7);
                 seal.encode(out);
             }
         }
@@ -42,7 +61,8 @@ impl Decode for Projection {
         match u8::decode(input)? {
             0 => Ok(Self::Current),
             4 => Ok(Self::Member(input.array()?)),
-            5 => Ok(Self::Batch(Box::new(renewal::Seal::decode(input)?))),
+            6 => Ok(Self::Registration(input.list(BATCH_SIZE)?)),
+            7 => Ok(Self::Batch(Box::new(renewal::Seal::decode(input)?))),
             _ => Err(Error("invalid expiry proof tag")),
         }
     }
@@ -72,7 +92,7 @@ impl Core {
 impl Transaction {
     pub fn migration(&self) -> u64 {
         match self.projection {
-            Projection::Current | Projection::Member(_) => 0,
+            Projection::Current | Projection::Registration(_) | Projection::Member(_) => 0,
             Projection::Batch(ref seal) => seal.moved,
         }
     }

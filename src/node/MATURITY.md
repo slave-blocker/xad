@@ -46,8 +46,9 @@ All 16 input ring members follow the same eligibility check. This covers
 payments made from renewal receipts, change and swap settlements. Only
 the first 60 heights after genesis prohibit payments during bootstrap.
 Prior-period sources are eligible only for renewal. For example, a payment
-from the final master can enter the first batch of the next period with
-nine dependent side confirmations. All four rings must qualify. The
+from the final master reaches maturity with nine dependent side
+confirmations. Registration also requires a current-period fee payment.
+Only a later master can redeem that seat. All four rings must qualify. The
 new receipts start their own counts in the batch's master. Swap deadlines
 and expiry remain unchanged.
 

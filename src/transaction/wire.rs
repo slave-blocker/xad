@@ -135,8 +135,8 @@ impl Decode for Transaction {
         let anchor = input.array()?;
         let count = usize::from(u8::decode(input)?);
         let batch = count == BATCH_SIZE;
-        let signed = if batch { BATCH_SIZE } else { 1 };
-        check_payment_fee(fee, signed)?;
+        // The exact payment type and individual bids follow the proofs.
+        check_fee_bounds(fee, if batch { MIN_BATCH_FEE } else { PAYMENT_FEE })?;
         require(!batch || stamp.bits() == 0, "unexpected aggregate work")?;
         require(
             batch || (1..=MAX_INPUTS).contains(&count),
@@ -174,9 +174,7 @@ impl Decode for Transaction {
             .collect::<Result<_>>()?;
         let projection = Projection::decode(input)?;
         projection.check_counts(inputs.len(), outputs.len())?;
-        if let Projection::Batch(seal) = &projection {
-            seal.check_fees(fee)?;
-        }
+        projection.check_fee(fee)?;
         let mut auth = Vec::with_capacity(inputs.len());
         for item in &inputs {
             let clsag = Signature::decode(input)?;

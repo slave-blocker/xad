@@ -1,6 +1,12 @@
 //! A wallet has one set of private keys, but separate balances, inputs,
 //! change and settlement transactions for each of the eight strands.
+mod ferries;
+pub use ferries::FerryCandidate;
 mod funding;
+mod readiness;
+pub use readiness::{FerryReadiness, READINESS_TTL_MS};
+mod renewal;
+pub use renewal::RenewalPlan;
 mod scan;
 pub use scan::{SaleBound, ScanReport, ScanWarning, sale_bound};
 pub mod swap;
@@ -407,6 +413,8 @@ mod tests {
         assert!(!ready.coin(old_coin, 0).unwrap().renewable);
         assert_eq!(ready.current, Some(RETAIN));
         assert!(!ready.coin(old_coin, 1).unwrap().renewable);
+        assert!(!ready.coin(old_coin, 2).unwrap().renewable);
+        assert!(ready.coin(old_coin, 3).unwrap().renewable);
     }
 
     #[test]

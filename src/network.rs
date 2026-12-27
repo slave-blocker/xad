@@ -1,6 +1,7 @@
 //! An isolated development network. Peers have separate state and exchange
 //! canonical wire bytes. There are no public network endpoints or background
 //! workers. The caller drives the monotonic relay clock and synchronization.
+mod ferries;
 mod templates;
 #[cfg(feature = "zerosync")]
 mod zerosync;
@@ -22,6 +23,7 @@ pub struct Network {
     nodes: BTreeMap<Peer, Node>,
     links: BTreeMap<(Peer, Peer), u64>,
     clock: u64,
+    readiness: ferries::Inboxes,
     #[cfg(feature = "zerosync")]
     deliveries: BTreeMap<(Peer, Peer), zerosync::Deliveries>,
 }
@@ -85,6 +87,7 @@ impl Network {
         }
         self.node_mut(a)?.disconnect(b);
         self.node_mut(b)?.disconnect(a);
+        self.prune_ferry_signals();
         Ok(())
     }
 
@@ -220,6 +223,7 @@ impl Network {
         if self.clock != target || elapsed_ms == 0 {
             self.advance_relay(target);
         }
+        self.prune_ferry_signals();
         Ok(())
     }
 

@@ -3,6 +3,9 @@
 mod admission;
 pub use admission::RelayQuote;
 pub(crate) mod choice;
+mod ferries;
+pub use ferries::{FerryProposal, FerryReputation, FerryService};
+mod ferry_evidence;
 mod funding;
 mod history;
 pub(crate) mod maturity;

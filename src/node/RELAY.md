@@ -9,12 +9,12 @@ An estimate does not reserve space, contact peers or change a signed bid.
 |---|---:|---:|
 | `relay 2 15000` | 1 atom | 1 atom for a payment |
 | `relay 2 16385` | 2 atoms | 2 atoms for a payment |
-| `relay 2 409804 2` | 26 atoms | 64 atoms for a 64-member renewal batch |
+| `relay 2 409804 2` | 26 atoms | 128 atoms for a 64-member renewal batch |
 
 One atom is 0.0001 XAD. The relay floor is one atom for every started
 16 KiB. A completed renewal batch competes as one transaction using its
 full encoded length, the sum of its signed bids and the **lowest** member
-work level. Each member still pays at least one atom. The estimate checks
+work level. Each member still pays at least two atoms. The estimate checks
 size and price only. The node checks the actual payment type, weight,
 signed work, proofs and spend conflicts before admission.
 

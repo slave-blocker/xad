@@ -2,12 +2,13 @@ use super::*;
 use crate::codec::{Decode, Encode, Reader};
 use crate::ledger::PoolLedger;
 use crate::protocol::{LOOP_START, REWARD_AGE, SPEND_AGE, TAIL_SUBSIDY};
+use crate::transaction::{BATCH_SIZE, MIN_BATCH_FEE as BATCH_FEES};
 
 const INITIAL: u64 = RETAIN * INITIAL_SUBSIDY;
 // These fixtures omit checkpoint rewards. The reserve also budgets for
 // potential future prover issuance on the paid network.
 const MINER_TAIL: u64 = RETAIN * TAIL_SUBSIDY;
-const EARLY: u64 = 128;
+const EARLY: u64 = BATCH_FEES + BATCH_SIZE as u64;
 
 // Generate public integer statements only. No private amounts or claims
 // about the existence of wallet transactions for these extremes are needed.

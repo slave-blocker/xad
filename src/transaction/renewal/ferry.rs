@@ -145,7 +145,9 @@ impl FerryRoster {
         let rings = (0..LANES)
             .map(|lane| std::array::from_fn(|month| seats[month * LANES + lane].output))
             .collect();
-        Directory::checked(view, rings)
+        let directory = Directory::checked(view, rings)?;
+        directory.check_registered(view)?;
+        Ok(directory)
     }
 
     fn check_order(seats: &[FerrySeat]) -> Result<()> {
@@ -215,6 +217,8 @@ mod tests {
             .outputs
             .insert(replacement, other.outputs[&old].clone());
         seats[0] = FerrySeat::new(&chain, replacement)?;
+        assert!(FerryRoster::assemble_with(&chain, seats.clone()).is_err());
+        chain.seats.insert(replacement, FerryState::Registered);
         let roster = FerryRoster::assemble_with(&chain, seats.clone())?;
         assert_ne!(roster.directory(), fixed.id);
         seats.reverse();

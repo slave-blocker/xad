@@ -112,13 +112,18 @@ payments, including their expiry period.
 
 The first opening at height 345,600 includes all initial miner subsidies
 through that height and any prover payments. Later openings are capped
-at `L` and must cover at least the preceding period’s miner subsidies. A quiet period can have zero imports, since
-its coinbases supply all 16 outputs. At offset `t` with minimum local
-ages `p` for payments and `r` for rewards, if `t ≤ min(p, r)` then only
-complete [batches](../transaction/renewal.rs) can pay fees. Each batch
-pays 64 independently signed fees of at least one atom each. Its gross
-transfer must exceed their sum. The public verifier releases payment and
-reward holds separately, once per newly eligible height.
+at `L` and must cover at least the preceding period’s miner subsidies.
+A quiet period can have zero imports, since its coinbases supply all 16
+outputs. At offset `t` with minimum local
+ages `p` for payments and `r` for rewards, if `t ≤ min(p, r)` then
+the integer pool model admits fees only from complete
+[batches](../transaction/renewal.rs). Full validation further requires
+earlier paid registrations funded from current-period receipts. A new
+period starts with zero such registrations. Each batch pays at least
+128 atoms. Full validation checks that each of its 64 signed fees is at
+least two atoms. Its gross transfer must exceed their sum. The public
+verifier releases payment and reward holds separately, once per newly
+eligible height.
 Use `PoolLedger::apply_amounts_with_ages`
 to replay both ages.
 [Confirmation counting](../node/MATURITY.md) separately checks that the
@@ -203,6 +208,6 @@ using a simulated ticket digest, then spends a matured reward at block 61.
 
 The [fork tests](../node/choice.rs) compare short signed branches and
 exercise rejection of a peer with a missing parent. The [renewal tests](../transaction/RENEWALS.md)
-check the first signed block after the internal coordinate wraps, using
-a synthetic opening. These tests do not simulate a full network of eight
+check paid seat registration and settlement after the internal coordinate
+wraps, using a synthetic opening. These tests do not simulate a full network of eight
 strands mining through multiple cuts.

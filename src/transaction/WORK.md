@@ -7,10 +7,11 @@ either requires a fresh signature. The recipient can be offline. A valid
 stamp proves a qualifying result was signed, without identifying which
 computer performed the search.
 
-The sender bids a total fee in atoms. The consensus minimum and wallet
-default are one atom (0.0001 XAD). The [local relay minimum](../node/RELAY.md)
-can be higher. Swap funding, claims and refunds each carry a bid.
-A [renewal batch](RENEWALS.md) combines the 64 signed member fees. All
+The sender bids a total fee in atoms. The wallet defaults to the consensus
+minimum of one atom (0.0001 XAD) per ordinary payment or registered seat.
+Swap funding, claims and refunds each carry a bid. A [renewal batch](RENEWALS.md)
+combines 64 signed bids of at least two atoms each, for a minimum of
+128 atoms. The [local relay minimum](../node/RELAY.md) can be higher. All
 bids are public, so an unusual fee can make a payment easier to recognize.
 The miner receives the scheduled subsidy plus the verified fees. Expansion
 does not reduce the subsidy or change the RandomX ticket.
@@ -48,7 +49,7 @@ They can independently enforce work, fee bounds and balance.
 Use `work alice` to see the current setting or `work alice 3` to select
 level 3 for new transactions. Levels run from 0 to 10. Opening a wallet
 resets it to 0. Existing signed payments keep their level, including
-prepared swap transactions. The [renewal lid sender](RENEWALS.md#ticket-and-opening) also answers a winning ticket.
+prepared swap transactions and signed renewal submissions.
 
 | Level | Expected trials | Multiple of 4,096 trials | Ceiling at a 300,000-byte baseline |
 |---:|---:|---:|---:|
@@ -75,9 +76,9 @@ expansion.
 
 | Who | Target in leading zero bits | What the proof covers |
 |---|---:|---|
-| Wallet reserving a seat | 12 | Round, old output, receipt and role. Checked off-chain. |
-| Sender choosing level 1–10 | 12 + level | Its own payment, fee, share commitment and directory or lid statement. |
-| Mining node closing the ferry | 23 | The signed lid ID, including the first 63 payments in order, parent and next RandomX difficulty. |
+| Wallet reserving a seat | 12 | Old output and receipt bound to their strand, category, sealed period and scale. Checked on-chain. |
+| Sender choosing level 1–10 | 12 + level | The payment, fee and projection, including any registrations or signed renewal share digest and directory. |
+| Mining node closing the ferry | 23 | All 64 signed payment IDs in order, the directory, parent and next RandomX difficulty. |
 
 The mining node searches once per closed batch on that parent, before
 ticket mining. The fixed target costs 8,388,608 expected hashes. The
@@ -135,11 +136,11 @@ stamp. Its seal carries
 in member order, followed by a little-endian u32 closing nonce and a
 32-byte commitment. Verification checks the sum against the header fee and
 reconstructs every signed member with its own fee and stamp. Bids from
-1 through 127 atoms occupy one byte each, adding 64 bytes to a batch
-if every bid is in that range. The collector hashes the first 63 signed
-IDs in order starting at the directory digest. The last sender signs
-the [lid statement](RENEWALS.md#closing-a-batch) covering that prefix,
-parent and next difficulty. The ticket commits to the resulting group.
+2 through 127 atoms occupy one byte each, adding 64 bytes to a batch
+if every bid is in that range. The collector hashes all 64 signed
+IDs in order starting at the directory digest. The [closing proof](RENEWALS.md#closing-a-batch)
+covers this chain, the directory, parent and next difficulty. The ticket
+commits to the result. A new parent requires new closing work.
 
 Use [XAD's hash function](../crypto/mod.rs), which takes 32 output bytes
 from SHAKE256 after the raw prefix `XAD/dev/1` and the domain and fields,
@@ -155,12 +156,13 @@ All nonzero payment levels require at least
 `12 + level` leading zero bits, starting with the most significant bit
 of the first digest byte. The statement includes the
 strand, period anchor, inputs, outputs, embedded proofs and the current
-payment tag, renewal directory or lid statement. A detached proof or masked share is
+payment tag, registration list or renewal directory. A detached proof or masked share is
 bound by its digest. The CLSAG message uses the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
-Current-period transactions retain projection tag 0. Renewal members and
-batches use tags 4 and 5. The old tags 2 and 3 are rejected. Start
+Ordinary payments retain tag 0. Independent members use tag 4.
+Paid registrations and completed ferries use tags 6 and 7 respectively.
+Tags 1–3 and 5 are rejected. Start
 with a fresh development chain. Locally pruned records rely on pins
 created after full validation. Only full bodies permit independent
 verification. This mechanism prices block admission in expected work.

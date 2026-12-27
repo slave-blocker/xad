@@ -307,7 +307,7 @@ impl Ledger {
     }
 
     pub fn replay_anchor(&self) -> Hash {
-        match &self.retained {
+        match self.boundary() {
             Some(boundary) => boundary.seal(),
             None => Self::genesis(self.strand),
         }
@@ -380,15 +380,20 @@ impl Ledger {
             .back()
             .map_or_else(|| self.replay_anchor(), |e| e.id);
         self.history = self
-            .retained
-            .as_ref()
+            .boundary()
             .map_or_else(Default::default, |b| b.history.clone());
         self.pools = self
-            .retained
-            .as_ref()
+            .boundary()
             .map_or_else(Default::default, |b| b.pools.clone());
+        self.ferry_round.take();
+        self.seats.clear();
         self.trail = super::trail::Trail::default();
         for entry in &self.entries {
+            if entry.block.master().height().is_multiple_of(RETAIN) {
+                self.seats.clear();
+            } else {
+                self.seats.extend(entry.block.ferry_changes());
+            }
             self.history.record(entry.sample);
             let trail = self.trail.prepare(&entry.block, &self.pools)?;
             self.pools.apply(&entry.block)?;

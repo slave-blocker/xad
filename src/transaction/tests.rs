@@ -12,9 +12,13 @@ pub(super) struct Chain {
     pub(super) difficulty: u64,
     pub(super) scale: DecimalScale,
     pub(super) outputs: BTreeMap<OutputId, Output>,
+    pub(super) seats: BTreeMap<OutputId, FerryState>,
 }
 
 impl View for Chain {
+    fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
+        self.seats.get(&id).copied()
+    }
     fn spend_ages(&self) -> crate::protocol::SpendAges {
         self.ages
     }
@@ -69,6 +73,7 @@ impl Chain {
             difficulty: 1,
             scale,
             outputs: BTreeMap::new(),
+            seats: BTreeMap::new(),
         };
         for i in 0..RING_SIZE {
             let at = if height <= RETAIN {
@@ -333,32 +338,37 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
-    let payment = Payment::ordinary(owner.address(), 998);
+    let net = old.units(chain.scale)? - RENEWAL_FEE;
+    let payment = Payment::ordinary(owner.address(), net);
     assert_eq!(
         build(
             &chain,
             &ring,
             std::slice::from_ref(&old),
             &mut [payment],
-            1,
+            RENEWAL_FEE,
             &mut OsRng
         )
         .err(),
         Some(Error("older inputs require a renewal batch"))
     );
     assert_eq!(old.units(chain.scale)?, 999);
+    // A confirmed ring still cannot be settled as an individual member.
+    chain
+        .seats
+        .extend(ring.map(|id| (id, FerryState::Registered)));
     let (output, mask) = payment.seal(chain.strand(), chain.scale, &mut OsRng)?;
     let tx = finish(
         &chain,
         &[old],
         &[ring],
         vec![output],
-        Zeroizing::new(vec![(998, mask)]),
+        Zeroizing::new(vec![(net, mask)]),
         Mode::Member {
             directory: [7; 32],
             commitment: [3; 32],
         },
-        PAYMENT_FEE,
+        RENEWAL_FEE,
         WorkLevel::default(),
         &mut OsRng,
     )?;
@@ -377,13 +387,13 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
     let index = chain.outputs.keys().copied().collect::<Vec<_>>();
     assert!(select::rings(&index, &[current_id], chain.height, &mut OsRng).is_err());
     for i in 1..RING_SIZE {
-        let (mut decoy, mask) = Payment::ordinary(owner.address(), 998).seal(
+        let (mut decoy, mask) = Payment::ordinary(owner.address(), net).seal(
             chain.strand(),
             chain.scale,
             &mut OsRng,
         )?;
         decoy.bounds = tx.outputs()[0].bounds;
-        decoy.binding = Some(Box::new(fail_stop::funding::Binding::normalized(998, mask)));
+        decoy.binding = Some(Box::new(fail_stop::funding::Binding::normalized(net, mask)));
         chain.outputs.insert(
             OutputId {
                 index: FIRST_PAYMENT_INDEX + i as u32,
@@ -393,7 +403,10 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
         );
     }
     let current = chain.spend(&owner, current_id, Action::Ordinary, Role::Ordinary);
-    let second = chain.pay(&[current], vec![Payment::ordinary(owner.address(), 997)]);
+    let second = chain.pay(
+        &[current],
+        vec![Payment::ordinary(owner.address(), net - PAYMENT_FEE)],
+    );
     assert_eq!(second.migration(), 0);
     assert!(
         second

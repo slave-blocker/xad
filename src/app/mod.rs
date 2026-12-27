@@ -20,8 +20,8 @@ use xad::protocol::{
 use xad::relay::Peer;
 use xad::ticket::RandomX;
 use xad::transaction::{
-    BATCH_SIZE, FundingInvoice, PAYMENT_FEE, PendingLid, RenewalBatch, RenewalLid, RenewalReply,
-    RenewalRequest, RenewalSubmission, WorkLevel,
+    BATCH_SIZE, FundingInvoice, MIN_BATCH_FEE, PAYMENT_FEE, RENEWAL_FEE, RenewalBatch,
+    RenewalSubmission, WorkLevel,
 };
 use xad::wallet::{
     SaleBound, Wallet, sale_bound,
@@ -29,7 +29,7 @@ use xad::wallet::{
 };
 use xad::{Error, Result, SafetyProof};
 
-pub const PRIVACY_WARNING: &str = "Only the lid sender replies after checking work. Public rewards can reveal the total. Closing the wallet discards pending lids.";
+pub const PRIVACY_WARNING: &str = "A ferry registration names a public output. The collector can learn the total as soon as all 64 payments arrive. The other 63 seats together can infer your amount. Readiness links a seat to candidate rosters. Overlapping ferries may reveal additional information.";
 
 fn retained(chain: &Ledger, label: &str) -> Result<u64> {
     chain
@@ -122,7 +122,6 @@ pub const HELP: &str = "XAD isolated development console
   merge prepare SEED_HEX             Create an XAD commitment for add_aux_pow
   merge load DIFF_HEX BLOCK HASHING  Check the Monero template and hashing blob (hex)
   merge try NAME NONCE               Try one decimal u32 nonce for the open wallet
-  merge finish NAME                  Assemble a held win with available public payments
   import NAME                        Verify a block in .xad-expiry/blocks/
   wallet new NAME | wallet open NAME | wallet close NAME
   work NAME [LEVEL]                  Show or set sender work for new transactions (0 through 10)
@@ -142,26 +141,32 @@ pub const HELP: &str = "XAD isolated development console
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
   pay FROM TO STRAND AMOUNT [FEE]    Pay an open wallet name or a public address in hex
   pay-offline FROM TO STRAND AMOUNT [FEE]  Alias for pay. The recipient can be offline
-  renew-share NAME STRAND HEIGHT INDEX [TO] [fee FEE]
-                                     Print one signed submission for the full value less the fee.
-                                     TO is an open wallet name or address hex. Omit for self.
+  renew NAME STRAND HEIGHT INDEX [TO] [fee FEE] [payer NAME] [registration-fee FEE] [with H I ...]
+                                     Register, wait for a match, sign and relay automatically.
+                                     Keep the wallet open. Trusted peers can get up to three signatures.
+                                     Pending requests and signing limits last this session only.
+  ferry register NAME STRAND HEIGHT INDEX [HEIGHT INDEX ...] [payer NAME] [fee TOTAL]
+                                     Pay for 1 to 64 seats using current funds. Minimum one atom each.
+  ferry seats STRAND                 List confirmed unused seats by output, month and group
+  ferry pool STRAND                  Compare public ferries with each connected node
+  ferry ready NAME STRAND HEIGHT INDEX   Check verified seats, collectors and time before expiry
+  ferry choices STRAND HEIGHT INDEX [H I ...]   Rank rosters by readiness at one collector
+  ferry prefer NAME STRAND HEIGHT INDEX [H I ...]  Require these companions or clear the list
+  ferry join NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE] [with H I ...]
+                                     Pin the collector. Advance signing is possible at 63 seats.
+                                     The node closes and relays the batch. Signers can then disconnect.
+  ferry leave NAME STRAND HEIGHT INDEX  Stop future signing. Previous submissions cannot be revoked.
+  ferry status | ferry score NAME    Check local queues and coordinator history
+  ferry propose STRAND HEIGHT INDEX [CHOICE]  Sign one of this seat's distinct matches (1..3)
+  ferry review NAME NODE STRAND HEIGHT INDEX HEX  Check a signed assignment and score its sender
+  ferry roster STRAND HEIGHT INDEX ...  Print a roster for 64 seats assigned together
+  renew-share NAME STRAND HEIGHT INDEX [roster HEX] [TO] [fee FEE]
+                                     Check a proposal and print a signed payment. Omit TO for self.
+                                     Omit roster to use the wallet's default directory.
   renew-add HEX                      Check and add one submission to a local batch
-  renew-prefix STRAND DIRECTORY      Print the ordered digest of the first 63 submissions
-  renew-lid NAME STRAND HEIGHT INDEX PREFIX [TO] [fee FEE]
-                                     Sign the final payment for this parent and difficulty
-  renew-close HEX                    Check the signed lid and solve the 23-bit closing proof
-  renew-request STRAND DIRECTORY     Print the winning ticket and closing nonce for the lid
-  renew-release NAME MEMBER REQUEST  Check work locally and print one masked reply
-  renew-reply STRAND DIRECTORY HEX   Check the lid sender’s reply
-  renew-submit STRAND DIRECTORY      Verify and relay the opened batch
-  renew-forget NAME MEMBER           Discard a pending lid share
-  renew-drop STRAND DIRECTORY        Discard an unfinished local batch
-  ferry join NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE]
-                                     Reserve a seat and auto-sign when all 64 are ready
-  ferry lid NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE]
-                                     Stay online to close the group and check winning work
-  ferry leave NAME STRAND HEIGHT INDEX  Cancel before signing
-  ferry status | ferry score NAME    Check local reservations and coordinator history
+  renew-close STRAND DIRECTORY       Check all 64 submissions and solve the 23-bit closing proof
+  renew-submit STRAND DIRECTORY      Verify and relay a closed batch before merge prepare
+  renew-drop STRAND DIRECTORY        Discard a local batch
   offer FROM TO SEND_STRAND AMOUNT DEADLINE RECEIVE_STRAND AMOUNT DEADLINE
   accept NAME FROM OFFER_ID          Accept a local swap offer
   offers NAME | swap NAME OFFER_ID   List offers or refresh settlement state
@@ -169,7 +174,8 @@ pub const HELP: &str = "XAD isolated development console
   help | quit
 
 Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts.
-The default bid and consensus minimum are one atom (0.0001 XAD) per signed payment.
+Defaults and minimums are one atom per ordinary payment or seat registration
+and two atoms per passenger when a ferry settles. Higher bids are allowed.
 Local relay may require more. Use relay STRAND BYTES [LEVEL] to check before signing.
 Omitting FEE on a swap funding retry reuses the saved fee.
 Block numbers run from 1 through 691200 and repeat. Swap deadlines stay in the current period.
@@ -204,11 +210,15 @@ fn money(s: &str) -> Result<u128> {
         .ok_or(Error("XAD amount overflow"))
 }
 
+fn fee_atoms(bid: &str) -> Result<u64> {
+    u64::try_from(money(bid)?).map_err(|_| Error("fee overflow"))
+}
+
 fn payment_fee(args: &[&str]) -> Result<u64> {
     match args {
         [] => Ok(PAYMENT_FEE),
         [fee] => {
-            let atoms = u64::try_from(money(fee)?).map_err(|_| Error("fee overflow"))?;
+            let atoms = fee_atoms(fee)?;
             if atoms < PAYMENT_FEE {
                 return Err(Error("the fee must be at least one atom"));
             }
@@ -269,7 +279,6 @@ pub struct Console {
     engine: Option<RandomX>,
     merge: Option<(Peer, mining::Work)>,
     wallets: BTreeMap<String, Unlocked>,
-    pending_lids: BTreeMap<(String, xad::Hash), PendingLid>,
     renewals: BTreeMap<(Peer, Strand, xad::Hash), RenewalBatch>,
     ferries: ferries::Ferries,
 }
@@ -286,7 +295,6 @@ impl Console {
             wallets: BTreeMap::new(),
             renewals: BTreeMap::new(),
             ferries: Default::default(),
-            pending_lids: BTreeMap::new(),
         })
     }
 
@@ -308,9 +316,12 @@ impl Console {
 
     fn renewal_terms(&self, wallet: &Wallet, args: &[&str]) -> Result<(Address, u64)> {
         let (to, fee) = match args {
-            [to @ .., "fee", bid] => (to, payment_fee(&[bid])?),
-            _ => (args, PAYMENT_FEE),
+            [to @ .., "fee", bid] => (to, fee_atoms(bid)?),
+            _ => (args, RENEWAL_FEE),
         };
+        if fee < RENEWAL_FEE {
+            return Err(Error("the renewal fee must be at least two atoms"));
+        }
         let recipient = match to {
             [] => wallet.address(),
             [to] => self.recipient(to)?,
@@ -379,9 +390,9 @@ impl Console {
             level.level(),
             quote.evictions
         );
-        let batch_fee = fee.max(BATCH_SIZE as u64 * PAYMENT_FEE);
+        let batch_fee = fee.max(MIN_BATCH_FEE);
         println!(
-            "For a {BATCH_SIZE}-member renewal batch, bid at least {batch_fee} atoms in total with at least one per member."
+            "For a {BATCH_SIZE}-member renewal batch, bid at least {batch_fee} atoms in total with at least {RENEWAL_FEE} per member."
         );
         Ok(())
     }
@@ -811,7 +822,6 @@ impl Console {
                 self.wallets.insert(name.to_string(), item);
             }
             ["wallet", "close", name] => {
-                self.pending_lids.retain(|(owner, _), _| owner != *name);
                 self.wallets
                     .remove(*name)
                     .ok_or(Error("wallet is not open"))?;
@@ -863,6 +873,12 @@ impl Console {
                 let chain = node.ledger(strand(s)?);
                 let coins = self.wallet(name)?.coins(chain)?;
                 println!("Amounts at height {}", block_number(chain.next_height()));
+                if coins.iter().any(|c| c.renewable) {
+                    println!(
+                        "Last registration height for matching {}. Allow time for other passengers and settlement.",
+                        block_number(chain.last_ferry_snapshot())
+                    );
+                }
                 for coin in coins {
                     println!(
                         "height {} index {}   {} atoms ({})   {}   last spend height {}",
@@ -1125,6 +1141,7 @@ impl Console {
                 Ok(())
             }
             ["merge", rest @ ..] => self.mining(rest),
+            ["renew", args @ ..] => self.start_renewal(args),
             ["ferry", args @ ..] => self.ferry(args),
             [cmd, ..] if cmd.starts_with("renew-") => self.renew(words),
             ["window" | "storage" | "fetch" | "refill" | "audit", ..] => self.storage(words),
@@ -1207,8 +1224,8 @@ mod tests {
         let other = Wallet::new().address();
         let hex = mining::hex(&other.bytes());
         for (args, address, amount) in [
-            (vec![], owner.address(), PAYMENT_FEE),
-            (vec![hex.as_str()], other, PAYMENT_FEE),
+            (vec![], owner.address(), 2),
+            (vec![hex.as_str()], other, 2),
             (vec!["fee", "2"], owner.address(), 2),
             (vec![hex.as_str(), "fee", "0.0015XAD"], other, 15),
         ] {
@@ -1218,6 +1235,12 @@ mod tests {
         }
         assert!(console.renewal_terms(&owner, &[&hex, "2"]).is_err());
         assert!(console.renewal_terms(&owner, &["fee", "0"]).is_err());
+        assert!(console.renewal_terms(&owner, &["fee", "1"]).is_err());
+        assert!(
+            console
+                .renewal_terms(&owner, &[&hex, "fee", "0.0001XAD"])
+                .is_err()
+        );
         Ok(())
     }
 

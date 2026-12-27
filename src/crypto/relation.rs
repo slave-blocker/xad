@@ -104,6 +104,21 @@ impl Proof {
         )
     }
 
+    pub(crate) fn sign_readiness(
+        message: &Hash,
+        secret: Scalar,
+        rng: &mut impl CryptoRngCore,
+    ) -> Self {
+        Self::sign(b"renewal/ready-owner/v1", message, secret, rng)
+    }
+
+    pub(crate) fn verify_readiness(&self, message: &Hash, public: Point) -> Result<()> {
+        require(
+            self.valid(b"renewal/ready-owner/v1", message, public),
+            "invalid ferry readiness signature",
+        )
+    }
+
     pub fn sign_template(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
         Self::sign(b"relay/subtemplate", message, secret, rng)
     }
@@ -112,6 +127,17 @@ impl Proof {
         require(
             self.valid(b"relay/subtemplate", message, public),
             "invalid template signature",
+        )
+    }
+
+    pub(crate) fn sign_ferry(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
+        Self::sign(b"renewal/coordinator/v1", message, secret, rng)
+    }
+
+    pub(crate) fn verify_ferry(&self, message: &Hash, public: Point) -> Result<()> {
+        require(
+            self.valid(b"renewal/coordinator/v1", message, public),
+            "invalid ferry proposal signature",
         )
     }
 

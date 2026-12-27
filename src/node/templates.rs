@@ -34,6 +34,10 @@ impl Signer {
             secret,
         }
     }
+
+    pub(super) fn sign_ferry(&self, message: &Hash) -> Proof {
+        Proof::sign_ferry(message, *self.secret, &mut OsRng)
+    }
 }
 
 /// One verified ballot per direct peer, strand and window. The public key

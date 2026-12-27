@@ -1,76 +1,46 @@
-//! Isolated-network driver. The coordinator sees signed reservations, then
-//! shuffled submissions. The console routes messages between local wallets.
+//! In the isolated network, the console delivers a miner's proposal to
+//! each local wallet. Payment instructions stay with the owner until signing.
+mod boarding;
+mod discovery;
 use super::*;
 use rand::seq::SliceRandom;
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use std::collections::BTreeSet;
-use xad::protocol::{OutputId, SpendAges};
-use xad::transaction::{Ferry, FerryBooking, FerryLid, FerryReservation, FerrySeat};
+use xad::node::{FerryProposal, FerryReputation};
+use xad::protocol::OutputId;
+use xad::transaction::{FerryRoster, FerrySeat};
+use xad::wallet::{FerryCandidate, FerryReadiness, RenewalPlan};
+use xad::{Hash, RING_SIZE};
 
-type BatchKey = (Peer, Strand, xad::Hash);
-const RESERVATION_MS: u64 = 300_000;
+type BatchKey = (Peer, Strand, Hash);
+type SeatKey = (Strand, OutputId);
+// One wallet, its observing node, the coordinator, and this strand only.
+type ScoreKey = (String, Peer, Peer, Strand);
+type Watchers = (Hash, BTreeSet<(String, Peer)>);
+const MAX_BATCHES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Ferries {
-    waiting: BTreeMap<(Peer, xad::Hash), Waiting>,
-    active: BTreeMap<BatchKey, Active>,
-    scores: BTreeMap<(String, Peer), Score>,
-}
-
-struct Waiting {
-    public: Ferry,
-    // These are wallet-local instructions, never part of the public roster.
-    clients: Vec<Client>,
+    waiting: BTreeMap<SeatKey, Client>,
+    active: BTreeSet<BatchKey>,
+    signed: BTreeMap<SeatKey, (Peer, Hash)>,
+    boarded: BTreeMap<SeatKey, (String, BatchKey)>,
+    submitted: BTreeMap<BatchKey, (u64, Hash)>,
+    scores: BTreeMap<ScoreKey, FerryReputation>,
+    watching: BTreeMap<BatchKey, Watchers>,
 }
 
 struct Client {
     name: String,
     local: Peer,
-    booking: FerryBooking,
-    until: u64,
-    checked: [(xad::Hash, SpendAges); 2],
-}
-
-impl Client {
-    fn seat(&self) -> FerrySeat {
-        self.booking.reservation().seat()
-    }
-
-    fn current(&mut self, network: &Network, peer: Peer, wallet: &Wallet) -> Result<()> {
-        let seat = self.seat();
-        let local = running(network, self.local, seat.strand())?;
-        let remote = running(network, peer, seat.strand())?;
-        let views = [local, remote].map(|v| (v.tip(), v.next_spend_ages()));
-        // Nonce attempts and ordinary commands don't change eligibility.
-        if self.checked != views {
-            self.booking.check(wallet, local)?;
-            seat.check(remote)?;
-            self.checked = views;
-        }
-        Ok(())
-    }
-}
-
-struct Active {
-    local: Peer,
-    name: String,
-    manifest: Ferry,
-    lid: FerryLid,
-    pending: PendingLid,
-}
-
-#[derive(Default)]
-struct Score {
-    closed: u64,
-    expired: u64,
-    invalid: u64,
-}
-
-impl Score {
-    fn value(&self) -> i128 {
-        // A single quiet round is neutral. This measures service, never work.
-        i128::from(self.closed) - i128::from(self.expired / 2) - 3 * i128::from(self.invalid)
-    }
+    pinned: Option<Peer>,
+    plan: RenewalPlan,
+    required: Vec<OutputId>,
+    last_tip: Hash,
+    notices: BTreeMap<Hash, FerryReadiness>,
+    // These are already delivered to the named coordinator. A closed
+    // wallet need not reopen to complete that exact candidate.
+    sent: BTreeMap<Hash, (Peer, RenewalSubmission)>,
 }
 
 fn linked(network: &Network, local: Peer, coordinator: Peer) -> bool {
@@ -85,7 +55,7 @@ fn running(network: &Network, peer: Peer, strand: Strand) -> Result<&Ledger> {
     Ok(node.ledger(strand))
 }
 
-fn source(chain: &Ledger, height: &str, index: &str) -> Result<OutputId> {
+pub(super) fn source(chain: &Ledger, height: &str, index: &str) -> Result<OutputId> {
     Ok(OutputId {
         height: retained(chain, height)?,
         index: amount(index)?
@@ -94,354 +64,666 @@ fn source(chain: &Ledger, height: &str, index: &str) -> Result<OutputId> {
     })
 }
 
+fn sources(chain: &Ledger, args: &[&str]) -> Result<Vec<OutputId>> {
+    if args.is_empty() || args.len() % 2 != 0 || args.len() > 2 * BATCH_SIZE {
+        return Err(Error("expected 1 to 64 height and index pairs"));
+    }
+    let mut ids = BTreeSet::new();
+    for pair in args.chunks_exact(2) {
+        if !ids.insert(source(chain, pair[0], pair[1])?) {
+            return Err(Error("duplicate ferry seat"));
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+fn registration_terms<'a>(
+    owner: &'a str,
+    args: &'a [&'a str],
+) -> Result<(&'a [&'a str], &'a str, u64)> {
+    let (args, bid) = match args {
+        [rest @ .., "fee", fee] => (rest, Some(payment_fee(&[fee])?)),
+        _ => (args, None),
+    };
+    let (pairs, payer) = match args {
+        [rest @ .., "payer", payer] => (rest, *payer),
+        _ => (args, owner),
+    };
+    let minimum = (pairs.len() / 2) as u64 * PAYMENT_FEE;
+    let fee = bid.unwrap_or(minimum);
+    if fee < minimum {
+        return Err(Error("pay at least one atom per ferry seat"));
+    }
+    Ok((pairs, payer, fee))
+}
+
+// Strip the optional registration terms before parsing the normal
+// recipient and signed renewal fee. The two fee bids are independent.
+fn renewal_options<'a>(
+    owner: &'a str,
+    args: &'a [&'a str],
+) -> Result<(&'a [&'a str], &'a str, u64)> {
+    let (args, fee) = match args {
+        [rest @ .., "registration-fee", fee] => (rest, payment_fee(&[fee])?),
+        _ => (args, PAYMENT_FEE),
+    };
+    let (terms, payer) = match args {
+        [rest @ .., "payer", name] => (rest, *name),
+        _ => (args, owner),
+    };
+    Ok((terms, payer, fee))
+}
+
+fn companion_terms<'a>(args: &'a [&'a str]) -> Result<(&'a [&'a str], &'a [&'a str])> {
+    let Some(i) = args.iter().position(|&s| s == "with") else {
+        return Ok((args, &[]));
+    };
+    if args.len() == i + 1 {
+        return Err(Error("expected companion height and index after with"));
+    }
+    Ok((&args[..i], &args[i + 1..]))
+}
+
+fn companions(chain: &Ledger, own: OutputId, pairs: &[&str]) -> Result<Vec<OutputId>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = sources(chain, pairs)?;
+    let group = FerrySeat::for_output(chain, own)?.group();
+    let mut months = [0; RING_SIZE];
+    months[own.month() as usize % RING_SIZE] = 1;
+    for &id in &ids {
+        if id == own
+            || !chain.ferry_registered(id)
+            || FerrySeat::for_output(chain, id)?.group() != group
+        {
+            return Err(Error("expected other confirmed compatible seats"));
+        }
+        let count = &mut months[id.month() as usize % RING_SIZE];
+        *count += 1;
+        if *count > BATCH_SIZE / RING_SIZE {
+            return Err(Error("a ferry carries only four seats per month"));
+        }
+    }
+    Ok(ids)
+}
+
+fn candidate(chain: &Ledger, id: OutputId, partition: Hash) -> Result<FerryRoster> {
+    chain
+        .ferry_candidate(id, partition)?
+        .ok_or(Error("waiting for a matched ferry"))
+}
+
+fn current_round(chain: &Ledger) -> Result<&xad::ledger::FerryRound> {
+    chain
+        .ferry_round()?
+        .ok_or(Error("waiting for a ferry seed"))
+}
+
 impl Console {
     pub(super) fn check_unreserved(&self, strand: Strand, id: OutputId) -> Result<()> {
-        let same = |s: FerrySeat| s.strand() == strand && s.output() == id;
-        if self
-            .ferries
-            .waiting
-            .values()
-            .any(|w| w.clients.iter().any(|c| same(c.seat())))
-            || self
-                .ferries
-                .active
-                .values()
-                .any(|a| a.manifest.reservations().any(|r| same(r.seat())))
-        {
-            return Err(Error("output already on a ferry"));
+        let seat = (strand, id);
+        if self.ferries.waiting.contains_key(&seat) || self.ferries.signed.contains_key(&seat) {
+            return Err(Error("output already queued or signed for renewal"));
         }
+        Ok(())
+    }
+
+    pub(super) fn record_signed(
+        &mut self,
+        local: Peer,
+        strand: Strand,
+        id: OutputId,
+        anchor: Hash,
+    ) {
+        self.ferries.signed.insert((strand, id), (local, anchor));
+    }
+
+    pub(super) fn start_renewal(&mut self, args: &[&str]) -> Result<()> {
+        let [name, s, height, index, args @ ..] = args else {
+            return Err(Error(
+                "expected renew NAME STRAND HEIGHT INDEX [TO] [fee FEE] [payer NAME] [registration-fee FEE] [with H I ...]",
+            ));
+        };
+        let chain = running(&self.network, self.selected, strand(s)?)?;
+        let id = source(chain, height, index)?;
+        self.queue_renewal(name, chain.strand(), id, args, None)
+    }
+
+    fn queue_renewal(
+        &mut self,
+        name: &str,
+        strand: Strand,
+        id: OutputId,
+        args: &[&str],
+        pinned: Option<Peer>,
+    ) -> Result<()> {
+        let local = self.selected;
+        self.check_unreserved(strand, id)?;
+        if self.ferries.waiting.len() >= MAX_BATCHES * BATCH_SIZE {
+            return Err(Error("ferry queue full"));
+        }
+        let chain = running(&self.network, local, strand)?;
+        let wallet = self.wallet(name)?;
+        let (args, pairs) = companion_terms(args)?;
+        let required = companions(chain, id, pairs)?;
+        let (terms, payer, registration_fee) = if pinned.is_none() {
+            renewal_options(name, args)?
+        } else {
+            (args, name, PAYMENT_FEE)
+        };
+        if let Some(peer) = pinned {
+            if !linked(&self.network, local, peer) {
+                return Err(Error("connect to the ferry coordinator first"));
+            }
+            if !chain.ferry_registered(id)
+                || !running(&self.network, peer, strand)?.ferry_registered(id)
+            {
+                return Err(Error("both nodes need the confirmed seat"));
+            }
+        }
+        let (to, fee) = self.renewal_terms(wallet, terms)?;
+        let plan = wallet.renew(chain, id, to, fee, self.wallet(payer)?, registration_fee)?;
+        let last_tip = chain.tip();
+        if let Some(tx) = plan.registration() {
+            self.network.submit(local, tx.clone())?;
+            println!(
+                "Registration submitted with a {}-atom fee. Waiting for confirmation.",
+                tx.fee()
+            );
+        } else {
+            println!("Using the existing paid registration.");
+        }
+        self.ferries.waiting.insert(
+            (strand, id),
+            Client {
+                name: name.into(),
+                local,
+                pinned,
+                plan,
+                required,
+                last_tip,
+                notices: BTreeMap::new(),
+                sent: BTreeMap::new(),
+            },
+        );
+        println!(
+            "Automatic renewal queued. The {fee}-atom renewal fee applies only when the ferry confirms. Keep this wallet open until boarding completes. Overlapping signatures can reveal additional information."
+        );
         Ok(())
     }
 
     pub(super) fn ferry(&mut self, args: &[&str]) -> Result<()> {
         match args {
-            [
-                role @ ("join" | "lid"),
-                name,
-                peer,
-                s,
-                height,
-                index,
-                terms @ ..,
-            ] => {
-                let coordinator = amount(peer)?;
+            ["register", name, s, args @ ..] => {
+                let chain = running(&self.network, self.selected, strand(s)?)?;
+                let (pairs, payer, fee) = registration_terms(name, args)?;
+                let ids = sources(chain, pairs)?;
+                let count = ids.len();
+                let owner = self.wallet(name)?;
+                let payer = self.wallet(payer)?;
+                let reservations = ids
+                    .into_iter()
+                    .map(|id| owner.ferry_reservation(chain, id))
+                    .collect::<Result<Vec<_>>>()?;
+                let tx = payer.register_ferry(chain, reservations, fee)?;
+                self.network.submit(self.selected, tx)?;
+                println!(
+                    "Submitted a {count}-seat registration with a {fee}-atom fee. Wait for confirmation before joining."
+                );
+                Ok(())
+            }
+            ["seats", s] => {
+                let chain = running(&self.network, self.selected, strand(s)?)?;
+                if let Some(round) = chain.ferry_round()? {
+                    println!(
+                        "Snapshot {}   seed {}   groups {}   last registration height {}",
+                        block_number(round.snapshot_height()),
+                        block_number(round.seed_height()),
+                        round.group_count(),
+                        block_number(chain.last_ferry_snapshot())
+                    );
+                }
+                for id in chain.ferry_seats() {
+                    let seat = FerrySeat::for_output(chain, id)?;
+                    println!(
+                        "{} {}   month {}   group {}",
+                        block_number(id.height),
+                        id.index,
+                        1 + id.month() as usize % RING_SIZE,
+                        mining::hex(&seat.group())
+                    );
+                }
+                Ok(())
+            }
+            ["ready", name, s, height, index] => {
+                let strand = strand(s)?;
+                let chain = running(&self.network, self.selected, strand)?;
+                let id = source(chain, height, index)?;
+                self.show_readiness(name, chain, id)
+            }
+            ["choices", s, height, index, pairs @ ..] => {
+                let strand = strand(s)?;
+                let chain = running(&self.network, self.selected, strand)?;
+                let id = source(chain, height, index)?;
+                let required = companions(chain, id, pairs)?;
+                self.show_choices(chain, id, &required)
+            }
+            ["prefer", name, s, height, index, pairs @ ..] => {
+                let strand = strand(s)?;
+                let chain = running(&self.network, self.selected, strand)?;
+                let id = source(chain, height, index)?;
+                self.wallet(name)?.check_ferry(chain, id, RENEWAL_FEE)?;
+                let required = companions(chain, id, pairs)?;
+                let client = self
+                    .ferries
+                    .waiting
+                    .get_mut(&(strand, id))
+                    .filter(|c| c.local == self.selected && c.name == *name)
+                    .ok_or(Error("queue this seat first"))?;
+                client.required = required;
+                println!(
+                    "Updated required companions for future signatures. Previous signatures remain valid."
+                );
+                Ok(())
+            }
+            ["pool", s] => {
+                let strand = strand(s)?;
+                let node = self.network.node(self.selected)?;
+                for peer in std::iter::once(self.selected).chain(self.network.peers(self.selected))
+                {
+                    let remote = self.network.node(peer)?;
+                    println!(
+                        "Node {peer}   public ferries {}   shared with node {}   {}",
+                        remote.public_ferries(strand).count(),
+                        self.selected,
+                        FerryReputation::shared_public(node, remote, strand).len()
+                    );
+                }
+                Ok(())
+            }
+            ["propose", s, height, index, choice @ ..] => {
+                let node = self.network.node(self.selected)?;
+                let chain = node.ledger(strand(s)?);
+                let id = source(chain, height, index)?;
+                let choice = match choice {
+                    [] => 1,
+                    [n] => amount(n)?,
+                    _ => return Err(Error("expected one ferry choice")),
+                };
+                let (partition, selected) = current_round(chain)?
+                    .choices(id)
+                    .nth(choice.checked_sub(1).ok_or(Error("choices start at one"))? as usize)
+                    .ok_or(Error("no such ferry choice for this seat"))?;
+                self.compatible_passengers(chain.strand(), selected)?;
+                let roster = candidate(chain, id, partition)?;
+                let proposal = node.propose_ferry(partition, &roster)?;
+                println!("{}", mining::hex(&proposal.bytes()));
+                Ok(())
+            }
+            ["review", name, peer, s, height, index, hex] => {
+                let peer = amount(peer)?;
                 let chain = running(&self.network, self.selected, strand(s)?)?;
                 let id = source(chain, height, index)?;
-                let seat = FerrySeat::for_output(chain, id)?;
-                self.reserve(name, coordinator, seat, *role == "lid", terms)
+                self.wallet(name)?.check_ferry(chain, id, RENEWAL_FEE)?;
+                let proposal = FerryProposal::from_bytes(&mining::decode(hex, 8192)?)?;
+                self.observe_proposal(name, self.selected, peer, chain.strand(), id, &proposal)?;
+                println!(
+                    "Verified matching proposal for {}",
+                    mining::hex(&proposal.roster().directory())
+                );
+                Ok(())
+            }
+            ["roster", s, pairs @ ..] => {
+                let chain = running(&self.network, self.selected, strand(s)?)?;
+                let ids = sources(chain, pairs)?;
+                let (partition, selected) = current_round(chain)?
+                    .choices(ids[0])
+                    .find(|(_, group)| group.as_slice() == ids)
+                    .ok_or(Error("expected the 64 assigned ferry seats"))?;
+                self.compatible_passengers(chain.strand(), selected)?;
+                let roster = candidate(chain, ids[0], partition)?;
+                println!("{}", mining::hex(&roster.bytes()));
+                Ok(())
+            }
+            ["join", name, peer, s, height, index, terms @ ..] => {
+                let chain = running(&self.network, self.selected, strand(s)?)?;
+                let id = source(chain, height, index)?;
+                self.queue_renewal(name, chain.strand(), id, terms, Some(amount(peer)?))
             }
             ["leave", name, s, height, index] => {
                 let s = strand(s)?;
-                let chain = self.network.node(self.selected)?.ledger(s);
-                let id = source(chain, height, index)?;
-                for wait in self.ferries.waiting.values_mut() {
-                    if let Some(i) = wait.clients.iter().position(|c| {
-                        c.name == *name && c.seat().strand() == s && c.seat().output() == id
-                    }) {
-                        wait.public.withdraw(id);
-                        wait.clients.swap_remove(i);
-                        return Ok(());
-                    }
-                }
-                Err(Error("no unsigned reservation for that output"))
-            }
-            ["status"] => {
-                for ((peer, _), wait) in &self.ferries.waiting {
-                    let mut counts = [0; 16];
-                    for pass in wait.public.reservations() {
-                        counts[pass.seat().output().month() as usize % 16] += 1;
+                let id = source(self.network.node(self.selected)?.ledger(s), height, index)?;
+                if self
+                    .ferries
+                    .waiting
+                    .get(&(s, id))
+                    .is_some_and(|c| c.name == *name && c.local == self.selected)
+                {
+                    if let Some(client) = self.ferries.waiting.remove(&(s, id)) {
+                        client.withdraw(&mut self.network, s, id);
                     }
                     println!(
-                        "Node {peer} strand {}   {}/64   lid {}   seats by month {counts:?}",
-                        wait.clients[0].seat().strand().index(),
-                        wait.clients.len(),
-                        wait.public.reservations().any(|r| r.is_lid())
+                        "Stopped future signing. Existing signatures and registration payments cannot be revoked."
                     );
+                    Ok(())
+                } else {
+                    Err(Error("no queued renewal for that output"))
                 }
-                for (peer, s, directory) in self.ferries.active.keys() {
-                    println!(
-                        "Node {peer} strand {}   signed   {}",
-                        s.index(),
-                        mining::hex(directory)
-                    );
-                }
-                Ok(())
             }
+            ["status"] => self.ferry_status(),
             ["score", name] => {
                 self.wallet(name)?;
-                for ((_, peer), score) in self.ferries.scores.iter().filter(|((w, _), _)| w == name)
+                for ((_, local, peer, strand), score) in
+                    self.ferries.scores.iter().filter(|((w, ..), _)| w == name)
                 {
+                    let service = score.service(self.network.node(*local)?.ledger(*strand));
+                    let live = self.shared_ferries(*local, *peer, *strand).len();
                     println!(
-                        "Node {peer}   score {}   closed {}   expired {}   invalid {}",
+                        "Node {peer}   observed at {local}   strand {}   score {}   matched {}   timely {}   closed {}   invalid {}   conflicts {}   abandoned {}",
+                        strand.index(),
                         score.value(),
-                        score.closed,
-                        score.expired,
-                        score.invalid
+                        score.matched(),
+                        score.timely(),
+                        score.closed_count(),
+                        score.invalid(),
+                        score.conflicts(),
+                        score.abandoned_count()
+                    );
+                    println!(
+                        "Shared public now {live}   published ferries {}   settled ferries {}   signature limit {}",
+                        service.published_groups,
+                        service.settled_groups,
+                        score.signature_limit(&service, live)
+                    );
+                    println!(
+                        "Publication {}/{} seats   settlement {}/{} seats   efficiency {}/{} requests",
+                        service.published,
+                        service.accepted,
+                        service.settled,
+                        service.published,
+                        service.settled,
+                        service.requests
                     );
                 }
                 Ok(())
             }
-            _ => Err(Error("expected ferry join, lid, leave, status or score")),
+            _ => Err(Error(
+                "expected ferry register, seats, pool, ready, choices, prefer, propose, review, roster, join, leave, status or score",
+            )),
         }
     }
 
-    fn reserve(
-        &mut self,
-        name: &str,
-        peer: Peer,
-        seat: FerrySeat,
-        lid: bool,
-        terms: &[&str],
-    ) -> Result<()> {
-        let local = self.selected;
-        if !linked(&self.network, local, peer) {
-            return Err(Error("connect to the ferry coordinator first"));
+    // A coordinator sees signals from reachable clients that allow it to
+    // collect. Show only the count and the public roster to other clients.
+    fn compatible_passengers(&self, strand: Strand, ids: &[OutputId; BATCH_SIZE]) -> Result<usize> {
+        let mut compatible = 0;
+        for &seat in ids {
+            if let Some(c) = self.ferries.waiting.get(&(strand, seat))
+                && c.pinned.is_none_or(|peer| peer == self.selected)
+                && linked(&self.network, c.local, self.selected)
+            {
+                if !boarding::includes(ids, &c.required) {
+                    return Err(Error("roster conflicts with a passenger's required seats"));
+                }
+                compatible += 1;
+            }
         }
-        let wallet = self.wallet(name)?;
-        let (to, fee) = self.renewal_terms(wallet, terms)?;
-        let key = (peer, seat.group());
-        self.check_unreserved(seat.strand(), seat.output())?;
-        let round = if let Some(w) = self.ferries.waiting.get(&key) {
-            w.public.round()
-        } else {
-            if self.ferries.waiting.len() >= 32 {
-                return Err(Error("ferry queue full"));
-            }
-            let mut round = [0; 32];
-            OsRng.fill_bytes(&mut round);
-            round
-        };
-        let chain = running(&self.network, local, seat.strand())?;
-        let booking = wallet.reserve_ferry(chain, seat.output(), round, to, fee, lid)?;
-        let pass = FerryReservation::from_bytes(&booking.reservation().bytes())?;
-        let until = self
-            .network
-            .elapsed_ms()
-            .checked_add(RESERVATION_MS)
-            .ok_or(Error("reservation clock overflow"))?;
-        let coordinator = running(&self.network, peer, seat.strand())?;
-        let wait = match self.ferries.waiting.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                let wait = entry.into_mut();
-                wait.public.admit(coordinator, pass)?;
-                wait
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut public = Ferry::new(round);
-                public.admit(coordinator, pass)?;
-                entry.insert(Waiting {
-                    public,
-                    clients: Vec::new(),
+        Ok(compatible)
+    }
+
+    fn ferry_status(&self) -> Result<()> {
+        for (&(s, id), client) in &self.ferries.waiting {
+            let chain = self.network.node(client.local)?.ledger(s);
+            let state = if !self.wallets.contains_key(&client.name) {
+                "wallet closed"
+            } else if !chain.ferry_registered(id) {
+                "awaiting registration"
+            } else if chain.ferry_round()?.is_some_and(|round| {
+                round.choices(id).any(|(_, ids)| {
+                    boarding::includes(ids, &client.required)
+                        && ids.iter().all(|&seat| chain.ferry_registered(seat))
                 })
-            }
-        };
-        wait.clients.push(Client {
-            name: name.into(),
-            local,
-            booking,
-            until,
-            checked: [chain, coordinator].map(|v| (v.tip(), v.next_spend_ages())),
-        });
-        println!("Node {peer}   {} of 64 seats reserved", wait.clients.len());
+            }) {
+                "assigned, waiting for passengers or coordinator"
+            } else if chain.height() > chain.last_ferry_snapshot() {
+                "no matching group before expiry, check companion requirements"
+            } else if !client.required.is_empty() {
+                "waiting for compatible seats, clear with ferry prefer"
+            } else {
+                "waiting for next match"
+            };
+            let best = self.best_ready(client, chain, id)?;
+            println!(
+                "{}   node {}   strand {}   {} {}   {state}   best ready {best}/{BATCH_SIZE}   signatures sent {}   last registration height {}   expiry {}",
+                client.name,
+                client.local,
+                s.index(),
+                block_number(id.height),
+                id.index,
+                client.sent.len(),
+                block_number(chain.last_ferry_snapshot()),
+                block_number(chain.last_ferry_snapshot() + 3)
+            );
+        }
+        for (peer, s, directory) in &self.ferries.active {
+            println!(
+                "Node {peer} strand {}   signed   {}",
+                s.index(),
+                mining::hex(directory)
+            );
+        }
         Ok(())
     }
 }
 
 impl Console {
-    fn board(&mut self, peer: Peer, strand: Strand, wait: Waiting) -> Result<()> {
-        if self.renewals.len() >= 32 {
-            return Err(Error("local renewal queue full"));
+    fn observe_proposal(
+        &mut self,
+        name: &str,
+        local: Peer,
+        peer: Peer,
+        strand: Strand,
+        id: OutputId,
+        proposal: &FerryProposal,
+    ) -> Result<()> {
+        if !linked(&self.network, local, peer) {
+            return Err(Error("proposal requires a directly connected coordinator"));
         }
-        let chain = running(&self.network, peer, strand)?;
-        let names = wait
-            .clients
-            .iter()
-            .map(|c| c.name.clone())
-            .collect::<BTreeSet<_>>();
-        let manifest = Ferry::from_bytes(&wait.public.bytes())?;
-        let directory = manifest.roster(chain)?.directory();
-        let key = (peer, strand, directory);
-        if self.renewals.contains_key(&key) {
-            return Err(Error("directory already in progress"));
+        let chain = running(&self.network, local, strand)?;
+        let round = current_round(chain)?;
+        let partition = proposal.round();
+        let expected = candidate(chain, id, partition)?;
+        let timely = chain.height() - round.seed_height() < xad::ledger::FERRY_ROUND_BLOCKS / 2;
+        self.ferries
+            .scores
+            .entry((name.into(), local, peer, strand))
+            .or_default()
+            .observe(
+                self.network.node(peer)?,
+                proposal,
+                partition,
+                &expected,
+                id,
+                timely,
+            )?;
+        let watch = self
+            .ferries
+            .watching
+            .entry((peer, strand, expected.directory()))
+            .or_insert_with(|| (partition, BTreeSet::new()));
+        if watch.0 != partition {
+            *watch = (partition, BTreeSet::new());
         }
-        // Check the whole proposal independently at each participating node
-        // before any wallet signs. Forks or missed updates are not misconduct.
-        let sources = wait
-            .clients
-            .iter()
-            .map(|c| c.local)
-            .collect::<BTreeSet<_>>();
-        for local in sources {
-            let view = running(&self.network, local, strand)?;
-            if manifest.roster(view).is_err() {
-                for name in names {
-                    self.ferries.scores.entry((name, peer)).or_default().invalid += 1;
-                }
-                return Err(Error("wallet rejected the ferry roster"));
-            }
-        }
-        let mut rows = Vec::new();
-        let mut lid = None;
-        for client in wait.clients {
-            if client.booking.reservation().is_lid() {
-                lid = Some(client);
-            } else {
-                let view = running(&self.network, client.local, strand)?;
-                let row = client
-                    .booking
-                    .sign(self.wallet(&client.name)?, view, &manifest)?;
-                rows.push(RenewalSubmission::from_bytes(&row.bytes())?);
-            }
-        }
-        // Avoid publishing a mapping from reservation order to payments.
-        rows.shuffle(&mut OsRng);
-        let mut batch = RenewalBatch::new(directory);
-        for row in rows {
-            batch.append(chain, row)?;
-        }
-        let Client {
-            name,
-            local,
-            booking,
-            ..
-        } = lid.ok_or(Error("missing ferry lid"))?;
-        let view = running(&self.network, local, strand)?;
-        let lid = booking.into_lid(view, &manifest, batch.prefix()?)?;
-        let pending = lid.sign(self.wallet(&name)?, view)?;
-        batch.close(chain, pending.lid().clone())?;
-        self.renewals.insert(key, batch);
-        self.ferries.active.insert(
-            key,
-            Active {
-                local,
-                name,
-                manifest,
-                lid,
-                pending,
-            },
-        );
-        for name in names {
-            self.ferries.scores.entry((name, peer)).or_default().closed += 1;
-        }
-        println!(
-            "Ferry {} closed on node {peer}. Keep the lid wallet open.",
-            mining::hex(&directory)
-        );
+        watch.1.insert((name.into(), local));
         Ok(())
+    }
+
+    /// Only a complete, verified collection that the coordinator explicitly
+    /// discards before closing counts as abandonment. No penalty for mining
+    /// luck, a missing passenger, local timeout, lost registration or fork.
+    pub(super) fn ferry_outcome(&mut self, key: BatchKey, closed: bool) {
+        let Some((round, names)) = self.ferries.watching.remove(&key) else {
+            return;
+        };
+        for (name, local) in names {
+            if let Some(score) = self.ferries.scores.get_mut(&(name, local, key.0, key.1)) {
+                if closed {
+                    score.closed(key.1, round, key.2);
+                } else {
+                    score.abandoned(key.1, round, key.2);
+                }
+            }
+        }
+    }
+
+    pub(super) fn ferry_submitted(&mut self, key: BatchKey, height: u64, tx: Hash) {
+        if self.ferries.active.contains(&key) {
+            self.ferries.submitted.insert(key, (height, tx));
+        }
+        for ((_, _, peer, strand), score) in &mut self.ferries.scores {
+            if (*peer, *strand) == (key.0, key.1) {
+                score.submitted(*strand, key.2, height, tx);
+            }
+        }
+    }
+
+    fn shared_ferries(&self, local: Peer, peer: Peer, strand: Strand) -> BTreeSet<Hash> {
+        if linked(&self.network, local, peer)
+            && let (Ok(observer), Ok(coordinator)) =
+                (self.network.node(local), self.network.node(peer))
+        {
+            return FerryReputation::shared_public(observer, coordinator, strand);
+        }
+        BTreeSet::new()
+    }
+
+    fn sample_ferries(&mut self) {
+        let mut samples = BTreeMap::new();
+        for (_, local, peer, strand) in self.ferries.scores.keys() {
+            samples
+                .entry((*local, *peer, *strand))
+                .or_insert_with(|| self.shared_ferries(*local, *peer, *strand));
+        }
+        for ((_, local, peer, strand), score) in &mut self.ferries.scores {
+            score.observe_public(*strand, &samples[&(*local, *peer, *strand)]);
+        }
     }
 
     pub(super) fn refresh_ferries(&mut self) -> Result<()> {
-        let clock = self.network.elapsed_ms();
-        let scores = &mut self.ferries.scores;
-        let mut ready = Vec::new();
-        self.ferries.waiting.retain(|&key @ (peer, _), wait| {
-            let mut expired = BTreeSet::new();
-            wait.clients.retain_mut(|c| {
-                let seat = c.seat();
-                if linked(&self.network, c.local, peer)
-                    && let Some(w) = self.wallets.get(&c.name)
-                    && c.current(&self.network, peer, &w.wallet).is_ok()
-                {
-                    if c.until > clock {
-                        return true;
-                    }
-                    expired.insert(c.name.clone());
-                }
-                wait.public.withdraw(seat.output());
-                false
+        self.sample_ferries();
+        let network = &mut self.network;
+        self.ferries
+            .active
+            .retain(|key| self.renewals.contains_key(key));
+        self.ferries
+            .signed
+            .retain(|&(strand, _), &mut (local, anchor)| {
+                network
+                    .node(local)
+                    .is_ok_and(|n| n.ledger(strand).period_anchor() == anchor)
             });
-            for name in expired {
-                scores.entry((name, peer)).or_default().expired += 1;
-            }
-            if wait.clients.len() == BATCH_SIZE
-                && wait
-                    .clients
-                    .iter()
-                    .all(|c| c.checked[0].0 == c.checked[1].0)
-            {
-                ready.push(key);
-            }
-            !wait.clients.is_empty()
+        let previous = self.ferries.boarded.len();
+        self.ferries
+            .boarded
+            .retain(|seat, _| self.ferries.signed.contains_key(seat));
+        if previous != self.ferries.boarded.len() {
+            let tracked = self
+                .ferries
+                .boarded
+                .values()
+                .map(|(_, key)| *key)
+                .collect::<BTreeSet<_>>();
+            self.ferries
+                .submitted
+                .retain(|key, _| tracked.contains(key));
+        }
+        self.ferries.watching.retain(|key, (round, _)| {
+            self.renewals.contains_key(key)
+                || running(network, key.0, key.1)
+                    .and_then(current_round)
+                    .is_ok_and(|r| r.contains_partition(*round))
         });
-        self.ferries.active.retain(|key, active| {
-            if !self.renewals.contains_key(key) {
-                return false;
-            }
-            if !self.wallets.contains_key(&active.name) {
-                self.renewals.remove(key);
-                eprintln!(
-                    "Lid wallet closed. Discarding local ferry {}.",
-                    mining::hex(&key.2)
+        network.prune_ferry_signals();
+        let mut retry = Vec::new();
+        self.ferries.waiting.retain(|&(strand, id), c| {
+            let Ok(chain) = running(network, c.local, strand) else {
+                c.withdraw(network, strand, id);
+                return true;
+            };
+            if c.plan.seat().check(chain).is_err() || chain.ferry_redeemed(id) {
+                println!(
+                    "Removing stale renewal for {} at {} {}.",
+                    c.name,
+                    block_number(id.height),
+                    id.index
                 );
+                c.withdraw(network, strand, id);
                 return false;
             }
+            let open = self.wallets.contains_key(&c.name);
+            if !chain.ferry_registered(id) {
+                if !open {
+                    return true;
+                }
+                if !chain.can_register_for_matching() {
+                    println!("No registration window left for {} before expiry.", c.name);
+                    c.withdraw(network, strand, id);
+                    return false;
+                }
+                if c.last_tip != chain.tip()
+                    && let Some(tx) = c.plan.registration()
+                {
+                    retry.push((c.local, tx.clone()));
+                }
+                c.last_tip = chain.tip();
+                return true;
+            }
+            c.last_tip = chain.tip();
             true
         });
-        for key in ready {
-            if self.renewals.len() >= 32 {
+        for (local, tx) in retry {
+            if let Err(error) = self.network.submit(local, tx) {
+                eprintln!(
+                    "Original registration could not be relayed ({error}). No new fee authorized."
+                );
+            }
+        }
+        let groups = self.refresh_readiness();
+        for group in groups.ready_first() {
+            if self.renewals.len() >= MAX_BATCHES {
                 break;
             }
-            let wait = self.ferries.waiting.remove(&key).expect("ready ferry");
-            self.board(key.0, wait.clients[0].seat().strand(), wait)?;
+            if let Err(error) = self.board(group) {
+                eprintln!("Automatic ferry could not complete ({error}).");
+            }
         }
+        self.sample_ferries();
         Ok(())
     }
 
-    /// The other 63 can be offline. Never silently substitute their partners.
     pub(super) fn reclose_ferries(&mut self) {
-        for (key @ &(peer, strand, _), active) in &mut self.ferries.active {
-            if peer != self.selected || !linked(&self.network, active.local, peer) {
+        let keys = self.ferries.active.iter().copied().collect::<Vec<_>>();
+        for key @ (peer, strand, directory) in keys {
+            if peer != self.selected {
                 continue;
             }
-            let Some(batch) = self.renewals.get_mut(key) else {
+            let Some(batch) = self.renewals.get_mut(&key) else {
                 continue;
             };
             if batch.commitment().is_ok() {
                 continue;
             }
-            let mut refresh = || -> Result<PendingLid> {
-                let wallet = &self
-                    .wallets
-                    .get(&active.name)
-                    .ok_or(Error("lid wallet closed"))?
-                    .wallet;
-                let view = running(&self.network, active.local, strand)?;
-                let chain = running(&self.network, peer, strand)?;
-                if view.tip() != chain.tip() {
-                    return Err(Error("sync the lid wallet before preparing work"));
-                }
-                let pending = active.lid.sign(wallet, view)?;
-                batch.close(chain, pending.lid().clone())?;
-                Ok(pending)
-            };
-            match refresh() {
-                Ok(lid) => active.pending = lid,
-                Err(e) => eprintln!("Ferry {} skipped ({e})", mining::hex(&key.2)),
+            let result = running(&self.network, peer, strand)
+                .and_then(|chain| batch.close(chain))
+                .and_then(|()| {
+                    self.ferry_outcome(key, true);
+                    self.submit_batch(key)
+                });
+            if let Err(error) = result {
+                eprintln!("Ferry {} skipped ({error})", mining::hex(&directory));
             }
         }
-    }
-
-    pub(super) fn open_ferry(
-        &mut self,
-        key: BatchKey,
-        solution: &xad::ticket::Solution,
-    ) -> Result<bool> {
-        let Some(active) = self.ferries.active.get(&key) else {
-            return Ok(false);
-        };
-        if !linked(&self.network, active.local, key.0) {
-            return Err(Error("lid wallet disconnected"));
-        }
-        let batch = self.renewals.get_mut(&key).ok_or(Error("missing ferry"))?;
-        let request = batch.request(solution)?;
-        let node = self.network.node(active.local)?;
-        let reply = active
-            .pending
-            .release(&request, node, engine(&mut self.engine)?)?;
-        batch.add_reply(reply)?;
-        let tx = batch.settle(running(&self.network, key.0, key.1)?)?;
-        self.network.submit(key.0, tx)?;
-        Ok(true)
     }
 }
 
@@ -453,21 +735,31 @@ mod tests {
     fn local_ferry_commands_do_not_create_empty_sessions() -> Result<()> {
         let mut console = Console::new()?;
         console.command(&["ferry", "status"])?;
+        console.command(&["ferry", "seats", "0"])?;
+        console.command(&["ferry", "pool", "0"])?;
         console.command(&["node", "new", "7"])?;
         assert!(!linked(&console.network, 0, 7));
         console.command(&["connect", "7"])?;
         assert!(linked(&console.network, 0, 7));
         for cmd in [
             &["ferry", "join", "alice", "7", "0", "1", "2"][..],
-            &["ferry", "lid", "alice", "7", "0", "1", "2"],
+            &["ferry", "register", "alice", "0", "1", "2"],
+            &["ferry", "roster", "0", "1", "2"],
             &["ferry", "leave", "alice", "0", "1", "2"],
             &["ferry", "score", "missing"],
             &["ferry", "join"],
+            &["renew"],
+            &["renew", "alice", "0", "1", "2"],
+            &["ferry", "propose", "0", "1", "2"],
+            &["ferry", "prefer", "alice", "0", "1", "2"],
+            &["ferry", "choices", "0", "1", "2"],
+            &["ferry", "ready", "alice", "0", "1", "2"],
+            &["ferry", "review", "alice", "7", "0", "1", "2", "00"],
         ] {
             assert!(console.command(cmd).is_err());
         }
         console.command(&["tick", "300000"])?;
-        assert_eq!(console.network.elapsed_ms(), RESERVATION_MS);
+        assert_eq!(console.network.elapsed_ms(), 300_000);
         assert!(console.ferries.waiting.is_empty());
         assert!(console.ferries.active.is_empty());
         assert!(console.ferries.scores.is_empty());
@@ -475,27 +767,36 @@ mod tests {
     }
 
     #[test]
-    fn score_measures_service_per_wallet_and_peer() {
-        let mut ferries = Ferries::default();
-        let alice = ferries.scores.entry(("alice".into(), 5)).or_default();
-        alice.closed += 1;
-        alice.expired += 1;
-        assert_eq!(alice.value(), 1);
-        alice.expired += 1;
-        assert_eq!(alice.value(), 0);
-        alice.invalid += 1;
-        assert_eq!(alice.value(), -3);
-        assert_eq!(
-            ferries
-                .scores
-                .entry(("alice".into(), 6))
-                .or_default()
-                .value(),
-            0
-        );
-        assert_eq!(
-            ferries.scores.entry(("bob".into(), 5)).or_default().value(),
-            0
-        );
+    fn renewal_keeps_registration_and_settlement_fees_separate() -> Result<()> {
+        let options = [
+            "bob",
+            "fee",
+            "5",
+            "payer",
+            "carol",
+            "registration-fee",
+            "0.0002XAD",
+        ];
+        let (terms, payer, fee) = renewal_options("alice", &options)?;
+        assert_eq!(terms, &["bob", "fee", "5"]);
+        assert_eq!((payer, fee), ("carol", 2));
+        let (_, payer, fee) = renewal_options("alice", &[])?;
+        assert_eq!((payer, fee), ("alice", PAYMENT_FEE));
+        assert!(renewal_options("alice", &["registration-fee", "0"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn registration_charges_each_seat_and_allows_a_sponsor() -> Result<()> {
+        let (pairs, payer, fee) = registration_terms("alice", &["1", "2", "3", "4"])?;
+        assert_eq!(pairs, &["1", "2", "3", "4"]);
+        assert_eq!((payer, fee), ("alice", 2));
+        let (pairs, payer, fee) =
+            registration_terms("alice", &["1", "2", "payer", "bob", "fee", "0.0015XAD"])?;
+        assert_eq!(pairs, &["1", "2"]);
+        assert_eq!((payer, fee), ("bob", 15));
+        assert!(registration_terms("alice", &["1", "2", "3", "4", "fee", "1"]).is_err());
+        assert!(registration_terms("alice", &["1", "2", "fee", "0"]).is_err());
+        Ok(())
     }
 }

@@ -9,10 +9,10 @@ pub(crate) const MAX_LEVEL: u8 = 10;
 const BASE_BITS: u32 = 12;
 const COUNTER_BITS: u32 = 28;
 const RESERVATION_BITS: u32 = 12;
-const LID_BITS: u32 = 23;
+const CLOSING_BITS: u32 = 23;
 const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < COUNTER_BITS);
-const _: () = assert!(RESERVATION_BITS < LID_BITS && LID_BITS < 32);
-const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < LID_BITS);
+const _: () = assert!(RESERVATION_BITS < CLOSING_BITS && CLOSING_BITS < 32);
+const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < CLOSING_BITS);
 
 fn meets_target(digest: Hash, bits: u32) -> bool {
     let prefix = u32::from_be_bytes(digest[..4].try_into().expect("four hash bytes"));
@@ -36,7 +36,7 @@ impl FerryWork {
             ),
             Self::Close => (
                 b"renewal/close-work/v1",
-                LID_BITS,
+                CLOSING_BITS,
                 "invalid renewal closing work",
             ),
         };
@@ -138,7 +138,7 @@ impl Transaction {
             !matches!(self.projection, Projection::Batch(_)),
             "expected individual payment",
         )?;
-        super::check_payment_fee(self.fee(), 1)?;
+        self.projection.check_fee(self.fee())?;
         if self.core.stamp.bits() == 0 {
             return Ok(());
         }
@@ -149,7 +149,7 @@ impl Transaction {
 
 #[test]
 fn ferry_work_targets() {
-    for (bits, expected) in [(RESERVATION_BITS, 12), (LID_BITS, 23)] {
+    for (bits, expected) in [(RESERVATION_BITS, 12), (CLOSING_BITS, 23)] {
         let mut digest = [0xff; 32];
         let limit = u32::MAX >> expected;
         digest[..4].copy_from_slice(&limit.to_be_bytes());

@@ -315,8 +315,10 @@ pub(in crate::transaction) fn verify(
         return verify_swap(view, lock, tx, proof);
     }
     require(
-        matches!(tx.projection, Projection::Current | Projection::Member(_))
-            && tx.actions().all(|a| matches!(a, Action::Ordinary)),
+        matches!(
+            tx.projection,
+            Projection::Current | Projection::Registration(_) | Projection::Member(_)
+        ) && tx.actions().all(|a| matches!(a, Action::Ordinary)),
         "wrong compact transfer mode",
     )?;
     let rings = tx.rings().copied().collect::<Vec<_>>();

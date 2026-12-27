@@ -17,7 +17,8 @@ use crate::protocol::{
 };
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
 use crate::transaction::{
-    BATCH_SIZE, Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, PAYMENT_LIMIT, Transaction, View,
+    BATCH_SIZE, Effects, MAX_INPUTS, MIN_BATCH_FEE, MIN_SIGNED_INPUT_BYTES, PAYMENT_FEE,
+    PAYMENT_LIMIT, Transaction, View, check_fee_bounds,
 };
 use crate::{Error, Hash, Result, require};
 use rand_core::CryptoRngCore;
@@ -287,15 +288,19 @@ impl Master {
         let count = payments
             .iter()
             .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
+        let batches = payments.iter().filter(|s| s.is_batch()).count();
         require(
-            payments.iter().filter(|s| s.is_batch()).count() <= self.ticket.renewals().len(),
+            batches <= self.ticket.renewals().len(),
             "missing renewal ticket commitments",
         )?;
         let fees = self.pool.fees();
         if count == 0 {
             require(fees == 0, "fees without payments")?;
         } else {
-            crate::transaction::check_payment_fee(fees, count)?;
+            // Each batch already contributes BATCH_SIZE signed payments to count.
+            let ordinary = count - batches * BATCH_SIZE;
+            let minimum = ordinary as u64 * PAYMENT_FEE + batches as u64 * MIN_BATCH_FEE;
+            check_fee_bounds(fees, minimum)?;
         }
         if self.height <= BOOTSTRAP_HEIGHTS {
             require(

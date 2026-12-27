@@ -9,10 +9,9 @@ use crate::protocol::{
     HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, SpendAges, Strand,
     first_retained, linear_height, next_height, previous_period, subsidy,
 };
-use crate::transaction::{BATCH_SIZE, RENEWAL_FEE};
+use crate::transaction::MIN_BATCH_FEE;
 use crate::{Error, Result, require};
 
-const BATCH_FEES: u64 = BATCH_SIZE as u64 * RENEWAL_FEE;
 const _: () = assert!(RETAIN * INITIAL_SUBSIDY <= RETAINED_LIMIT);
 
 pub(super) fn opening_floor(height: u64) -> u64 {
@@ -300,7 +299,7 @@ fn check_batches(
 ) -> Result<()> {
     // Each signed member pays at least the minimum. The seal requires
     // a positive remainder for each indivisible batch.
-    let batch_fees = batches * BATCH_FEES;
+    let batch_fees = batches * MIN_BATCH_FEE;
     require(
         (moved == 0) == (batches == 0) && moved >= batch_fees + batches && fees >= batch_fees,
         "inconsistent renewal batches",

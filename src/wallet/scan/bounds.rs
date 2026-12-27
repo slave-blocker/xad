@@ -256,7 +256,7 @@ fn compute_bound(
 mod tests {
     use super::*;
     use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId};
-    use crate::transaction::BATCH_SIZE;
+    use crate::transaction::{BATCH_SIZE, MIN_BATCH_FEE};
     use crate::wallet::scan::maturity::Activity;
 
     #[test]
@@ -305,13 +305,13 @@ mod tests {
     #[test]
     fn a_renewal_batch_can_pay_64_buyers() -> Result<()> {
         let net = BATCH_SIZE as u64 * 99;
-        let moved = net + BATCH_SIZE as u64;
+        let moved = net + MIN_BATCH_FEE;
         let activity = Activity {
             inputs: BATCH_SIZE,
             payments: BATCH_SIZE,
             outputs: BATCH_SIZE,
             moved: moved.into(),
-            fees: BATCH_SIZE as u128,
+            fees: u128::from(MIN_BATCH_FEE),
         };
         for buyers in [1, BATCH_SIZE as u64] {
             let limits = Period::default().payment_limits(SPEND_AGE, moved, activity)?;

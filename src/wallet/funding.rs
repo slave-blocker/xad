@@ -75,7 +75,7 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// One of the 63 independent contributions. Never send the source ID.
+    /// Sign only the assigned group from the current confirmed snapshot.
     pub fn renewal_submission(
         &self,
         chain: &Ledger,
@@ -91,7 +91,7 @@ impl Wallet {
         id: OutputId,
         recipient: Address,
     ) -> Result<transaction::RenewalSubmission> {
-        self.renewal_submission_to_with_fee(chain, id, recipient, transaction::PAYMENT_FEE)
+        self.renewal_submission_to_with_fee(chain, id, recipient, transaction::RENEWAL_FEE)
     }
 
     /// The selected fee is public. The recipient receives the converted
@@ -103,40 +103,87 @@ impl Wallet {
         recipient: Address,
         fee: u64,
     ) -> Result<transaction::RenewalSubmission> {
-        let spend = self.renewal_spend(chain, id, fee)?;
-        transaction::RenewalSubmission::for_coin(chain, spend, recipient, fee, self.work_level)
+        let roster = chain
+            .matched_ferry(id)?
+            .ok_or(Error("waiting for a matched ferry"))?;
+        self.sign_ferry(chain, &roster, id, recipient, fee)
     }
 
-    /// The last sender signs the collector's prefix for exactly one parent.
-    pub fn renewal_lid(
+    /// Authorize registration without handing a sponsor any spending authority.
+    pub fn ferry_reservation(
         &self,
         chain: &Ledger,
         id: OutputId,
-        recipient: Address,
-        fee: u64,
-        prefix: Hash,
-    ) -> Result<transaction::PendingLid> {
-        let spend = self.renewal_spend(chain, id, fee)?;
-        transaction::PendingLid::for_coin(chain, spend, recipient, fee, self.work_level, prefix)
+    ) -> Result<transaction::FerryReservation> {
+        let spend = self.renewal_spend(chain, id, transaction::RENEWAL_FEE)?;
+        transaction::FerryReservation::new(chain, &spend)
     }
 
-    /// Reserve an old receipt without choosing its ring partners in advance.
-    /// The role, bid, recipient and work level cannot be set by the collector.
-    pub fn reserve_ferry(
+    /// Pay from this wallet's current-period funds. The old receipts stay
+    /// untouched until their owners independently sign the actual ferry.
+    pub fn register_ferry(
         &self,
         chain: &Ledger,
+        mut seats: Vec<transaction::FerryReservation>,
+        fee: u64,
+    ) -> Result<Transaction> {
+        require(
+            chain.can_register_for_matching(),
+            "no remaining ferry snapshot before expiry",
+        )?;
+        require(
+            (1..=transaction::BATCH_SIZE).contains(&seats.len()),
+            "expected 1 to 64 ferry registrations",
+        )?;
+        transaction::check_payment_fee(fee, seats.len())?;
+        seats.sort_unstable_by_key(transaction::FerryReservation::output);
+        let (inputs, change) = self.payment_inputs(chain, 1, fee)?;
+        let amount = change.checked_add(1).ok_or(Error("change overflow"))?;
+        transaction::build_payment(
+            chain,
+            &chain.decoys(),
+            &inputs,
+            &mut [Payment::ordinary(self.address(), amount)],
+            fee,
+            self.work_level,
+            Some(seats),
+            &mut OsRng,
+        )
+    }
+
+    pub fn check_ferry(&self, chain: &Ledger, id: OutputId, fee: u64) -> Result<()> {
+        require(
+            chain.ferry_registered(id),
+            "unconfirmed or redeemed ferry seat",
+        )?;
+        let spend = self.renewal_spend(chain, id, fee)?;
+        require(
+            spend.units(chain.next_scale())? > fee,
+            "renewal does not cover fee",
+        )
+    }
+
+    pub fn sign_ferry(
+        &self,
+        chain: &Ledger,
+        roster: &transaction::FerryRoster,
         id: OutputId,
-        round: Hash,
         recipient: Address,
         fee: u64,
-        lid: bool,
-    ) -> Result<transaction::FerryBooking> {
+    ) -> Result<transaction::RenewalSubmission> {
         let spend = self.renewal_spend(chain, id, fee)?;
-        transaction::FerryBooking::new(chain, &spend, round, recipient, fee, self.work_level, lid)
+        transaction::RenewalSubmission::for_roster(
+            chain,
+            roster,
+            spend,
+            recipient,
+            fee,
+            self.work_level,
+        )
     }
 
     pub(crate) fn renewal_spend(&self, chain: &Ledger, id: OutputId, fee: u64) -> Result<Spend> {
-        check_fee(fee)?;
+        transaction::check_fee_bounds(fee, transaction::RENEWAL_FEE)?;
         require(
             older_period(chain.first_height(), chain.next_height())
                 == Some(previous_period(id.height)),

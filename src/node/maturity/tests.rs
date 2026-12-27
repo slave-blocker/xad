@@ -46,7 +46,7 @@ fn checkpoint_cannot_omit_a_retained_ticket_dependency() -> Result<()> {
     Ok(())
 }
 
-// Called by the signed 64-wallet test with a pruned first master.
+// Called by the signed 64-wallet test with a pruned renewal master.
 pub(crate) fn respend_renewal(ledger: Ledger, receiver: &Wallet, net: u64) -> Result<()> {
     let mut node = Node::new();
     let local = ledger.strand();
@@ -77,7 +77,10 @@ pub(crate) fn respend_renewal(ledger: Ledger, receiver: &Wallet, net: u64) -> Re
     assert_eq!(receiver.balance(chain)?.spendable, u128::from(net));
     let buyer = Wallet::new();
     let tx = receiver.send(chain, buyer.address(), net - 1, 1)?;
-    assert!(tx.references().all(|id| id.height == h));
+    assert!(
+        tx.references()
+            .any(|id| id.height == h && id.index == crate::protocol::FIRST_PAYMENT_INDEX)
+    );
     node.submit(tx, 0)?;
     let time = (h + 1) * 120;
     let old = node.assemble(test_solution_for(stale, local), time, &miner)?;
@@ -396,7 +399,7 @@ fn reward_release_requires_sixty_and_tracks_the_spending_ticket() -> Result<()> 
 }
 
 #[test]
-fn last_payment_and_reward_can_renew_in_the_first_master_after_wrap() -> Result<()> {
+fn last_payment_and_reward_mature_before_ferry_registration_after_wrap() -> Result<()> {
     use crate::protocol::{FIRST_PAYMENT_INDEX, MAX_HEIGHT, OutputId, REWARD_AGE};
 
     let mut node = Node::new();
@@ -451,11 +454,46 @@ fn last_payment_and_reward_can_renew_in_the_first_master_after_wrap() -> Result<
             );
         }
     }
+    let view = node.ledger(local);
+    let pass = miner.ferry_reservation(view, reward)?;
+    assert_eq!(pass.output(), reward);
+    assert!(Wallet::new().ferry_reservation(view, reward).is_err());
+    assert!(miner.check_ferry(view, reward, 2).is_err());
+    // The old reward itself cannot finance its registration.
+    assert!(miner.register_ferry(view, vec![pass], 1).is_err());
     let tips = node.tips();
     let first = mine(&mut node, local, tips, 240, &miner)?;
     assert_eq!(first.master().payment_age(), 1);
     assert_eq!(first.master().spend_ages().reward, 1);
     assert_eq!(node.ledger(local).next_spend_ages().reward, 2);
+
+    // Once a current reward matures, the owner can start a renewal and
+    // resume the paid seat without creating a second registration.
+    for i in REWARD_AGE..2 * REWARD_AGE - 1 {
+        let tips = node.tips();
+        mine(&mut node, side, tips, 120 * i, &miner)?;
+    }
+    let receiver = Wallet::new();
+    let view = node.ledger(local);
+    assert!(
+        miner
+            .renew(view, reward, receiver.address(), 1, &miner, 1)
+            .is_err()
+    );
+    let plan = miner.renew(view, reward, receiver.address(), 2, &miner, 1)?;
+    let tx = plan.registration().expect("unregistered output");
+    assert_eq!(tx.fee(), 1);
+    node.submit(tx.clone(), 0)?;
+    let tips = node.tips();
+    let paid = mine(&mut node, local, tips, 360, &miner)?;
+    assert_eq!(paid.transactions().count(), 1);
+    let view = node.ledger(local);
+    assert!(view.ferry_registered(reward));
+    assert!(miner.check_ferry(view, reward, 1).is_err());
+    miner.check_ferry(view, reward, 2)?;
+    let resume = miner.renew(view, reward, receiver.address(), 5, &miner, 2)?;
+    assert!(resume.registration().is_none());
+    assert_eq!(plan.seat(), resume.seat());
     Ok(())
 }
 

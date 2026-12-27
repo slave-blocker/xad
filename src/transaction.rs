@@ -15,11 +15,14 @@ use crate::protocol::{OutputId, References, Strand, previous_period};
 use crate::{Error, Hash, RING_SIZE, Result, require, select};
 use rand::seq::SliceRandom;
 use rand_core::CryptoRngCore;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
-/// Default and minimum fee in atoms per signed payment, including a renewal member.
+/// Default and minimum fee in atoms per ordinary payment or registered seat.
 pub const PAYMENT_FEE: u64 = 1;
+/// Default and minimum fee in atoms per signed renewal, paid on settlement.
+pub const RENEWAL_FEE: u64 = 2;
+pub const MIN_BATCH_FEE: u64 = BATCH_SIZE as u64 * RENEWAL_FEE;
 
 /// Limit per payment. Every renewal member is a separate 1 → 1 payment.
 pub const PAYMENT_LIMIT: usize = 2;
@@ -32,10 +35,8 @@ pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
     RING_SIZE * 2 + 1 + 2 * WIDTH + (RING_SIZE + 2) * WIDTH;
 mod expiry;
 mod renewal;
-pub(crate) use renewal::RENEWAL_FEE;
 pub use renewal::{
-    BATCH_SIZE, Ferry, FerryBooking, FerryLid, FerryReservation, FerryRoster, FerrySeat,
-    PendingLid, RenewalBatch, RenewalLid, RenewalReply, RenewalRequest, RenewalSubmission,
+    BATCH_SIZE, FerryReservation, FerryRoster, FerrySeat, RenewalBatch, RenewalSubmission,
 };
 mod references;
 mod wire;
@@ -52,15 +53,26 @@ pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
 const VERSION: u8 = 10;
 
-/// An admissible fee leaves room for a positive payment.
 pub(crate) fn check_payment_fee(fee: u64, signed: usize) -> Result<()> {
+    check_fee_bounds(fee, PAYMENT_FEE * signed as u64)
+}
+
+/// An admissible fee leaves room for a positive payment.
+pub(crate) fn check_fee_bounds(fee: u64, minimum: u64) -> Result<()> {
     require(
-        (PAYMENT_FEE * signed as u64..crate::amount::CAPACITY).contains(&fee),
+        (minimum..crate::amount::CAPACITY).contains(&fee),
         "payment fee outside monetary bounds",
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FerryState {
+    Registered,
+    Redeemed,
+}
+
 pub(crate) trait View {
+    fn ferry_state(&self, id: OutputId) -> Option<FerryState>;
     fn strand(&self) -> Strand;
     fn next_height(&self) -> u64;
     fn spend_ages(&self) -> crate::protocol::SpendAges {
@@ -241,12 +253,30 @@ struct PaymentProof {
 
 #[derive(Default, Clone)]
 pub(crate) struct Effects {
+    pub seats: BTreeMap<OutputId, FerryState>,
     pub images: BTreeSet<Compressed>,
     pub locks: BTreeSet<OutputId>,
     pub keys: BTreeSet<Compressed>,
 }
 
 impl Effects {
+    // All checks use the parent. Registrations in this same block can
+    // never satisfy a redemption, regardless of transaction ordering.
+    pub fn check_seats(&self, view: &impl View) -> Result<()> {
+        for (&id, &state) in &self.seats {
+            match state {
+                FerryState::Registered => {
+                    require(view.ferry_state(id).is_none(), "seat already registered")?
+                }
+                FerryState::Redeemed => require(
+                    view.ferry_state(id) == Some(FerryState::Registered),
+                    "unconfirmed or redeemed ferry seat",
+                )?,
+            }
+        }
+        Ok(())
+    }
+
     pub fn add_output(&mut self, view: &impl View, output: &Output) -> Result<()> {
         require(output.scale() == view.next_scale(), "wrong output scale")?;
         output.check_window(view.next_height())?;
@@ -262,6 +292,9 @@ impl Effects {
 
     /// Only accepted, disjoint payments can be removed from a pool.
     pub(crate) fn forget(&mut self, tx: &Transaction) {
+        for id in tx.ferry_changes().keys() {
+            self.seats.remove(id);
+        }
         for image in tx.images() {
             self.images.remove(&image);
         }
@@ -283,6 +316,11 @@ impl Effects {
             "duplicate swap settlement",
         )?;
         require(self.keys.is_disjoint(&next.keys), "duplicate destination")?;
+        require(
+            next.seats.keys().all(|id| !self.seats.contains_key(id)),
+            "conflicting ferry seat",
+        )?;
+        self.seats.extend(next.seats);
         self.images.extend(next.images);
         self.locks.extend(next.locks);
         self.keys.extend(next.keys);
@@ -327,7 +365,11 @@ impl Transaction {
     }
 
     pub(crate) fn references(&self) -> impl Iterator<Item = OutputId> + '_ {
-        self.core.inputs.iter().flat_map(|item| item.ids)
+        self.core.inputs.iter().flat_map(|item| item.ids).chain(
+            self.ferry_registrations()
+                .iter()
+                .map(FerryReservation::output),
+        )
     }
 
     pub(crate) fn rings(&self) -> impl Iterator<Item = &References> {
@@ -381,6 +423,7 @@ impl Transaction {
             require(seal.parent == view.tip(), "stale renewal parent")?;
         }
         let mut changes = Effects::default();
+        self.check_ferry(view, &mut changes)?;
         for input in &self.core.inputs {
             let image = input.image.compress();
             require(
@@ -421,7 +464,10 @@ impl Transaction {
             seal.verify(self, view)?;
         } else {
             require(
-                matches!(self.projection, Projection::Current),
+                matches!(
+                    self.projection,
+                    Projection::Current | Projection::Registration(_)
+                ),
                 "incomplete renewal",
             )?;
             self.check_sender_work()?;
@@ -583,6 +629,20 @@ pub(crate) fn build_with_work(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
+    build_payment(view, index, spends, payments, fee, level, None, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_payment(
+    view: &impl View,
+    index: &[OutputId],
+    spends: &[Spend],
+    payments: &mut [Payment],
+    fee: u64,
+    level: WorkLevel,
+    registrations: Option<Vec<FerryReservation>>,
+    rng: &mut impl CryptoRngCore,
+) -> Result<Transaction> {
     check_payment_fee(fee, 1)?;
     let mut nonce = [0; 32];
     rng.fill_bytes(&mut nonce);
@@ -633,7 +693,10 @@ pub(crate) fn build_with_work(
         &rings,
         outputs,
         openings,
-        Mode::Payment(nonce),
+        match registrations {
+            Some(seats) => Mode::Registration(nonce, seats),
+            None => Mode::Payment(nonce),
+        },
         fee,
         level,
         rng,
@@ -642,6 +705,7 @@ pub(crate) fn build_with_work(
 
 enum Mode {
     Payment(Hash),
+    Registration(Hash, Vec<FerryReservation>),
     Member { directory: Hash, commitment: Hash },
 }
 
@@ -657,14 +721,18 @@ fn finish(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    check_payment_fee(fee, 1)?;
+    let (nonce, projection) = match mode {
+        Mode::Payment(nonce) => (nonce, Projection::Current),
+        Mode::Registration(nonce, seats) => (nonce, Projection::Registration(seats)),
+        Mode::Member {
+            directory,
+            commitment,
+        } => (commitment, Projection::Member(directory)),
+    };
+    projection.check_fee(fee)?;
     require(spends.len() == rings.len(), "wrong ring count")?;
     crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages())?;
     let scale = view.next_scale();
-    let nonce = match mode {
-        Mode::Payment(nonce) => nonce,
-        Mode::Member { commitment, .. } => commitment,
-    };
     let funding = if spends.iter().any(|s| s.action.lock().is_some()) {
         require(spends.len() == 1, "single swap settlement required")?;
         compact::settle_swap(&spends[0], &mut outputs, &openings, rng)?
@@ -706,11 +774,6 @@ fn finish(
             nonce,
             funding,
         }],
-    };
-    let projection = if let Mode::Member { directory, .. } = mode {
-        Projection::Member(directory)
-    } else {
-        Projection::Current
     };
     core.stamp = Stamp::solve(&core, &projection, level)?;
     let mut tx = Transaction {
