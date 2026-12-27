@@ -609,6 +609,9 @@ impl Wallet {
 }
 
 #[cfg(test)]
+mod settlement_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, RETAIN, SPEND_AGE, expiry};

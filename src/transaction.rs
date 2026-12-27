@@ -71,6 +71,9 @@ pub(crate) trait View {
     fn difficulty(&self) -> Result<u64>;
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
+    // Swaps settle in their funding period. Only a retained output can
+    // supply the lock binding, never an expired ring witness.
+    fn retained_output(&self, id: OutputId) -> Option<&Output>;
     fn credit(&self, id: OutputId) -> Option<Credit> {
         self.record(id)?.credit
     }
@@ -664,7 +667,7 @@ fn finish(
     };
     let funding = if spends.iter().any(|s| s.action.lock().is_some()) {
         require(spends.len() == 1, "single swap settlement required")?;
-        compact::settle_swap(&mut outputs, &openings, rng)?
+        compact::settle_swap(&spends[0], &mut outputs, &openings, rng)?
     } else {
         compact::prove(view, spends, rings, &mut outputs, &openings, fee, rng)?
     };

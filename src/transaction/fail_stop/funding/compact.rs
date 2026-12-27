@@ -307,15 +307,12 @@ pub(in crate::transaction) fn verify(
     tx: &Transaction,
     proof: &FundingProof,
 ) -> Result<()> {
-    if tx.actions().any(|a| a.lock().is_some()) {
+    if let Some(lock) = tx.actions().find_map(|a| a.lock()) {
         require(
             tx.core.inputs.len() == 1 && matches!(tx.projection, Projection::Current),
             "invalid swap settlement",
         )?;
-        let output = check_single(tx, SWAP_BOUNDS)?;
-        let mut reader = Reader::new(proof.as_bytes());
-        KEYS.verify(&mut reader, &[output], CAPACITY)?;
-        return require(reader.remaining() == 0, "trailing swap range");
+        return verify_swap(view, lock, tx, proof);
     }
     require(
         matches!(tx.projection, Projection::Current | Projection::Member(_))
@@ -391,43 +388,70 @@ const SWAP_BOUNDS: Bounds = Bounds {
     first_split: false,
 };
 
-// A claim or refund consumes a named lock. The original Curve41417
-// statement handles that link. Establish the new credit's full interval
-// so later compact rings can include it without guessing its amount.
+// Both parties can open the same lock. Send only the difference of the
+// normalized masks multiplied by the range proof's fresh public point.
 pub(in crate::transaction) fn settle_swap(
+    spend: &Spend,
     outputs: &mut [Output],
     openings: &[(u64, Scalar)],
     rng: &mut impl CryptoRngCore,
 ) -> Result<FundingProof> {
-    let [(value, mask)] = openings else {
+    let ([output], &[(value, mask)]) = (outputs, openings) else {
         return Err(Error("one swap credit required"));
     };
-    set_single(outputs, *value, *mask, SWAP_BOUNDS)?;
+    require(
+        SWAP_BOUNDS.contains(value) && output.terms().is_none() && output.invoice.is_none(),
+        "invalid swap credit",
+    )?;
+    output.binding = Some(Box::new(Binding::normalized(value, mask)));
+    output.bounds = Some(SWAP_BOUNDS);
     let mut wire = Vec::new();
-    KEYS.prove(&mut wire, &[(*value, audit_mask(*mask))], CAPACITY, rng)?;
+    let blind = audit_mask(mask);
+    let multiplier = KEYS.prove(&mut wire, &[(value, blind)], CAPACITY, rng)?;
+    (multiplier * (audit_mask(spend.opening.mask) - blind)).encode(&mut wire);
     FundingProof::from_bytes(&wire)
 }
 
-fn set_single(outputs: &mut [Output], value: u64, mask: Scalar, bounds: Bounds) -> Result<()> {
-    require(
-        outputs.len() == 1 && value <= CAPACITY && outputs[0].terms().is_none(),
-        "wrong single credit",
-    )?;
-    outputs[0].binding = Some(Box::new(Binding::normalized(value, mask)));
-    outputs[0].bounds = Some(bounds);
+fn verify_swap(
+    view: &impl View,
+    lock: OutputId,
+    tx: &Transaction,
+    proof: &FundingProof,
+) -> Result<()> {
+    let locked = view
+        .retained_output(lock)
+        .filter(|o| o.terms().is_some() && o.bounds.is_some())
+        .and_then(|o| o.binding.as_deref())
+        .ok_or(Error("missing swap lock binding"))?;
+    let output = swap_credit(tx)?;
+    let mut reader = Reader::new(proof.as_bytes());
+    let multiplier = KEYS.verify(&mut reader, &[output], CAPACITY)?;
+    let difference = G2::decode(&mut reader)?;
+    require(reader.remaining() == 0, "trailing swap proof")?;
+
+    // After subtracting the output and fee, both coordinates must be
+    // multiples of the same mask direction. A nonzero multiplier and
+    // first basis coordinate fix that multiple in the first equation.
+    // The second equation then checks the amount independently of H.
+    let residual = *locked - output - Binding::public(tx.fee());
+    let basis = Binding::hidden([Fr::one(); 2]);
+    for (coordinate, direction) in residual.0.into_iter().zip(basis.0) {
+        check(&[(coordinate, multiplier), (-direction, difference)])?;
+    }
     Ok(())
 }
 
-fn check_single(tx: &Transaction, expected: Bounds) -> Result<Binding> {
-    let [o] = tx.outputs() else {
-        return Err(Error("wrong single credit count"));
+fn swap_credit(tx: &Transaction) -> Result<Binding> {
+    let [output] = tx.outputs() else {
+        return Err(Error("one swap credit required"));
     };
     require(
-        o.bounds == Some(expected) && o.terms().is_none() && o.invoice.is_none(),
-        "wrong single credit",
+        output.bounds == Some(SWAP_BOUNDS) && output.terms().is_none() && output.invoice.is_none(),
+        "invalid swap credit",
     )?;
-    o.binding
+    output
+        .binding
         .as_deref()
         .copied()
-        .ok_or(Error("missing single credit"))
+        .ok_or(Error("missing swap credit binding"))
 }

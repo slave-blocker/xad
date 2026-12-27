@@ -40,6 +40,9 @@ impl View for Chain {
         }
         Some(record)
     }
+    fn retained_output(&self, id: OutputId) -> Option<&Output> {
+        self.outputs.get(&id)
+    }
     fn spent(&self, _: &Compressed) -> bool {
         false
     }
@@ -208,12 +211,57 @@ fn payment_and_swap_settlement() {
         index: FIRST_PAYMENT_INDEX,
     };
     chain.outputs.insert(lock, output.clone());
-    chain.height = 71;
-    let claim = chain.spend(&buyer, lock, Action::Claim(lock, preimage), Role::Claim);
-    chain.pay(&[claim], vec![Payment::ordinary(buyer.address(), 399)]);
-    chain.height = terms.refund_at;
-    let refund = chain.spend(&owner, lock, Action::Refund(lock), Role::Refund);
-    chain.pay(&[refund], vec![Payment::ordinary(owner.address(), 399)]);
+    for (at, account, action, role) in [
+        (71, &buyer, Action::Claim(lock, preimage), Role::Claim),
+        (terms.refund_at, &owner, Action::Refund(lock), Role::Refund),
+    ] {
+        chain.height = at;
+        let spend = chain.spend(account, lock, action, role);
+        let mask = spend.opening.mask;
+        let tx = chain.pay(&[spend], vec![Payment::ordinary(account.address(), 399)]);
+        let received = tx.outputs()[0]
+            .open(account, chain.strand(), Role::Ordinary)
+            .unwrap();
+        assert_eq!(received.amount, 399);
+        check_swap_balance(&mut chain, lock, mask, &tx);
+    }
+}
+
+fn check_swap_balance(chain: &mut Chain, lock: OutputId, mask: Scalar, tx: &Transaction) {
+    use bls12_381::G2Projective;
+    use fail_stop::funding::Binding;
+    // Keep the signed transaction, Curve41417 commitment and range proof
+    // intact. Only the independent amount in the parent changes.
+    for amount in [399, 401] {
+        let binding = Binding::normalized(amount, mask);
+        chain.outputs.get_mut(&lock).unwrap().binding = Some(Box::new(binding));
+        assert_eq!(
+            tx.verify(chain).err(),
+            Some(Error("invalid proof equation"))
+        );
+    }
+    chain.outputs.get_mut(&lock).unwrap().binding = Some(Box::new(Binding::normalized(400, mask)));
+    let proof = &tx.core.proofs[0].funding;
+    let bytes = proof.as_bytes();
+    let range = &bytes[..bytes.len() - 96];
+    let incomplete = FundingProof::from_bytes(range).unwrap();
+    assert!(compact::verify(chain, tx, &incomplete).is_err());
+    let point = G2Projective::from_bytes(&bytes[range.len()..]).unwrap();
+    let mut altered = range.to_vec();
+    (point + G2Projective::generator()).encode(&mut altered);
+    let altered = FundingProof::from_bytes(&altered).unwrap();
+    assert!(compact::verify(chain, tx, &altered).is_err());
+    let mut extra = bytes.to_vec();
+    extra.push(0);
+    let extra = FundingProof::from_bytes(&extra).unwrap();
+    assert_eq!(
+        compact::verify(chain, tx, &extra).err(),
+        Some(Error("trailing swap proof"))
+    );
+    let mut changed_fee = tx.clone();
+    changed_fee.core.fee += 1;
+    assert!(compact::verify(chain, &changed_fee, proof).is_err());
+    tx.verify(chain).unwrap();
 }
 
 #[test]

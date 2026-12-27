@@ -105,11 +105,11 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// A compact record no longer contains the bodies needed to recheck their
-// individual sizes or work. Bind these rules to the local pin.
+// Pruning removes the sender work and settlement proofs. The local pin
+// must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
     hash(
-        b"snapshot/compact/sender-work/v10",
+        b"snapshot/compact/sender-work/swap-balance/v10",
         &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
     )
 }

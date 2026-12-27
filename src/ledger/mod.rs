@@ -708,6 +708,9 @@ impl View for Ledger {
             .map(|output| self.ring_record(id, output))
             .or_else(|| self.historical()?.witnesses.get(&id).copied())
     }
+    fn retained_output(&self, id: OutputId) -> Option<&Output> {
+        self.output(id)
+    }
     fn spent(&self, image: &Compressed) -> bool {
         self.images.contains_key(image) || self.historical().is_some_and(|b| b.spent(image))
     }

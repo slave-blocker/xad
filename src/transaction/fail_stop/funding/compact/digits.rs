@@ -412,17 +412,19 @@ impl Keys {
         })
     }
 
+    // Return the public nonzero multiplier for the swap balance equations.
     pub(super) fn prove(
         &self,
         out: &mut Vec<u8>,
         amounts: &[(u64, Fr)],
         max: u64,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<()> {
+    ) -> Result<G2> {
         require((1..=2).contains(&amounts.len()), "invalid split amounts")?;
         let places = plan(max)?;
         let t = Zeroizing::new(powers(nonzero(rng)));
-        (G2::generator() * t[1]).encode(out);
+        let multiplier = G2::generator() * t[1];
+        multiplier.encode(out);
         (self.w * t[2]).encode(out);
         for i in 1..=DEG {
             if includes(i) {
@@ -447,10 +449,10 @@ impl Keys {
             // Normalized masks have no transverse component.
             (G2::generator() * (t[1] * mask) + d * t[2]).encode(out);
         }
-        Ok(())
+        Ok(multiplier)
     }
 
-    pub(super) fn verify(&self, b: &mut Reader<'_>, credits: &[Binding], max: u64) -> Result<()> {
+    pub(super) fn verify(&self, b: &mut Reader<'_>, credits: &[Binding], max: u64) -> Result<G2> {
         require((1..=2).contains(&credits.len()), "invalid split credits")?;
         let places = plan(max)?;
         let g = G1::generator();
@@ -488,7 +490,7 @@ impl Keys {
             eq.extend([(g * mid - c1, t), (b1, link), (-p, e)]);
             check(&eq)?;
         }
-        Ok(())
+        Ok(t)
     }
 }
 

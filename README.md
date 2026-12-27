@@ -552,22 +552,31 @@ and wallet scans. It leaves balances and deadlines alone.
 | `refill 2 HEIGHT` | Restore available bodies inside a widened window. |
 | `audit 2` | Recheck retained proofs. Missing bodies must be available from a connected peer. |
 
-New blocks require full bodies. Local validation pins let a node resume
-from its own checked snapshot. An independent audit needs the original
+New blocks require full bodies. [Local validation pins](src/ledger/storage.rs)
+bind pruned records to the sender work and swap balance rules in effect
+when the node checked them. An independent audit needs the original
 proofs and enough history to check the relevant dependencies.
 
 ### Wallets and swaps
 
 Two funded wallets can use `offer`, `accept`, `fund` and `claim` to trade
 between strands. Each leg needs at least two atoms. A funding retry with
-no fee argument reuses the saved signed bid. The settlement fee must
-leave a positive receipt.
+no fee argument reuses the saved signed bid. The [wallet](src/wallet/swap.rs)
+requires the settlement fee to leave a positive receipt. The [consensus
+range proof](src/transaction/fail_stop/funding/compact.rs) includes zero.
+
+**The chain records encrypted amounts.** Both counterparties can open
+the lock. A claim or refund adds one 96-byte BLS12-381 point
+to its range proof so nodes can check `locked amount = new credit + fee`.
+The fee, lock ID, deadline and shared condition are public. A claim
+also reveals the preimage. Privacy of the combined proofs remains
+experimental.
 
 **Watch both clocks.** Each leg has its own refund height. A claim or
 `refund` must confirm in the lock's funding period. The wallet requires
 a 20-master refund margin before rollover. An unsettled lock cannot
 join a renewal batch. Delays and reorganizations can interfere with
-recovery. The shared swap condition links the two legs publicly.
+recovery. The shared condition links the two legs publicly.
 There is no background watcher.
 
 <details>
@@ -579,11 +588,9 @@ encrypted data in `.pending` before replacing `.current` and keeps one
 blocks another save. Preserve all three files. A backup can lack recent
 swap state.
 
-Legacy numbered files stay in place. Key-only vaults remain readable.
-Use the earlier software for vaults containing v7 swap sessions or
-saved pre-v10 funding transactions. A vault holds up to 4,096 swap
-sessions within a 16 MiB limit. Existing sessions remain available for
-recovery when the session limit blocks new offers.
+A vault holds up to 4,096 swap sessions within a 16 MiB limit. Existing
+sessions remain available for recovery when the session limit blocks
+new offers.
 
 [Wallet storage](src/wallet/vault.rs) · [Swap conditions](src/wallet/swap.rs)
 
@@ -612,14 +619,12 @@ still be uncertain. The strength of that privacy remains unproved.
 
 ### Payment proofs
 
-> **TL;DR — Knowing the discrete log of H alone cannot change the
-> ordinary payment balance equation.** XAD checks independently bound
-> amounts on BLS12-381, even if everyone knows the scalar `h` in
-> Curve41417's `H = hG`. For validated inputs
-> worth 10,000 atoms and a fee of 5, all outputs including change must
-> total **exactly 9,995 atoms**. Swap claims and refunds rely on Curve41417
-> for the amount link to the lock. A blanket guarantee against hidden
-> inflation under total cryptographic failure remains unproved.
+> **TL;DR — Ordinary payments, renewals, swap claims and refunds all
+> have an independent BLS12-381 balance check.** Knowing the scalar `h`
+> in Curve41417's `H = hG` leaves those equations unchanged. A lock of
+> 10,000 atoms settled with a fee of 5 must produce **exactly 9,995 atoms**.
+> A blanket guarantee against hidden inflation under total cryptographic
+> failure remains unproved.
 
 The [mempool](src/node/admission.rs) and [full block validator](src/block.rs)
 both [verify the embedded proofs](src/transaction.rs). The receiving
@@ -632,7 +637,7 @@ output's independent binding and bounds.
 | [Commitments and Bulletproofs+](src/crypto/range.rs) | The committed amounts balance with the public fee and the values lie within range. |
 | [Ordinary payments](src/transaction/fail_stop/funding/compact.rs) | The compact proof links selected ledger credits to one-use serials and checks that their sum equals outputs plus fee. This includes funding a swap lock. |
 | [Renewals](src/transaction/renewal.rs) | Validators check all 64 members, round down each amount subject to a reduction, and match new credits plus fees to the old pool debit. |
-| [Swap settlement](src/transaction.rs) | A claim or refund consumes a named lock once. The compact proof checks the new credit's range only. Curve41417 carries the balance check. |
+| [Swap settlement](src/transaction/fail_stop/funding/compact.rs) | A claim or refund consumes a named lock once. Two pairing equations match the new credit plus fee to the retained lock binding. The output also needs a range proof. |
 | [Public accounting](src/ledger/pools.rs) | Integer checks reject overdrafts. Only the scheduled miner subsidy and eligible prover reward add issuance. Fees come from existing funds. |
 
 **What is exact?** In the [independent binding](src/transaction/fail_stop/funding.rs),
@@ -743,7 +748,13 @@ cargo test --release --locked --offline --all-targets --all-features -- \
 
 The [relay tests](src/node/admission/tests.rs) use real signed payments
 and reserve bytes to simulate a full queue. The [block tests](src/block/packing/tests.rs)
-check the last byte of each payment. The [renewal tests](src/transaction/renewal/tests.rs)
+check the last byte of each payment. The [settlement checks](src/transaction/tests.rs)
+change the lock binding by one atom in either direction while keeping the
+signed claim or refund intact. The [two-wallet tests](src/wallet/swap/settlement_tests.rs)
+simulate ticket hashes and cover both claims and a timeout refund. One
+starts at synthetic cutoff seals with immediate pruning. The other starts
+at genesis and restores both full and pruned snapshots.
+The [renewal tests](src/transaction/renewal/tests.rs)
 use a synthetic period boundary and a simulated ticket hash to exercise
 signed batches, pruning and rollover. These checks do not simulate eight
 live strands mining through years of history.
