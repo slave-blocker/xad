@@ -320,6 +320,43 @@ Follow **one strand** from its first master block. Each month adds
 discards the oldest 16 months and keeps the newest 16. It takes just
 **16 more months** to fill up again.
 
+### How does a cutoff happen?
+
+**Accepting master 691,200 triggers the first cut.** Every node applies
+the cut automatically on that strand. It takes no extra block, mining
+ticket or reward.
+
+| Event | Master number | Masters retained after acceptance | Miner subsidy |
+|---|---:|---:|---:|
+| Two masters before the first cut | 691,198 | 691,198 | 26.4 XAD |
+| One master before the first cut | 691,199 | 691,199 | 26.4 XAD |
+| ✂️ First cut | 691,200 | 345,600 | 26.4 XAD |
+| First master after the cut | 1 | 345,601 | 0.6 XAD |
+| Second master after the cut | 2 | 345,602 | 0.6 XAD |
+
+When master 691,200 arrives, each [node](src/ledger/mod.rs) does three things.
+
+1. **Checks the block.** The node verifies the RandomX ticket, signature,
+   slave blocks, payments and rewards, including any prover payout.
+   This is the last master that can include [renewals](#renewing-a-balance)
+   from the oldest 16 months.
+2. **Applies the cut.** After accounting for those payments and rewards,
+   the node discards masters 1 through 345,600 and their slave blocks.
+   Unspent outputs left in that history expire permanently.
+3. **Seals the boundary.** The node keeps the records needed to verify
+   the surviving history. The next master, numbered **1**, names the
+   sealed master **691,200** as its parent.
+
+Every later cut follows the same steps after another 345,600 masters.
+The [mining subsidy](#rewards-and-payments) drops **once**. Master 691,200
+at the first cut earns the final 26.4 XAD subsidy. Every master after
+that earns 0.6 XAD, even when the number 691,200 comes around again.
+
+### One strand across five cuts
+
+The “before cut” and “after cut” rows show two moments during acceptance
+of **the same master**. The cut removes the oldest half of the history.
+
 Read the middle column from **oldest to newest**. The right column
 counts how many masters the strand holds at that moment. Genesis stays
 at block 0 and is excluded from the count.
@@ -352,10 +389,6 @@ At month 48, blocks 345,601 through 691,200 are now the oldest, so
 they go. Blocks 1 through 345,600 stay. This pattern repeats forever.
 Each payment signs the ID of the last master before its period, so
 nodes can tell the periods apart even when block numbers repeat.
-
-The [mining subsidy](#rewards-and-payments) drops **once**, from 26.4 to
-0.6 XAD per master immediately after the first cut. It stays there through
-every later cut.
 
 ### Renewing a balance
 
