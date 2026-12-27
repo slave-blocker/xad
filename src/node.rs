@@ -6,6 +6,8 @@ pub(crate) mod choice;
 mod funding;
 mod history;
 pub(crate) mod maturity;
+#[cfg(all(test, feature = "paid-checkpoints"))]
+mod payment_tests;
 pub use funding::FundingMode;
 use funding::{Checked, FundingCache};
 pub(crate) mod templates;
@@ -352,9 +354,14 @@ impl Node {
             solution
         };
         let ages = self.history.ticket_ages(strand, chain.next_height(), tips);
+        #[cfg(feature = "paid-checkpoints")]
+        let pays_prover = solution.candidate.prover_reward > 0;
+        #[cfg(not(feature = "paid-checkpoints"))]
+        let pays_prover = false;
         let (packing, _) = self.pools[strand.index()].select(
             chain,
             solution.extra_bytes(),
+            pays_prover,
             solution.ticket().renewals(),
             ages,
         );

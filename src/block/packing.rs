@@ -103,10 +103,16 @@ pub(crate) struct Packing {
 }
 
 impl Packing {
-    pub(crate) fn for_ticket(chain: &crate::ledger::Ledger, proof_bytes: usize) -> Self {
-        let limit = chain.weight_limit().saturating_sub(proof_bytes);
+    pub(crate) fn for_ticket(
+        chain: &crate::ledger::Ledger,
+        proof_bytes: usize,
+        pays_prover: bool,
+    ) -> Self {
+        // A ticket can reference a receipt without paying it on this strand.
+        let extra = proof_bytes + usize::from(pays_prover) * reward_bytes(chain.next_scale());
+        let limit = chain.weight_limit().saturating_sub(extra);
         let mut packing = Self::for_chain(chain, limit);
-        packing.weight += proof_bytes;
+        packing.weight += extra;
         packing
     }
 
@@ -136,10 +142,7 @@ impl Packing {
     fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale, carry: u64) -> Self {
         let carry_bytes = usize::from(carry > 0) * SLOT_BYTES;
         let fixed = EMPTY_MASTER + carry_bytes + SLAVE_HEADER + COINBASE_HEADER;
-        // Reserve space for the separate checkpoint output on the paid network.
-        let weight = fixed
-            + (MIN_BLOCK_OUTPUTS + usize::from(cfg!(feature = "paid-checkpoints")))
-                * reward_bytes(scale);
+        let weight = fixed + MIN_BLOCK_OUTPUTS * reward_bytes(scale);
         let remaining = limit.min(MAX_BLOCK_BYTES).saturating_sub(weight);
         Self {
             height,

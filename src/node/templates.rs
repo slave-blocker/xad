@@ -189,10 +189,11 @@ impl Pool {
         &self,
         chain: &Ledger,
         proof_bytes: usize,
+        pays_prover: bool,
         renewals: &[Hash],
         ages: crate::protocol::SpendAges,
     ) -> (Packing, BTreeSet<Hash>) {
-        let mut selected = Packing::for_ticket(chain, proof_bytes);
+        let mut selected = Packing::for_ticket(chain, proof_bytes, pays_prover);
         selected.ages = ages;
         let ranks: BTreeMap<_, _> = self
             .agreement
@@ -286,19 +287,24 @@ impl Node {
         let renewals = self.renewal_candidates([]);
         let extra = crate::ticket::renewal_bytes(&renewals);
         #[cfg(feature = "paid-checkpoints")]
-        let extra = {
-            let attachment = self.zerosync().filter(|proof| {
-                self.paid_terms().is_ok()
-                    && self
-                        .ledger(strand)
-                        .active_checkpoint()
-                        .is_none_or(|old| old.id() != proof.id())
+        let (extra, pays_prover) = {
+            let terms = self.paid_terms().ok();
+            let proof = self.zerosync().filter(|_| terms.is_some());
+            let attachment = proof.filter(|proof| {
+                self.ledger(strand)
+                    .active_checkpoint()
+                    .is_none_or(|old| old.id() != proof.id())
             });
-            extra + crate::zerosync::attachment_bytes(attachment)
+            let pays = proof.is_some_and(|p| p.paying_strand() == strand)
+                && terms.is_some_and(|(_, reward)| reward > 0);
+            (extra + crate::zerosync::attachment_bytes(attachment), pays)
         };
+        #[cfg(not(feature = "paid-checkpoints"))]
+        let pays_prover = false;
         let (_, ids) = pool.select(
             self.ledger(strand),
             extra,
+            pays_prover,
             &renewals,
             self.ledger(strand).next_spend_ages(),
         );
@@ -318,6 +324,7 @@ impl Node {
         let (_, mut required) = pool.select(
             chain,
             block.master().extra_bytes(),
+            block.master().prover_reward() > 0,
             block.master().renewals(),
             block.master().spend_ages(),
         );

@@ -1,5 +1,24 @@
 use super::*;
 
+#[cfg(feature = "paid-checkpoints")]
+#[test]
+fn paid_packing_charges_the_prover_output_only_when_due() -> Result<()> {
+    use crate::codec::Decode;
+    use crate::ledger::Ledger;
+    let first = Block::from_bytes(include_bytes!("../../../tests/paid/first.block"))?;
+    let ledger = Ledger::new(first.strand());
+    let overhead = first.master().extra_bytes();
+    assert_eq!(first.master().prover_reward(), 0);
+    let unpaid = Packing::for_ticket(&ledger, overhead, false);
+    assert_eq!(unpaid.weight, first.bytes().len());
+    assert_eq!(unpaid.remaining + unpaid.weight, ledger.weight_limit());
+    let paid = Packing::for_ticket(&ledger, overhead, true);
+    let slot = first.coinbase().outputs()[0].bytes().len();
+    assert_eq!(paid.weight, unpaid.weight + slot);
+    assert_eq!(paid.remaining + slot, unpaid.remaining);
+    Ok(())
+}
+
 #[test]
 fn sender_work_exact_tier_edges() -> Result<()> {
     for baseline in [300_000, 321_093] {
@@ -96,7 +115,11 @@ fn sender_work_controls_expansion_on_a_live_strand() -> Result<()> {
     let time = 91 * 120;
     let baseline = node.ledger(strand).weight_baseline();
     assert_eq!(baseline, 300_000);
-    let mut packing = Packing::for_ticket(node.ledger(strand), 0);
+    let mut packing = Packing::for_ticket(
+        node.ledger(strand),
+        test_solution(node.tips()).extra_bytes(),
+        false,
+    );
     let mut candidates = senders.iter_mut();
     while let Some(sender) = candidates.next() {
         let amount = MINER_SHARE + 1;

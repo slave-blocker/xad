@@ -24,7 +24,7 @@ payments (the mempool) and expiry calendar. Mining tickets tie the
 histories together. The Rust console runs a whole development network
 in one process, with no network sockets.
 
-[Run it](#build-and-run) · [Send a payment](#paying-an-offline-recipient) · [Fees and PoW](#sender-work-and-fees) · [Mining](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Cross the horizon](#renewing-a-balance) · [Check the supply](#checking-live-supply-after-a-cut) · [Proofs](#payment-proofs) · [Security](#security-disclaimer) · [Donate](#monero-donations)
+[Run it](#build-and-run) · [Send a payment](#paying-an-offline-recipient) · [Transaction sizes](#transaction-sizes) · [Fees and PoW](#sender-work-and-fees) · [Mining](#protocol) · [ZeroSync](#zerosync-across-eight-strands) · [Cross the horizon](#renewing-a-balance) · [Check the supply](#checking-live-supply-after-a-cut) · [Proofs](#payment-proofs) · [Security](#security-disclaimer) · [Donate](#monero-donations)
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable data. Version 10 needs a
@@ -136,6 +136,82 @@ If both wallets are open, `pay alice bob 2 1.0000XAD 5` does the same
 thing. The two commands are aliases. Submission goes to the selected
 node. Bob can scan later, once a miner includes the payment.
 
+### From wallet to block
+
+1. **Alice signs.** The [wallet](src/wallet/mod.rs) selects up to two
+   mature credits on the same strand. It includes the fee, sends any
+   change back to Alice and builds one ring of 16 per input. The
+   [signed payment](src/transaction/wire.rs) carries its period anchor,
+   sender work, authorizations and mandatory [proofs](#payment-proofs).
+2. **Peers check and relay.** Each [mempool](src/node/admission.rs)
+   checks the bid, verifies the payment against its ledger and checks
+   for conflicts with pending spends. Only public payments can enter a
+   mining template.
+3. **The miner packs the payment.** The [template](src/node/templates.rs)
+   ranks eligible bids by fee per byte. A payment slave holds the complete
+   transaction. The signed master commits to the slave hash and ordered
+   key images. The final slave pays the miner the subsidy plus fees
+   and includes any separate prover payment.
+4. **Bob's node verifies the block.** It checks the ticket, master
+   signature, slave bodies, payment proofs, spends and public balances
+   before [updating the ledger](src/ledger/mod.rs). Bob can see his
+   receipt before it reaches [spending maturity](src/node/MATURITY.md).
+
+## Transaction sizes
+
+**A 2 → 2 payment measured 15,033 bytes, including all mandatory proofs.**
+Alice spent two 16,500-atom rewards, sent Bob 16,501 atoms, paid the
+miner one atom and received 16,498 atoms in change.
+
+The [wallet-to-block test](src/node/payment_tests.rs) mined 60 RandomX
+masters on strand 1. Each row spent mature rewards from the same
+starting ledger in a separate block at height 61. The receiving node
+checked the block, removed the confirmed payment from its mempool and
+verified the wallet balances. The table counts the bytes of the signed
+v10 payment in its slave, excluding the slave header and other block data.
+
+| Inputs → outputs | Conservation proof (bytes) | Other bytes | Total bytes | Create | Validate |
+|---|---:|---:|---:|---:|---:|
+| 1 → 1 | 3,888 | 2,507 | **6,395** | 1.37 s | 381 ms |
+| 1 → 2 | 8,016 | 2,952 | **10,968** | 3.48 s | 666 ms |
+| 2 → 1 | 6,768 | 3,692 | **10,460** | 0.85 s | 608 ms |
+| 2 → 2 | 10,896 | 4,137 | **15,033** | 1.42 s | 921 ms |
+
+Other bytes include ring references, CLSAG signatures, Bulletproofs+,
+outputs and the 32-byte period anchor. Times are **one release run per
+shape**. Creation includes wallet input selection, proofs and signing.
+Validation checks the decoded payment against the ledger. Neither timer
+includes relay, ticket mining or block replay. The 2 → 2 sender used work
+level 1 because the block also carried a [ZeroSync receipt](#where-does-the-receipt-live)
+and a separate one-atom prover payout. The other senders used level 0.
+
+### How large can a transaction get?
+
+| Limit | What it applies to |
+|---|---|
+| Up to 2 inputs and 2 outputs | An ordinary current-period payment, including change. |
+| 16,384 bytes | Each [embedded conservation proof](src/transaction/wire.rs). Other transaction fields take additional space. |
+| 65,536 bytes | A [payment slave](src/block/packing.rs) including its 12-byte header. A larger payment must occupy a slave alone and still fit the block. |
+| 32 MiB | Absolute cap on the whole block. The [dynamic weight and sender work limits](#what-gets-mined) usually allow much less. |
+
+For a **plain 2 → 2 address payment**, 20,753 bytes is a conservative
+upper bound from the v10 encoding. The 4,137 bytes above include 32
+[ring references](src/transaction/references.rs) of two bytes each.
+Allow up to four bytes for each height difference and five for each
+output index, eight extra bytes for a [scale reduction](src/amount.rs) and the
+full proof allowance. That gives `4,137 + 32 × 7 + 8 + 16,384 = 20,753`.
+The proof length depends on the [amount bounds of the ring members](src/transaction/fail_stop/funding/compact.rs).
+This bound leaves room for encodings the wallet may never need.
+Invoice payments, swaps and [64-member renewals](#renewing-a-balance)
+have different layouts.
+
+Run the four cases on the default paid network with the cached dependencies.
+
+```sh
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --release --locked --offline \
+  --lib wallet_to_block -- --ignored --nocapture
+```
+
 ## Sender work and fees
 
 **Sender PoW opens extra space. The fee per byte decides who goes first
@@ -163,17 +239,17 @@ On an empty strand the node asks for one atom per started 16 KiB.
 
 | Example size | Console command | Relay floor | Minimum bid including consensus |
 |---|---|---:|---:|
-| 15,000-byte payment | `relay 2 15000` | 1 atom | 0.0001 XAD |
+| Measured 2 → 2 payment | `relay 2 15033` | 1 atom | 0.0001 XAD |
 | 16,385-byte payment | `relay 2 16385` | 2 atoms | 0.0002 XAD |
 | 409,804-byte batch | `relay 2 409804 2` | 26 atoms | 0.0064 XAD for 64 members |
 
-These are example lengths. For a batch, use the whole group's length,
+The last two lengths are examples. For a batch, use the whole group's length,
 the sum of its fees and the **lowest** of its 64 work levels.
 
 **What happens to payment number 140?** 😅 Suppose a quiet strand has
-139 public payments of 15,000 bytes each. All bid one atom at level 0.
-That leaves 12,152 bytes in the 2 MiB base queue. Here comes another
-15,000-byte payment with different inputs.
+139 public payments of 15,033 bytes each. All bid one atom at level 0.
+That leaves 7,565 bytes in the 2 MiB base queue. Here comes another
+15,033-byte payment with different inputs.
 
 | Sender's bid | Work level | Result |
 |---:|---:|---|
@@ -346,6 +422,21 @@ one atom to the prover. Both nodes check the same payout.
    receipt, then matches the final tips and their dependencies against
    its own validated history. A node needs the corresponding blocks to
    check a receipt that advances beyond genesis.
+
+### Where does the receipt live?
+
+**One proof covers all eight strands.** The first reference to a new
+checkpoint ID on each strand attaches the full receipt to the
+[signed master](src/block.rs). The saved successor receipt is 280,460
+bytes. If all eight strands first reference it, they can store eight
+copies. Only the assigned strand pays.
+
+On reuse, the [ticket](src/ticket.rs) carries the 32-byte ID and the
+8-byte coverage count. The master writes a four-byte zero attachment
+length. The [ledger](src/ledger/mod.rs) resolves the ID from the previous
+receipt on that strand. The [boundary](src/ledger/boundary.rs) preserves
+the current and settled receipts across a cut. These bytes count toward
+block weight and are separate from the size of Alice's payment.
 
 ### What happens at a cut?
 
@@ -737,8 +828,9 @@ proof. A snapshot saved after a halt retains it for verification on restore.
 
 ### Reproduce the checks
 
-With dependencies cached, run the suite locally. This skips the benchmark
-and parameter generator.
+With dependencies cached, run the suite locally. This includes the
+[four ordinary payments](#transaction-sizes) and skips the detached
+proof benchmark and parameter generator.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2

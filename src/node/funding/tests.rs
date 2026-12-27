@@ -258,7 +258,14 @@ fn quiet_strand_reaches_maturity_after_cut_without_a_batch() -> Result<()> {
     node.tick(600_000);
     let time = (HISTORY_LIMIT + REWARD_AGE + 1) * 120;
     let block = node.assemble(test_solution(node.tips()), time, miner.address())?;
-    assert_eq!(block.coinbase().outputs().len(), 14);
+    assert_eq!(
+        block.coinbase().outputs().len(),
+        if cfg!(feature = "paid-checkpoints") {
+            16
+        } else {
+            14
+        }
+    );
     assert_eq!(block.reward(), TAIL_SUBSIDY + 1);
     accept(&mut node, &block);
     assert_eq!(receiver.balance(node.ledger(s))?.total, 100);
@@ -314,7 +321,14 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     node.submit(tx, 0)?;
     node.tick(u64::MAX / 2);
     let block = node.assemble(test_solution(node.tips()), 61 * 120, &owner)?;
-    assert_eq!(block.coinbase().outputs().len(), 14);
+    assert_eq!(
+        block.coinbase().outputs().len(),
+        if cfg!(feature = "paid-checkpoints") {
+            16
+        } else {
+            14
+        }
+    );
     let weight = block.bytes().len();
     block.check_sender_budget(weight, weight - 1)?;
     assert!(
@@ -371,25 +385,28 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
             .collect::<Vec<_>>(),
         [6, 3, 1]
     );
-    assert_eq!(block.outputs().count(), 16);
-    assert_eq!(block.coinbase().outputs().len(), 11);
+    let paid = cfg!(feature = "paid-checkpoints");
+    let rewards = if paid { 16 } else { 11 };
+    assert_eq!(block.outputs().count(), rewards + 5);
+    assert_eq!(block.coinbase().outputs().len(), rewards);
     assert_eq!(block.reward(), 264_010);
     let weight = block.bytes().len();
     block.check_sender_budget(weight, weight)?;
     assert!(block.check_sender_budget(weight, weight - 1).is_err());
-    assert!(block.master().check_output_count(4).is_err());
-    assert!(block.master().check_output_count(6).is_err());
-    for slot in 0..11 {
+    assert_eq!(block.master().check_output_count(4).is_ok(), paid);
+    assert_eq!(block.master().check_output_count(6).is_ok(), paid);
+    for slot in 0..rewards as u32 {
         assert_eq!(
             block.master().reward_amount(slot),
-            Some(if slot < 10 { 24_001 } else { 24_000 })
+            Some(if paid { 16_500 } else { 24_000 } + u64::from(slot < 10))
         );
     }
     for (limit, fits) in [
         (block.bytes().len(), true),
         (block.bytes().len() - 1, false),
     ] {
-        let mut packing = crate::block::Packing::for_chain(node.ledger(s), limit);
+        let mut packing =
+            crate::block::Packing::for_chain(node.ledger(s), limit - block.master().extra_bytes());
         assert_eq!(
             block
                 .transactions()
