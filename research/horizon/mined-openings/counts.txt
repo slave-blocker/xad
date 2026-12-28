@@ -1,0 +1,26 @@
+128 seats, 254 distinct rosters, 127 per seat, 63 per pair.
+Through a fixed seat, any two distinct rosters share 31 companions.
+The 8-point affine basis meets both sides of all 127 splits.
+0 absent, options -> cases {127: 1}
+1 absent, options -> cases {64: 127}
+2 absent, options -> cases {32: 8001}
+3 absent, options -> cases {0: 2667, 16: 330708}
+absent  successful         all                 any %     fixed %
+     0                1                  1  100.000000  100.000000
+     1              127                127  100.000000   50.393701
+     2             8001               8001  100.000000   25.196850
+     3           330708             333375   99.200000   12.497638
+     4         10003917           10334625   96.800000    6.148031
+     5        232157016          254231775   91.317073    2.999040
+     6       4153361772         5169379425   80.345462    1.450355
+     7      54771953448        89356415775   61.296050    0.695212
+     8     481154521941      1340346236625   35.897778    0.330226
+     9    3276073258864     17722355795375   18.485541    0.155400
+    10   18722922081640    209123798385425    8.953033    0.072432
+    11   93405422826576    2224316764644975    4.199286    0.033430
+    12  415289150191692    21501728724901425    1.931422    0.015274
+Eligible heights per later period at most 345,597 per strand.
+Filling them requires at least 44,236,416 fresh seats per strand.
+At target cadence, eight strands make 5,760 masters per day.
+Conservative extra reserve per strand 345,600 atoms.
+Initial two periods plus maximum eligible premiums 182,477,145,597 atoms.

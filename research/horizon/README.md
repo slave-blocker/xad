@@ -1,5 +1,13 @@
 # Horizon renewals • local experiment
 
+## Mined ferry certificates and consensus payouts
+
+The [design note](mined-openings/XAD-Mined-Ferry-Opening.pdf) proposes a
+coinbase premium for the miner who publishes the first valid opening for
+128 registrations. The [isolated Rust experiment](mined-openings/README.md)
+checks the additional issuance, later settlement and replacement branches.
+The [pdfLaTeX source](mined-openings/XAD-Mined-Ferry-Opening.tex) is standalone.
+
 ## Current direction
 
 Use **one wallet message per renewal**, with no follow-up or exchange.

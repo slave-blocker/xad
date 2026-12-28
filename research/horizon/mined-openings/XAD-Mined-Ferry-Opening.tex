@@ -1,0 +1,318 @@
+% Standalone pdfLaTeX source. Run twice. All figures are native vector artwork.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=21mm,top=25mm,bottom=24mm,headheight=26pt,headsep=7mm,footskip=13mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathpazo}
+\usepackage[scale=.93]{tgheros}
+\usepackage{tgcursor}
+\usepackage{amsmath,amssymb,microtype,xcolor,fancyhdr,booktabs,tabularx,colortbl,tikz}
+\usetikzlibrary{arrows.meta,calc}
+\definecolor{ink}{HTML}{142E44}
+\definecolor{sea}{HTML}{006761}
+\definecolor{teal}{HTML}{058576}
+\definecolor{mint}{HTML}{E6F4EF}
+\definecolor{rust}{HTML}{9F401D}
+\definecolor{sand}{HTML}{FCF0E7}
+\definecolor{slate}{HTML}{415A70}
+\definecolor{rulegray}{HTML}{C8D7DC}
+\definecolor{haze}{HTML}{EFF4F6}
+\definecolor{blue}{HTML}{215C8A}
+\usepackage[hidelinks,pdfdisplaydoctitle=true,
+  pdftitle={Mined ferry certificates and consensus payouts},
+  pdfsubject={XAD horizon renewals. One automatic miner premium for 128 registered outputs.},
+  pdfkeywords={XAD, BIBD, premium, miner, issuance, ferry, renewal}]{hyperref}
+\pagestyle{fancy}\fancyhf{}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\linespread{1.045}
+\setlength{\emergencystretch}{1.1em}
+\newcommand{\labeltext}[1]{{\sffamily\bfseries\fontsize{9}{11}\selectfont #1}}
+\newcommand{\running}{}
+\fancyhead[L]{\color{ink}\labeltext{XAD}\ \ \textcolor{rulegray}{\rule[-1pt]{1pt}{8pt}}\ \ \textcolor{sea}{\labeltext{HORIZON RENEWAL}}}
+\fancyhead[R]{\color{slate}\labeltext{\running}}
+\fancyfoot[L]{\textcolor{slate}{\labeltext{CONSENSUS EXPERIMENT\quad / \quad 28 DEC 2026}}}
+\fancyfoot[R]{\textcolor{ink}{\labeltext{0\thepage\quad / \quad 08}}}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height .7pt\hfill}}
+\renewcommand{\footrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height .7pt\hfill}}
+\newcommand{\pagehead}[3]{\renewcommand{\running}{#1}\pdfbookmark[1]{#2}{#3}%
+  {\sffamily\bfseries\fontsize{23}{26}\selectfont\raggedright #2\par}}
+\newcommand{\intro}[1]{{\sffamily\color{slate}\fontsize{13}{17}\selectfont\raggedright #1\par}\vspace{3pt}}
+\newcommand{\sub}[1]{\par\vspace{5pt}{\sffamily\bfseries\color{sea}\fontsize{14}{17}\selectfont #1\par}\nobreak}
+\newcommand{\smallnote}[1]{{\raggedright\color{slate}\fontsize{9.7}{12.3}\selectfont #1\par}}
+\newcommand{\boxnote}[4]{\par\begingroup\setlength{\fboxsep}{10pt}%
+  \colorbox{#1}{\begin{minipage}{\dimexpr\linewidth-2\fboxsep\relax}\raggedright
+  \textcolor{#2}{\labeltext{#3}}\par\vspace{3pt}#4\end{minipage}}\par\endgroup}
+\newcommand{\yesbox}[2]{\boxnote{mint}{sea}{#1}{#2}}
+\newcommand{\warnbox}[2]{\boxnote{sand}{rust}{#1}{#2}}
+\newcommand{\notes}[1]{\par\vfill\smallnote{#1}}
+\newcommand{\step}[3]{\par\vspace{4pt}\noindent\begin{minipage}[t]{.08\linewidth}
+  {\sffamily\bfseries\color{teal}\fontsize{15}{17}\selectfont #1}\end{minipage}%
+  \begin{minipage}[t]{.92\linewidth}\raggedright{\sffamily\bfseries\fontsize{12}{15}\selectfont #2}\par
+  \vspace{2pt}#3\end{minipage}\par}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\tbl}{\sffamily\fontsize{10.1}{13}\selectfont\renewcommand{\arraystretch}{1.23}\arrayrulecolor{rulegray}}
+\newcommand{\src}[2]{\href{#1}{\textcolor{blue}{\underline{#2}}}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\begin{document}
+\color{ink}
+\pagehead{THE PROPOSAL}{A mined premium for ferry openings}{start}
+\intro{A miner publishes one certificate for 128 registered outputs. Every validator checks the same assignment, with 127 choices per seat, and requires one extra atom in the winning miner's coinbase.}
+
+\begin{tikzpicture}[x=1mm,y=1mm,font=\sffamily]
+\path[use as bounding box] (0,0) rectangle (168,40);
+\foreach \x/\n/\what/\bg/\fg in {0/128/registered seats/haze/ink,57/127/choices per seat/haze/ink,114/+1/atom to the miner/mint/sea}{
+  \fill[\bg,rounded corners=3pt] (\x,2) rectangle ++(54,36);
+  \node[\fg,font=\sffamily\bfseries\fontsize{26}{28}\selectfont] at (\x+27,24) {\n};
+  \node[\fg,font=\sffamily\bfseries\small] at (\x+27,10.5) {\what};
+}
+\end{tikzpicture}
+
+\sub{What gets mined}
+Call a confirmed assignment an \emph{opening}. A ticket identifies the next eligible group and commits to a small proof of work. Once the ticket wins its strand and the master passes validation, the group has a stable place in the chain. A wallet can reconstruct the choices even after the next matching round.
+
+\yesbox{THE PAYMENT RULE}{The protocol issues one additional atom for the first valid opening of a fresh group on the active branch. The miner receives it in the ordinary block reward. The signer sends no tip, acceptance message or separate payment.}
+
+\sub{The passenger decides later}
+Each passenger can inspect the options before committing to one roster of 64. The opening spends no receipt and requires no new passenger signature. Moving funds still requires a complete batch with all 64 authorizations. The miner keeps the premium even if nobody boards, provided the block stays on the accepted chain.
+
+\sub{The measured difference}
+Two blocks were mined on the same parent with zero fees. The ordinary block paid \textbf{6,000 atoms}. The certified block paid \textbf{6,001 atoms}. The miner opened the reward outputs and recovered the full amount. Public supply increased by exactly one additional atom.
+
+Four masters later, the original assignment still worked. A group of 64 signed and a later block settled their renewal. The opening earned no second premium.
+
+\sub{Who wins when two miners see the same group?}
+Both can prepare a ticket. The miner whose valid opening survives on the accepted branch receives the atom. Advertising a roster first or delivering it to more wallets earns no separate consensus payment.
+
+\notes{Experimental consensus revision for XAD \enspace / \enspace 28 December 2026. One atom is 0.0001 XAD. The rate, group size and work target are design parameters. This experiment runs in an isolated source copy. The installed node and live issuance rules are unchanged.}
+
+\newpage
+\pagehead{ELIGIBILITY}{Which group earns the next payout?}{eligibility}
+\intro{Every node starts from the same confirmed registrations on one strand. A miner can claim the next eligible group or leave the opening out of the ticket.}
+
+\step{1}{Preserve registration order}{Separate receipts by the existing renewal rules for their strand, sealed period, amount scale and source category. Within each class order them by confirmation height, then by output ID. Use the registration proof that permits the published assignment.}
+\step{2}{Give each full group a number for this period}{Take consecutive groups of 128 in each class. Order complete groups across classes by the confirmation height and ID of their last receipt. Number them from zero. Later arrivals cannot change a completed group. Keep redeemed records in this ordering.}
+\step{3}{Wait for a public draw}{Let \(r\) be the last registration height. Freeze at the first \(f\ge r\) with \(f\bmod 4=1\). Use the hash of master \(f+1\) as the draw. Both masters must already be on the parent branch.}
+\step{4}{Select the earliest eligible slot}{Skip paid groups and groups containing a redeemed receipt. Select the first intact, seeded group and check that all 128 seats remain unredeemed throughout the claiming master. At least one later height must remain for settlement.}
+
+\sub{A worked example within one period}
+\begin{tikzpicture}[x=1mm,y=1mm,font=\sffamily]
+\path[use as bounding box] (0,0) rectangle (168,34);
+\draw[rulegray,line width=1.6pt,-{Stealth[length=2.2mm]}] (5,17)--(163,17);
+\foreach \x/\h/\action/\c in {15/103/Seat 128/slate,49/105/Freeze/slate,83/106/Draw/blue,117/107/Open/sea,151/108/Settle/sea}{
+  \fill[\c] (\x,17) circle (2.1);
+  \node[\c,font=\sffamily\bfseries] at (\x,26) {\h};
+  \node[\c,font=\sffamily\small] at (\x,7.8) {\action};}
+\end{tikzpicture}
+\smallnote{Numbers are height offsets from the period boundary. Opening at 107 and settlement at 108 are the earliest possibilities in this example. Either can happen later.}
+
+\yesbox{WHY ONE PAYMENT SUFFICES}{For 300 compatible registrations the first 256 fill two groups. Each may earn one premium in a different master. The remaining 44 need 84 more registrations. Once a slot is paid, changing the owner, nonce or matching round cannot reopen it.}
+
+\sub{When registrations arrive in volume}
+Keep a partial group for each class. When its 128th member arrives, append that group to the slot list. This gives exactly the same order as sorting by completion time and output ID. Each claim can then refer directly to the next intact group. A rewind rebuilds the index from the surviving branch.
+\notes{Groups are disjoint by receipt within the spending period. If a group loses a seat before opening, its slot stays in the ordering and loses eligibility. The ordinary renewal path remains available to stranded or partial groups. No user has to wait for a bonus block.}
+
+\newpage
+\pagehead{TICKET FORMAT}{A nine-byte opening}{wire}
+\intro{The chain already has the registrations and the draw. The miner supplies a reference and a work nonce. The ticket binds them before RandomX selects a strand.}
+
+\begin{tikzpicture}[x=1mm,y=1mm,font=\sffamily]
+\path[use as bounding box] (0,0) rectangle (168,40);
+\foreach \x/\w/\c/\lab/\desc in {1/18/blue/Mask/1 byte,19/74/sea/Group slot/4 bytes,93/74/ink/Opening nonce/4 bytes}{
+  \fill[\c] (\x,14) rectangle ++(\w-.4,15);
+  \node[white,font=\sffamily\bfseries\small] at (\x+.5*\w,21.5) {\lab};
+  \node[slate,font=\sffamily\small] at (\x+.5*\w,8.5) {\desc};}
+\node[anchor=west,slate,font=\sffamily\bfseries\footnotesize] at (0,35) {TICKET EXTENSION \quad / \quad ONE CLAIMED STRAND};
+\end{tikzpicture}
+\smallnote{Bit \(s\) in the mask announces one little-endian pair for strand \(s\), in ascending strand order. With \(m\) bits set the full extension occupies \(1+8m\) bytes, from 1 to 65. The marginal cost of a single claim is eight bytes. All 256 masks passed decoding and truncation checks.}
+
+\sub{Read an example by hand}
+\code{01\quad 02 00 00 00\quad 03 00 00 00} names strand 0, group slot 2 and opening nonce 3. This illustrates the encoding. Validity still depends on the parent, ticket key, registrations and proof of work.
+
+\sub{What binds the opening to this miner?}
+Denote XAD's domain-separated hash by \(H\). Rebuild the plan \(P\) from strand \(s\), the period anchor, compatibility class, group slot \(i\), freeze and draw hashes, and the 128 ordered registration records. Each record contains its height and encoded seat. With ticket public key \(K\), parent hash \(T\) and opening nonce \(n\), check
+\[
+  J=H_{\rm job}(s,T,K,i,P),\qquad
+  \operatorname{first}_{12}\!\left(H_{\rm work}(J,n)\right)=0^{12}.
+\]
+The miner searches \(n\) before trying the regular RandomX nonce. Twelve leading zero bits cost about 4,096 attempts on average under uniform hashing. The extra work earns no additional fork weight. The miner signs the completed master with the ticket key.
+
+\sub{What a validator checks}
+Verify the winning ticket, selected strand and parent. A missing claim on that strand pays zero. A claim requires the next slot, valid work, unspent registrations, a matching public premium bit and the exact reward. A failed check rejects the entire master. Claims on other strands are inert for this master.
+
+\yesbox{MEASURED ON THE SAME PARENT}{Including the master and slave bodies, the block occupied 5,178 bytes with an empty mask and 5,186 bytes with one claim. The assignment list and the 128 existing registration proofs stay out of the extension.}
+\notes{Only the ticket extension is nine bytes. Fees, prior registrations, existing ticket fields, RandomX, the master signature and the later spend all have their own costs. The opening job uses the existing XAD SHAKE256 hash with separate plan, label, job and work domains.}
+
+\newpage
+\pagehead{THE DESIGN}{How seven bits give 127 choices}{geometry}
+\intro{Label the 128 seats with the seven-bit numbers 0 through 127. A balanced incomplete block design (BIBD) assigns exactly the same number of possible ferries to every seat.}
+
+Sort the seats by \(H_{\rm label}(P,\text{output ID})\), breaking ties by output ID. Use the resulting positions as labels. A change to the opening nonce or ticket key cannot change this order.
+
+\sub{One direction makes two ferries}
+For each nonzero seven-bit mask \(a\), take the parity of the bits that \(a\) selects in a label \(p\). Even parity puts \(p\) on one ferry and odd parity puts it on the other. The seven one-bit masks and their nonempty XOR combinations give all 127 directions.
+
+\begin{tikzpicture}[x=1mm,y=1mm,font=\sffamily]
+\path[use as bounding box] (0,0) rectangle (168,50);
+\node[anchor=west,slate,font=\sffamily\bfseries\footnotesize] at (0,46) {SMALL EXAMPLE \quad / \quad THREE BITS, EIGHT SEATS};
+\foreach \row/\a/\title in {0/1/001,1/2/010,2/3/011}{
+ \node[font=\ttfamily\bfseries,slate] at (10,34-12*\row) {\title};
+ \foreach \p in {0,...,7}{
+   \pgfmathtruncatemacro{\parity}{mod(mod(\a,2)*mod(\p,2)+floor(\a/2)*mod(floor(\p/2),2),2)}
+   \ifnum\parity=0 \def\shade{sea}\else\def\shade{blue}\fi
+   \fill[\shade,rounded corners=1.5pt] (22+18.1*\p,29.3-12*\row) rectangle ++(16.6,9.4);
+   \node[font=\sffamily\bfseries,white] at (30.3+18.1*\p,34-12*\row) {\p};
+ }
+}
+\end{tikzpicture}
+\smallnote{Each row shows a different split. The green half contains seat 0. For the last row, combining the first two masks by XOR changes its companions to 3, 4 and 7. The seven-bit construction works in exactly the same way.}
+
+\sub{Why all 128 seats get equal coverage}
+Flipping any bit selected by \(a\) swaps sides, so each side has 64 seats. A signer \(x\) takes the side with parity \(a\cdot x\). Two distinct seats \(x,y\) share a side exactly when \(a\cdot(x\oplus y)=0\). Of the 128 possible masks, 64 satisfy this equation. Removing the zero mask leaves 63. The design is \(2\text{-}(128,64,63)\).
+
+\yesbox{WHAT IS DISJOINT}{There are 254 distinct rosters. Each direction supplies a disjoint pair, so two full ferries can settle without reusing a receipt. Two different options through the same signer share 32 seats, including that signer. Those options are alternatives.}
+
+\sub{Could a signer repeat companions less often?}
+With 127 options, a signer has \(127\times63\) companion places to fill from only 127 other seats. Someone must appear at least 63 times. The design hits that lower bound for \emph{every} companion. Completely disjoint companion lists at this scale would require at least \(1+127\times63=8{,}002\) seats.
+\notes{Different nonzero masks are linearly independent in pairs over the binary field. Two prescribed parity equations therefore leave \(2^{7-2}=32\) solutions. This proves the intersection count and rules out duplicate rosters. The experiment also enumerates every roster and pair.}
+
+\newpage
+\pagehead{PASSENGER ODDS}{What if people stay home?}{odds}
+\intro{Keep one signer present. Any single missing companion leaves 64 possible rosters through that signer. Any two leave 32. The third absence can be decisive.}
+
+Translate the signer's label to zero by XOR. To leave out a companion with translated label \(y\), choose a direction satisfying \(a\cdot y=1\) over binary arithmetic. Two distinct nonzero labels give independent equations. But labels 1, 2 and 3 cannot all be excluded. The first two equations force the parity at \(1\oplus2=3\) to be zero.
+
+\sub{Probability of at least one complete roster}
+\begin{tikzpicture}[x=1mm,y=.9mm,font=\sffamily]
+\path[use as bounding box] (0,0) rectangle (168,66);
+\foreach \p in {0,25,50,75,100}{
+ \draw[rulegray] (14,12+.44*\p)--(164,12+.44*\p);
+ \node[anchor=east,slate,font=\sffamily\scriptsize] at (13,12+.44*\p) {\p\%};}
+\foreach \d/\a/\b in {0/100/100,1/100/50.3937,2/100/25.19685,3/99.2/12.4976,4/96.8/6.148,5/91.317/2.999,6/80.34546/1.450,7/61.296/0.6952,8/35.8978/0.3302,9/18.48554/0.1554,10/8.953/0.0724,11/4.19929/0.03343,12/1.9314/0.0153}{
+  \fill[teal] (15.8+11.46*\d,12) rectangle ++(3.9,.44*\a);
+  \fill[rust] (20.1+11.46*\d,12) rectangle ++(3.9,.44*\b);
+  \node[font=\sffamily\scriptsize,slate] at (19.9+11.46*\d,8.5) {\d};}
+\fill[teal] (15.8,61.5) rectangle ++(3,3);
+\node[anchor=west,ink,font=\sffamily\small] at (20,63) {Any of 127};
+\fill[rust] (62,61.5) rectangle ++(3,3);
+\node[anchor=west,ink,font=\sffamily\small] at (66,63) {One fixed ferry};
+\node[font=\sffamily\small,slate] at (89,2.1) {Other seats absent};
+\end{tikzpicture}\par
+{\tbl
+\begin{tabularx}{\linewidth}{@{}Yrrrrrr@{}}
+\toprule
+\textbf{Other seats absent} & \textbf{1} & \textbf{2} & \textbf{3} & \textbf{4} & \textbf{6} & \textbf{8}\\
+\midrule
+\textcolor{sea}{Any of 127} & 100\% & 100\% & 99.20\% & 96.80\% & 80.35\% & 35.90\%\\
+\textcolor{rust}{One fixed ferry} & 50.39\% & 25.20\% & 12.50\% & 6.15\% & 1.45\% & 0.33\%\\
+\bottomrule
+\end{tabularx}}
+
+\sub{Why the answer for three is exactly 99.2\%}
+Every pair \(u,v\) completes one blocking triple \(\{u,v,u\oplus v\}\). Each triple occurs three times in this count, giving \(\binom{127}{2}/3=2{,}667\) failures among the \(\binom{127}{3}=333{,}375\) equally likely triples. The other 330,708 leave 16 choices each.
+
+\sub{Blocking all 254 ferries takes eight absences}
+Translate one of seven missing labels to zero. The other six span at most six dimensions. A nonzero direction perpendicular to them puts all seven on one side, leaving the opposite ferry intact. Conversely, the eight labels \(0,1,2,4,8,16,32,64\) touch both sides of every split.
+
+\warnbox{MODEL ASSUMPTION}{Choose the missing companions uniformly, and let every remaining owner be willing to join any available roster before signing. Deliberate withdrawals, incomplete communication or a late refusal can produce different results. A certificate cannot compel a signature.}
+\notes{For one fixed roster the probability is \(\binom{64}{d}/\binom{127}{d}\). The script \code{check.py} counts by affine dimension and enumerates every absence set through size three. The chart compares choices available to a signer before committing.}
+
+\newpage
+\pagehead{PUBLIC ACCOUNTING}{Where the extra atom comes from}{money}
+\intro{The experiment increases permitted issuance explicitly. A successful opening creates one atom in the normal coinbase. Fees and the scheduled base subsidy retain their existing roles.}
+
+\sub{Three checks for each accepted master}
+Use atoms throughout. Let \(S_h\) be the scheduled subsidy, \(F_h\) the validated fees, \(D_h\) the total deductions from earlier pools and \(B_h\in\{0,1\}\) the validated opening premium.
+\begin{align*}
+  \text{miner reward} &= S_h + F_h + B_h,\\
+  \text{new pool credit} &= D_h + S_h + B_h,\\
+  \text{gross new issuance} &= S_h + B_h.
+\end{align*}
+Fees are already inside the deductions. Adding them again to pool credit would create value twice. The signed pool statement uses a reserved bit for \(B_h\). It must agree with the selected ticket claim. The miner receives the bonus under the same maturity rule as the rest of the coinbase.
+
+\sub{Same fees, two possible rewards}
+{\tbl
+\begin{tabularx}{\linewidth}{@{}Yrrr@{}}
+\toprule
+\textbf{Master with zero fees} & \textbf{Base atoms} & \textbf{Certified atoms} & \textbf{Certified XAD}\\
+\midrule
+Through height 691,200, if eligible & 264,000 & 264,001 & 26.4001\\
+Later heights, if eligible & 6,000 & 6,001 & 0.6001\\
+\bottomrule
+\end{tabularx}}
+
+\sub{The issuance limit}
+In one spending period let \(V_c\) count distinct eligible registrations in class \(c\), and let \(L\) count heights at which an opening is permitted. Then
+\[
+  \sum_h B_h \ \le\ \min\!\left(L,\ \sum_c \left\lfloor V_c/128\right\rfloor\right).
+\]
+There are no openings in the first period. In a later 345,600-master period, offsets 1 and 2 allow the earliest registration and draw. Offset 0 closes the period. At most \textbf{345,597 atoms} can therefore be issued per strand, requiring at least 44,236,416 registrations to reach that limit.
+
+\yesbox{BUDGET AT TARGET CADENCE}{Eight strands at one master every 120 seconds each produce 5,760 masters in a target day. One atom per master gives a gross envelope of 0.576 XAD per target day. The binding cap is by height. Actual wall-clock production varies.}
+\notes{The lab reserves another 345,600 atoms per strand for a complete tail period. This conservative reserve can lower the balance kept at a future cutoff by up to 34.56 XAD relative to the baseline without paid checkpoints. A retained counter records issued premiums separately from subsequent expiry or reductions.}
+
+\newpage
+\pagehead{WALLET AND CHAIN}{One decision before signing}{wallet}
+\intro{The passenger can wait to see which rosters are viable. One authorization then commits to a particular directory of four rings, with 16 receipts in each ring.}
+
+\sub{Follow a single receipt}
+{\tbl
+\begin{tabularx}{\linewidth}{@{}L{29mm}Y L{43mm}@{}}
+\toprule
+\textbf{Stage} & \textbf{Action} & \textbf{Payment}\\
+\midrule
+Registration & The owner authorizes listing the old receipt. An ordinary payment can sponsor several registrations. & Minimum one atom in fees per registration.\\
+\addlinespace[3pt]
+Opening & The miner includes the proof in a winning ticket. Nodes record the slot and the public premium. & One new atom goes to the miner for the entire group.\\
+\addlinespace[3pt]
+Review & The wallet derives the signer's side for any direction and compares it with the confirmed plan. & No payment and no spend signature.\\
+\addlinespace[3pt]
+Commitment & The signer selects a roster, recipient and fee. The sender submits one CLSAG authorization and its masked contribution. & The old receipt remains unspent until settlement.\\
+\addlinespace[3pt]
+Settlement & A collector combines the 64 submissions. A later winning ticket commits to the closed batch. & At least 128 atoms in ordinary fees for 64 members.\\
+\bottomrule
+\end{tabularx}}
+
+\sub{If the chain or the roster changes}
+The wallet keeps the plan hash and the exact reviewed directory. It recomputes both before signing. Later four-master draws leave the original plan intact. A replacement branch can remove the opening or change the draw. A missing opening or mismatched directory ends that review.
+
+When one full ferry settles, 64 of the 128 receipts are redeemed. Every other roster except the complementary half intersects it. Exactly one disjoint roster remains if no additional receipt has been redeemed. The group has already earned its premium.
+
+\sub{The two miners can be different}
+The opening miner received 6,001 atoms. A different miner opened the later reward and recovered \(6{,}000+64\times2=6{,}128\) atoms. The 128 fee atoms came from the renewing receipts. Total new issuance across these two masters was 12,001 atoms, excluding intervening masters.
+
+\warnbox{THE LAST REFUSAL STILL MATTERS}{If someone disappears after the signer commits, the existing signature cannot be moved to another roster. Changing the directory requires a fresh authorization. Assume that an earlier submission can still circulate. A wallet should account for that conflict before retrying.}
+\notes{Opening a plan releases no destination, masked contribution or spending signature. Registration already names an old receipt. The public plan links receipts into a stable group. Existing confidentiality limits at batch completion still apply. The experiment makes no new anonymity guarantee.}
+
+\newpage
+\pagehead{EVIDENCE AND LIMITS}{What the experiment established}{evidence}
+\intro{A valid certificate changes the block reward at inclusion. Verification uses chain history, the ticket and the block. The validator never polls a passenger or consults a reputation score.}
+
+\sub{Library tests in the isolated XAD build}
+The release build passed 158 tests with no failures. Five tests marked as ignored in the base project stayed out of the run. The opening experiment included its own full 64-signer settlement.
+{\tbl
+\begin{tabularx}{\linewidth}{@{}L{39mm}Y@{}}
+\toprule
+\textbf{Test} & \textbf{Observed result}\\
+\midrule
+Native mining & The winning miner opened 6,001 atoms with a certificate and zero fees. The ordinary block on the same parent paid 6,000.\\
+\addlinespace[2pt]
+Eligibility & Wrong slot, invalid work and a repeated claim failed. A claim on another strand paid zero. Validators rejected a mined master that opened a group and redeemed 64 of its seats together.\\
+\addlinespace[2pt]
+Reorganization & A pruned ledger removed the atom and restored it once when the certified branch returned. A new draw at the same slot invalidated the previous wallet review.\\
+\addlinespace[2pt]
+Coverage & The test rebuilt all 254 directories and checked all 8,128 pairs. One signed contribution matched one of its 127 options. A full roster settled in a later master.\\
+\addlinespace[2pt]
+Group index & A million synthetic registrations produced 7,812 complete groups in three classes. Every slot matched an independent full sort. Skipping 711 damaged groups preserved the remaining numbers.\\
+\addlinespace[2pt]
+Public supply & An integer replay of 1,036,800 heights covered two cuts and restored the boundary balances. Extra, missing, unmarked and double credits failed.\\
+\bottomrule
+\end{tabularx}}
+
+\sub{What service is the protocol buying?}
+The assignment is computable as soon as the draw is known. The miner gives that assignment a persistent, validated reference on the accepted branch. This makes coverage available for later wallet decisions even as ordinary matches rotate. The payout does not measure a gain in live participation.
+
+A single operator can control many receipts and could mine its own registrations. A miner may also influence inclusion or the draw. The cap bounds public cost even in that case. The one-atom price and 12-bit threshold are experimental. Their economic adequacy has not been measured.
+
+\yesbox{BEFORE A NETWORK ACTIVATION}{Choose the rate and budget explicitly, plan a versioned transition for the ticket, registration proof and boundary formats, define coexistence with paid checkpoints and measure throughput and storage with real registration traffic.}
+\notes{Local reproduction \enspace / \enspace \code{research/horizon/mined-openings/}. Run \code{./lab.sh full}, \code{python3 -B check.py} and \code{./pdf.sh}. The Rust lab starts with a synthetic sealed parent, uses simulated work for setup and runs without paid checkpoints. The million-height replay exercises amounts only. No public network or live funds were used.}
+\end{document}
