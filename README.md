@@ -488,14 +488,16 @@ The console simulates coordination on the isolated network.
 | Stage | What the wallet does |
 |---|---|
 | 🎟️ Register | Reuse a confirmed seat, or prove control of the old output, solve 12 bits of work and pay for a seat from current funds. |
-| 🧾 Match | Every four masters, group compatible seats in sets of 64, oldest registration first. Use the following master’s hash to break ties, make two backup lists and shuffle the rings. All 64 outputs can come from the same month. |
-| ⛴️ Board | Check the coordinator’s signed work on the assigned 64 seats and verify neighbor receipts. Try complete groups first. With one passenger missing, wallets can send advance signatures to proven coordinators. Only complete batches enter relay. |
+| 🧾 Match | Every four masters, group compatible seats in sets of 64, oldest registration first. Use the following master’s hash to break ties, build balanced alternatives and shuffle the rings. All 64 outputs can come from the same month. |
+| ⛴️ Board | Signal all compatible choices with one readiness proof. Check the coordinator’s signed work and neighbor receipts. By default, sign one payment when all 64 seats are ready at one collector. Only complete batches enter relay. |
 | ⛏️ Close and mine | The collector solves a 23-bit puzzle for the current parent and relays the complete batch. A miner binds its commitment into a RandomX ticket before searching for a winning nonce. |
 
 **Keep your place.** With 65 compatible seats, the oldest 64 get the
-first roster. The remaining seat gets a backup roster in the same round.
-An unused registration keeps its confirmation height across rounds.
-Only the free readiness signal needs refreshing.
+first roster. Each seat has 64 choices in that round. With 128 seats,
+each has **127 choices** and shares 63 with any particular companion.
+Only two disjoint ferries could settle from those 128 seats. See the
+[design and dropout tests](src/transaction/FERRY-DESIGN.md) for other
+populations. An unused registration keeps its original confirmation height.
 
 **Start early.** The last registration must confirm three masters before
 the cutoff to qualify for the last match. Even then, too few compatible
@@ -511,16 +513,19 @@ masters remain. If the other 63 seats are ready together, the wallet
 identifies your output as the missing seat. Use `renew` to board it.
 If you already ran `renew`, the wallet is doing this automatically.
 
-Each open, queued wallet sends short-lived, signed readiness notices for
-compatible rosters to its node and connected collectors. A notice proves
-control of a seat and reveals interest in that roster. It cannot spend
-funds. Multiple miners can report the same seats. The wallet counts them
-once and distinguishes a split group from one ready at the same collector.
+Run `ferry coverage alice 2 HEIGHT INDEX` for a passive count of distinct
+directory hashes across connected miners, including the local node. It shows
+how many advertised directories have an advertiser holding Alice's notice.
+Repeated advertisements add no coverage. The notice proves control of
+a seat and reveals interest in the selected rosters. It cannot spend funds.
+The wallet distinguishes a split group from one ready at the same collector.
 Even 64/64 still requires payment signatures, closure and confirmation.
 Run the same command after signing to follow the batch on the current branch.
 
 **Narrow the choices.** Run `ferry choices 2 HEIGHT INDEX` to see which
-lists fit the current passengers. Add `with H I` to `renew` to require
+lists fit the current passengers. Copy a directory hash into
+`ferry ready alice 2 HEIGHT INDEX DIRECTORY` to inspect just that roster.
+Add `with H I` to `renew` to require
 another specific confirmed output. For a queued, registered seat, use
 `ferry prefer alice 2 HEIGHT INDEX H I` to set the requirement or omit
 `H I` to clear it. These signals stay off-chain. They can reveal relationships
@@ -538,9 +543,12 @@ adds no passengers, and a solo collector can still serve a complete group.
 with connected nodes. One complete ferry can start on an empty network.
 A coordinator must currently carry a public ferry also visible to Alice’s
 node and have a history of public settlements to get additional signatures.
-The wallet signs at most three different lists per output in a session
-under the [local limits](src/transaction/RENEWALS.md#local-coordinator-history).
-Overlapping lists can expose more information about individual amounts.
+Only `ferry advance alice 0 2 HEIGHT INDEX` opts into early payment
+signatures with one passenger missing at the pinned node. This can release
+up to three payments per output in a session under the
+[local limits](src/transaction/RENEWALS.md#local-coordinator-history).
+Each payment binds one directory. Overlapping totals can expose more
+information about individual amounts.
 
 **Two fees apply.** The wallet uses these minimums unless you bid more.
 

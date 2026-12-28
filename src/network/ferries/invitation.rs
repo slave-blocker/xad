@@ -3,6 +3,7 @@
 use super::{Network, Peer};
 use crate::codec::{Decode, Encode, Reader};
 use crate::node::{FerryProposal, FerryReceipt};
+use crate::protocol::Strand;
 use crate::relay::MAX_PEERS;
 use crate::transaction::FerryRoster;
 use crate::{Hash, Result, require};
@@ -51,6 +52,39 @@ impl Decode for FerryInvitation {
 }
 
 impl Network {
+    /// Retain explicit advertisements for wallet discovery, including
+    /// sparse rosters. Repeated work by one collector replaces one record.
+    pub fn advertise_ferry(&mut self, collector: Peer, invitation: FerryInvitation) -> Result<()> {
+        self.verify_ferry_invitation(collector, collector, &invitation)?;
+        let proposal = invitation.proposal();
+        let key = (proposal.strand(), proposal.roster().directory());
+        let node = &self.nodes[&collector];
+        let ads = self.invitations.entry(collector).or_default();
+        ads.retain(|(strand, _), old| node.ledger(*strand).tip() == old.proposal.tip());
+        require(
+            ads.contains_key(&key) || ads.len() < 512,
+            "ferry advertisement limit",
+        )?;
+        ads.insert(key, invitation);
+        Ok(())
+    }
+
+    /// The links, session keys and tip may have changed since publication.
+    pub(crate) fn ferry_advertisement(
+        &self,
+        local: Peer,
+        collector: Peer,
+        strand: Strand,
+        directory: Hash,
+    ) -> Option<usize> {
+        let advertisement = self
+            .invitations
+            .get(&collector)?
+            .get(&(strand, directory))?;
+        self.verify_ferry_invitation(local, collector, advertisement)
+            .ok()
+    }
+
     pub fn invite_ferry(
         &self,
         collector: Peer,

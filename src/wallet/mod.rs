@@ -1,7 +1,7 @@
 //! A wallet has one set of private keys, but separate balances, inputs,
 //! change and settlement transactions for each of the eight strands.
 mod ferries;
-pub use ferries::FerryCandidate;
+pub use ferries::{FerryCandidate, FerryCoverage, FerryFilter};
 mod funding;
 mod readiness;
 pub use readiness::{FerryReadiness, READINESS_TTL_MS};

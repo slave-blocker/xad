@@ -1,4 +1,4 @@
-//! Short-lived, off-chain availability for one confirmed ferry assignment.
+//! Short-lived, off-chain availability for a set of confirmed ferry assignments.
 //! A wallet can send the same message to several coordinators. It exposes
 //! control of this seat and carries no payment or promise to sign later.
 use super::Wallet;
@@ -23,15 +23,15 @@ pub struct FerryReadiness {
 struct Notice {
     strand: Strand,
     output: OutputId,
-    partition: Hash,
-    directory: Hash,
+    round: Hash,
+    choices: u128,
     tip: Hash,
     issued_ms: u64,
 }
 
 impl Notice {
     fn message(&self) -> Hash {
-        hash(b"renewal/readiness/v1", &[&self.bytes()])
+        hash(b"renewal/readiness/v2", &[&self.bytes()])
     }
 }
 
@@ -39,8 +39,8 @@ impl Encode for Notice {
     fn encode(&self, out: &mut Vec<u8>) {
         self.strand.encode(out);
         self.output.encode(out);
-        self.partition.encode(out);
-        self.directory.encode(out);
+        self.round.encode(out);
+        self.choices.encode(out);
         self.tip.encode(out);
         self.issued_ms.encode(out);
     }
@@ -59,8 +59,8 @@ impl Decode for FerryReadiness {
             notice: Notice {
                 strand: Strand::decode(r)?,
                 output: OutputId::decode(r)?,
-                partition: r.array()?,
-                directory: r.array()?,
+                round: r.array()?,
+                choices: u128::decode(r)?,
                 tip: r.array()?,
                 issued_ms: u64::decode(r)?,
             },
@@ -78,30 +78,64 @@ impl Wallet {
         partition: Hash,
         now_ms: u64,
     ) -> Result<FerryReadiness> {
+        self.ferry_readiness_for(chain, id, &[partition], now_ms)
+    }
+
+    /// One proof covers exactly this set of assignments. It cannot be
+    /// widened by a collector, and never authorizes a payment.
+    pub fn ferry_readiness_for(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        partitions: &[Hash],
+        now_ms: u64,
+    ) -> Result<FerryReadiness> {
         let spend = self.renewal_spend(chain, id, RENEWAL_FEE)?;
-        FerryReadiness::for_spend(chain, &spend, partition, now_ms)
+        FerryReadiness::for_choices(chain, &spend, partitions, now_ms)
     }
 }
 
 impl FerryReadiness {
+    #[cfg(test)]
     pub(crate) fn for_spend(
         chain: &Ledger,
         spend: &Spend,
         partition: Hash,
         now_ms: u64,
     ) -> Result<Self> {
+        Self::for_choices(chain, spend, &[partition], now_ms)
+    }
+
+    pub(crate) fn for_choices(
+        chain: &Ledger,
+        spend: &Spend,
+        partitions: &[Hash],
+        now_ms: u64,
+    ) -> Result<Self> {
         require(
             spend.units(chain.next_scale())? > RENEWAL_FEE,
             "renewal does not cover fee",
         )?;
-        let directory = chain
-            .ferry_directory(spend.id, partition)?
+        let round = chain
+            .ferry_round()?
             .ok_or(Error("waiting for a matched ferry"))?;
+        let mut choices = 0;
+        for &partition in partitions {
+            let bit = round
+                .bit(partition)
+                .ok_or(Error("unknown ferry partition"))?;
+            require(
+                choices & bit == 0 && chain.ferry_directory(spend.id, partition)?.is_some(),
+                "invalid or repeated ferry choice",
+            )?;
+            choices |= bit;
+        }
+        require(choices != 0, "empty ferry readiness")?;
         let notice = Notice {
             strand: chain.strand(),
             output: spend.id,
-            partition,
-            directory,
+            round: round.id(),
+            choices,
             tip: chain.tip(),
             issued_ms: now_ms,
         };
@@ -122,27 +156,43 @@ impl FerryReadiness {
                 .is_some_and(|age| age < READINESS_TTL_MS),
             "future or expired ferry readiness",
         )?;
+        let round = chain
+            .ferry_round()?
+            .ok_or(Error("wrong ferry readiness assignment"))?;
         require(
-            chain.ferry_directory(self.output(), self.partition())? == Some(self.directory()),
+            self.notice.round == round.id() && self.notice.choices != 0,
             "wrong ferry readiness assignment",
         )?;
         let key = chain
             .record(self.output())
             .ok_or(Error("missing ferry output"))?
             .public(Role::Ordinary)?;
-        self.proof.verify_readiness(&self.notice.message(), key)
+        self.proof.verify_readiness(&self.notice.message(), key)?;
+        let mut unchecked = self.notice.choices;
+        for (partition, _) in round.choices(self.output()) {
+            let bit = round.bit(partition).expect("known partition");
+            if unchecked & bit != 0 && chain.ferry_directory(self.output(), partition)?.is_some() {
+                unchecked &= !bit;
+            }
+        }
+        require(unchecked == 0, "unavailable ferry readiness choice")
     }
 
     pub fn output(&self) -> OutputId {
         self.notice.output
     }
 
-    pub fn partition(&self) -> Hash {
-        self.notice.partition
+    pub fn choice_count(&self) -> u32 {
+        self.notice.choices.count_ones()
     }
 
-    pub fn directory(&self) -> Hash {
-        self.notice.directory
+    /// Membership query on an already verified notice. Every partition
+    /// assigns this seat at most once on the current tip.
+    pub fn includes(&self, round: &crate::ledger::FerryRound, partition: Hash) -> bool {
+        self.notice.round == round.id()
+            && round
+                .bit(partition)
+                .is_some_and(|bit| self.notice.choices & bit != 0)
     }
 
     pub fn strand(&self) -> Strand {
@@ -173,8 +223,8 @@ mod tests {
                 height: 1,
                 index: 0,
             },
-            partition: [1; 32],
-            directory: [2; 32],
+            round: [1; 32],
+            choices: 3,
             tip: chain.tip(),
             issued_ms: 10,
         };
@@ -184,7 +234,7 @@ mod tests {
         let proof = Proof::sign_readiness(&message, secret, &mut OsRng);
         let ready = FerryReadiness { notice, proof };
         let bytes = ready.bytes();
-        assert_eq!(bytes.len(), 221);
+        assert_eq!(bytes.len(), 205);
         assert!(FerryReadiness::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         let copy = FerryReadiness::from_bytes(&bytes)?;
         assert_eq!(copy.bytes(), bytes);
@@ -206,8 +256,8 @@ mod tests {
         let changes: [fn(&mut Notice); 6] = [
             |n| n.strand = Strand::new(1).unwrap(),
             |n| n.output.index += 1,
-            |n| n.partition[0] ^= 1,
-            |n| n.directory[0] ^= 1,
+            |n| n.round[0] ^= 1,
+            |n| n.choices ^= 1,
             |n| n.tip[0] ^= 1,
             |n| n.issued_ms += 1,
         ];

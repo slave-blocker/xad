@@ -10,7 +10,7 @@ use xad::network::FerryInvitation;
 use xad::node::FerryReputation;
 use xad::protocol::OutputId;
 use xad::transaction::{FerryRoster, FerrySeat};
-use xad::wallet::{FerryCandidate, FerryReadiness, RenewalPlan};
+use xad::wallet::{FerryCandidate, FerryCoverage, FerryReadiness, RenewalPlan};
 use xad::{Hash, RING_SIZE};
 
 type BatchKey = (Peer, Strand, Hash);
@@ -24,11 +24,20 @@ const MAX_BATCHES: usize = 32;
 pub(super) struct Ferries {
     waiting: BTreeMap<SeatKey, Client>,
     active: BTreeSet<BatchKey>,
-    signed: BTreeMap<SeatKey, (Peer, Hash)>,
+    signed: BTreeMap<SeatKey, Releases>,
     boarded: BTreeMap<SeatKey, (String, BatchKey)>,
     submitted: BTreeMap<BatchKey, (u64, Hash)>,
     scores: BTreeMap<ScoreKey, FerryReputation>,
     watching: BTreeMap<BatchKey, Watchers>,
+}
+
+// Keep the signing guard and its counts even after leaving or boarding.
+// One entry per released payment, independent of copies and new closures.
+struct Releases {
+    local: Peer,
+    owner: String,
+    anchor: Hash,
+    directories: Vec<Hash>,
 }
 
 struct Client {
@@ -38,7 +47,8 @@ struct Client {
     plan: RenewalPlan,
     required: Vec<OutputId>,
     last_tip: Hash,
-    notices: BTreeMap<Hash, FerryReadiness>,
+    advance: bool,
+    notice: Option<FerryReadiness>,
     // These are already delivered to the named coordinator. A closed
     // wallet need not reopen to complete that exact candidate.
     sent: BTreeMap<Hash, (Peer, RenewalSubmission)>,
@@ -168,12 +178,23 @@ impl Console {
 
     pub(super) fn record_signed(
         &mut self,
+        owner: &str,
         local: Peer,
-        strand: Strand,
-        id: OutputId,
+        seat: SeatKey,
         anchor: Hash,
+        directory: Hash,
     ) {
-        self.ferries.signed.insert((strand, id), (local, anchor));
+        self.ferries
+            .signed
+            .entry(seat)
+            .or_insert_with(|| Releases {
+                local,
+                owner: owner.to_owned(),
+                anchor,
+                directories: Vec::new(),
+            })
+            .directories
+            .push(directory);
     }
 
     pub(super) fn start_renewal(&mut self, args: &[&str]) -> Result<()> {
@@ -184,7 +205,7 @@ impl Console {
         };
         let chain = running(&self.network, self.selected, strand(s)?)?;
         let id = source(chain, height, index)?;
-        self.queue_renewal(name, chain.strand(), id, args, None)
+        self.queue_renewal(name, chain.strand(), id, args, None, false)
     }
 
     fn queue_renewal(
@@ -194,6 +215,7 @@ impl Console {
         id: OutputId,
         args: &[&str],
         pinned: Option<Peer>,
+        advance: bool,
     ) -> Result<()> {
         let local = self.selected;
         self.check_unreserved(strand, id)?;
@@ -240,13 +262,21 @@ impl Console {
                 plan,
                 required,
                 last_tip,
-                notices: BTreeMap::new(),
+                advance,
+                notice: None,
                 sent: BTreeMap::new(),
             },
         );
         println!(
-            "Automatic renewal queued. The {fee}-atom renewal fee applies only when the ferry confirms. Keep this wallet open until boarding completes. Overlapping signatures can reveal additional information."
+            "Automatic renewal queued. The {fee}-atom renewal fee applies only when the ferry confirms. Keep this wallet open until boarding completes."
         );
+        if advance {
+            println!(
+                "Advance signing enabled. Overlapping payments can reveal additional information."
+            );
+        } else {
+            println!("Waiting for a complete group before signing one payment.");
+        }
         Ok(())
     }
 
@@ -274,10 +304,11 @@ impl Console {
                 let chain = running(&self.network, self.selected, strand(s)?)?;
                 if let Some(round) = chain.ferry_round()? {
                     println!(
-                        "Snapshot {}   seed {}   groups {}   last registration height {}",
+                        "Snapshot {}   seed {}   disjoint primary groups {}   distinct rosters {}   last registration height {}",
                         block_number(round.snapshot_height()),
                         block_number(round.seed_height()),
                         round.group_count(),
+                        round.roster_count(),
                         block_number(chain.last_ferry_snapshot())
                     );
                 }
@@ -296,11 +327,27 @@ impl Console {
                 }
                 Ok(())
             }
-            ["ready", name, s, height, index] => {
+            [
+                mode @ ("ready" | "coverage"),
+                name,
+                s,
+                height,
+                index,
+                filter @ ..,
+            ] => {
                 let strand = strand(s)?;
                 let chain = running(&self.network, self.selected, strand)?;
                 let id = source(chain, height, index)?;
-                self.show_readiness(name, chain, id)
+                let directory = match filter {
+                    [] => None,
+                    [hex] if *mode == "ready" => Some(
+                        mining::decode(hex, 32)?
+                            .try_into()
+                            .map_err(|_| Error("expected 32-byte directory"))?,
+                    ),
+                    _ => return Err(Error("unexpected ferry filter")),
+                };
+                self.show_readiness(name, chain, id, *mode == "coverage", directory)
             }
             ["choices", s, height, index, pairs @ ..] => {
                 let strand = strand(s)?;
@@ -360,7 +407,9 @@ impl Console {
                 let invitation = self
                     .network
                     .invite_ferry(self.selected, partition, &roster)?;
-                println!("{}", mining::hex(&invitation.bytes()));
+                let bytes = invitation.bytes();
+                self.network.advertise_ferry(self.selected, invitation)?;
+                println!("{}", mining::hex(&bytes));
                 Ok(())
             }
             ["review", name, peer, s, height, index, hex] => {
@@ -395,10 +444,25 @@ impl Console {
                 println!("{}", mining::hex(&roster.bytes()));
                 Ok(())
             }
-            ["join", name, peer, s, height, index, terms @ ..] => {
+            [
+                mode @ ("join" | "advance"),
+                name,
+                peer,
+                s,
+                height,
+                index,
+                terms @ ..,
+            ] => {
                 let chain = running(&self.network, self.selected, strand(s)?)?;
                 let id = source(chain, height, index)?;
-                self.queue_renewal(name, chain.strand(), id, terms, Some(amount(peer)?))
+                self.queue_renewal(
+                    name,
+                    chain.strand(),
+                    id,
+                    terms,
+                    Some(amount(peer)?),
+                    *mode == "advance",
+                )
             }
             ["leave", name, s, height, index] => {
                 let s = strand(s)?;
@@ -440,7 +504,7 @@ impl Console {
                         score.abandoned_count()
                     );
                     println!(
-                        "Shared public now {live}   published ferries {}   settled ferries {}   signature limit {}",
+                        "Shared public now {live}   published ferries {}   settled ferries {}   signature limit with advance signing {}",
                         service.published_groups,
                         service.settled_groups,
                         score.signature_limit(&service, live)
@@ -458,7 +522,7 @@ impl Console {
                 Ok(())
             }
             _ => Err(Error(
-                "expected ferry register, seats, pool, ready, choices, prefer, propose, review, roster, join, leave, status or score",
+                "expected ferry register, seats, pool, ready, coverage, choices, prefer, propose, review, roster, join, advance, leave, status or score",
             )),
         }
     }
@@ -640,13 +704,11 @@ impl Console {
         self.ferries
             .active
             .retain(|key| self.renewals.contains_key(key));
-        self.ferries
-            .signed
-            .retain(|&(strand, _), &mut (local, anchor)| {
-                network
-                    .node(local)
-                    .is_ok_and(|n| n.ledger(strand).period_anchor() == anchor)
-            });
+        self.ferries.signed.retain(|&(strand, _), releases| {
+            network
+                .node(releases.local)
+                .is_ok_and(|n| n.ledger(strand).period_anchor() == releases.anchor)
+        });
         let previous = self.ferries.boarded.len();
         self.ferries
             .boarded
@@ -778,6 +840,9 @@ mod tests {
             &["ferry", "prefer", "alice", "0", "1", "2"],
             &["ferry", "choices", "0", "1", "2"],
             &["ferry", "ready", "alice", "0", "1", "2"],
+            &["ferry", "ready", "alice", "0", "1", "2", "00"],
+            &["ferry", "coverage", "alice", "0", "1", "2"],
+            &["ferry", "advance", "alice", "7", "0", "1", "2"],
             &["ferry", "review", "alice", "7", "0", "1", "2", "00"],
         ] {
             assert!(console.command(cmd).is_err());

@@ -24,7 +24,13 @@ impl Console {
                     let (recipient, fee) = self.renewal_terms(wallet, args)?;
                     wallet.renewal_submission_to_with_fee(chain, id, recipient, fee)?
                 };
-                self.record_signed(self.selected, chain.strand(), id, chain.period_anchor());
+                self.record_signed(
+                    name,
+                    self.selected,
+                    (chain.strand(), id),
+                    chain.period_anchor(),
+                    submission.directory(),
+                );
                 println!("{}", mining::hex(&submission.bytes()));
             }
             ["renew-add", hex] => {

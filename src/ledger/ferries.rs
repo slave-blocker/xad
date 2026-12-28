@@ -1,18 +1,19 @@
 //! Wallet policy only. The last confirmed master before a seed freezes
 //! eligibility. Later registrations and local queue order cannot affect it.
+mod design;
 use super::Ledger;
 use crate::codec::Encode;
 use crate::crypto::hash;
 use crate::protocol::{OutputId, RETAIN, previous_period};
 use crate::transaction::{BATCH_SIZE, FerryRoster, FerrySeat, FerryState};
 use crate::{Error, Hash, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub const FERRY_ROUND_BLOCKS: u64 = 4;
-/// Each partition assigns a seat at most once. Wallets decide
-/// how many different assignments they are willing to sign.
-pub const FERRY_CHOICES: usize = 3;
+/// Maximum readiness bits per round. Independent of payment signatures.
+pub const FERRY_CHOICES: usize = 127;
+const _: () = assert!(FERRY_CHOICES < u128::BITS as usize);
 const _: () = assert!(RETAIN % FERRY_ROUND_BLOCKS == 0);
 
 /// Derived from the current branch, including pruned blocks. Both heights
@@ -86,7 +87,8 @@ pub(super) fn starts_round(height: u64) -> bool {
 pub struct FerryRound {
     id: Hash,
     seed: u64,
-    partitions: [Partition; FERRY_CHOICES],
+    partitions: Vec<Partition>,
+    indices: BTreeMap<Hash, usize>,
 }
 
 #[derive(Default)]
@@ -126,22 +128,19 @@ impl FerryRound {
     pub fn choices(&self, id: OutputId) -> impl Iterator<Item = (Hash, &[OutputId; BATCH_SIZE])> {
         self.partitions
             .iter()
-            .enumerate()
-            .filter_map(move |(i, part)| {
-                let ids = part.assignment(id)?;
-                // Exactly 64 compatible seats always give the same list.
-                if self.partitions[..i]
-                    .iter()
-                    .any(|earlier| earlier.assignment(id) == Some(ids))
-                {
-                    return None;
-                }
-                Some((part.id, ids))
-            })
+            .filter_map(move |part| Some((part.id, part.assignment(id)?)))
     }
 
     pub fn contains_partition(&self, partition: Hash) -> bool {
-        self.partitions.iter().any(|p| p.id == partition)
+        self.indices.contains_key(&partition)
+    }
+
+    pub(crate) fn bit(&self, partition: Hash) -> Option<u128> {
+        self.indices.get(&partition).map(|&index| 1u128 << index)
+    }
+
+    pub fn roster_count(&self) -> usize {
+        self.partitions.iter().map(|p| p.groups.len()).sum()
     }
 
     fn from_ledger(chain: &Ledger, seed: u64) -> Result<Self> {
@@ -176,19 +175,56 @@ impl FerryRound {
     }
 
     fn partition(id: Hash, seed: u64, candidates: Vec<Candidate>) -> Self {
-        let mut waiting = BTreeSet::new();
-        let partitions = std::array::from_fn(|index| {
-            let key = if index == 0 {
-                id
-            } else {
-                hash(b"ferry/alternative/v1", &[&id, &[index as u8]])
-            };
-            Partition::new(key, index == 0, &candidates, &mut waiting)
-        });
+        let mut categories = BTreeMap::<Hash, Vec<_>>::new();
+        for Candidate {
+            group,
+            output,
+            registered,
+        } in candidates
+        {
+            let order = hash(b"ferry/shuffle/v1", &[&id, &group, &output.bytes()]);
+            categories
+                .entry(group)
+                .or_default()
+                .push((registered, order, output));
+        }
+        let mut partitions = vec![Partition {
+            id,
+            ..Partition::default()
+        }];
+        for (group, mut seats) in categories {
+            seats.sort_unstable();
+            // Hash labels within each primary group, even when confirmation
+            // heights all differ. Group membership retains its age priority.
+            for block in seats.chunks_mut(BATCH_SIZE) {
+                block.sort_unstable_by_key(|&(_, order, output)| (order, output));
+            }
+            let seed = hash(b"ferry/design/v1", &[&id, &group]);
+            for (index, row) in design::partitions(seats.len(), seed)
+                .into_iter()
+                .enumerate()
+            {
+                if index == partitions.len() {
+                    partitions.push(Partition {
+                        id: hash(b"ferry/alternative/v2", &[&id, &[index as u8]]),
+                        ..Partition::default()
+                    });
+                }
+                for block in row {
+                    partitions[index].add(block.map(|rank| seats[rank].2));
+                }
+            }
+        }
+        let indices = partitions
+            .iter()
+            .enumerate()
+            .map(|(i, part)| (part.id, i))
+            .collect();
         Self {
             id,
             seed,
             partitions,
+            indices,
         }
     }
 }
@@ -198,54 +234,14 @@ impl Partition {
         self.groups.get(*self.positions.get(&id)?)
     }
 
-    fn new(
-        id: Hash,
-        primary: bool,
-        candidates: &[Candidate],
-        waiting: &mut BTreeSet<OutputId>,
-    ) -> Self {
-        let mut categories = BTreeMap::<Hash, Vec<_>>::new();
-        for &Candidate {
-            group,
-            output,
-            registered,
-        } in candidates
-        {
-            // Oldest confirmations first. Backups give the previous
-            // remainder a place, then fill up from a fresh shuffle.
-            let priority = if primary {
-                registered
-            } else {
-                u64::from(!waiting.contains(&output))
-            };
-            let order = hash(b"ferry/shuffle/v1", &[&id, &group, &output.bytes()]);
-            categories
-                .entry(group)
-                .or_default()
-                .push((priority, order, output));
+    fn add(&mut self, mut ids: [OutputId; BATCH_SIZE]) {
+        ids.sort_unstable();
+        for seat in ids {
+            let old = self.positions.insert(seat, self.groups.len());
+            debug_assert!(old.is_none());
         }
-        waiting.clear();
-        let mut groups = Vec::new();
-        let mut positions = BTreeMap::new();
-        for mut seats in categories.into_values() {
-            seats.sort_unstable();
-            let mut rows = seats.chunks_exact(BATCH_SIZE);
-            for row in &mut rows {
-                let mut ids = std::array::from_fn(|i| row[i].2);
-                ids.sort_unstable();
-                for seat in ids {
-                    positions.insert(seat, groups.len());
-                }
-                groups.push(ids);
-            }
-            waiting.extend(rows.remainder().iter().map(|seat| seat.2));
-        }
-        Self {
-            id,
-            rosters: (0..groups.len()).map(|_| OnceLock::new()).collect(),
-            groups,
-            positions,
-        }
+        self.groups.push(ids);
+        self.rosters.push(OnceLock::new());
     }
 }
 
@@ -311,17 +307,16 @@ impl Ledger {
         let Some(round) = self.ferry_round()? else {
             return Ok(None);
         };
-        let Some((_, ids)) = round.choices(id).find(|(key, _)| *key == partition) else {
+        let Some(&index) = round.indices.get(&partition) else {
+            return Ok(None);
+        };
+        let part = &round.partitions[index];
+        let Some(ids) = part.assignment(id) else {
             return Ok(None);
         };
         if !ids.iter().all(|&seat| self.ferry_registered(seat)) {
             return Ok(None);
         }
-        let part = round
-            .partitions
-            .iter()
-            .find(|p| p.id == partition)
-            .ok_or(Error("unknown ferry partition"))?;
         let slot = &part.rosters[part.positions[&id]];
         if let Some(roster) = slot.get() {
             return Ok(Some(roster));
@@ -418,7 +413,11 @@ mod tests {
                     primary,
                     (expected < round.group_count()).then_some(expected)
                 );
-                assert!(primary.is_some() || round.partitions[1].assignment(seat.output).is_some());
+                if count != 127 {
+                    assert!(
+                        primary.is_some() || round.partitions[1].assignment(seat.output).is_some()
+                    );
+                }
                 assert!(round.choices(seat.output).next().is_some());
             }
         }

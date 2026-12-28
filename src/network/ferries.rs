@@ -9,8 +9,8 @@ use crate::{Hash, Result, require};
 pub use invitation::FerryInvitation;
 use std::collections::BTreeMap;
 
-const MAX_NOTICES: usize = 32 * crate::transaction::BATCH_SIZE * crate::ledger::FERRY_CHOICES;
-type Seat = (Strand, Hash, OutputId);
+const MAX_NOTICES: usize = 32 * crate::transaction::BATCH_SIZE;
+type Seat = (Strand, OutputId);
 type Inbox = BTreeMap<Seat, (Peer, FerryReadiness)>;
 
 #[derive(Default)]
@@ -52,7 +52,7 @@ impl Network {
             current(notice, source.tip(), self.clock),
             "stale ferry readiness",
         )?;
-        let key = (strand, notice.partition(), notice.output());
+        let key = (strand, notice.output());
         let targets = std::iter::once(local)
             .chain(self.peers(local))
             .collect::<Vec<_>>();
@@ -103,8 +103,8 @@ impl Network {
 
     /// The transport can retract its own in-memory delivery. A copy already
     /// observed elsewhere remains verifiable until its tip or time expires.
-    pub fn withdraw_ferry(&mut self, local: Peer, strand: Strand, partition: Hash, id: OutputId) {
-        let key = (strand, partition, id);
+    pub fn withdraw_ferry(&mut self, local: Peer, strand: Strand, id: OutputId) {
+        let key = (strand, id);
         for inbox in self.readiness.0.values_mut() {
             if inbox.get(&key).is_some_and(|(from, _)| *from == local) {
                 inbox.remove(&key);
@@ -120,11 +120,7 @@ impl Network {
         partition: Hash,
         id: OutputId,
     ) -> Option<&FerryReadiness> {
-        let (origin, signal) = self
-            .readiness
-            .0
-            .get(&recipient)?
-            .get(&(strand, partition, id))?;
+        let (origin, signal) = self.readiness.0.get(&recipient)?.get(&(strand, id))?;
         let sender = self.nodes.get(origin)?;
         let receiver = self.nodes.get(&recipient)?;
         let tip = receiver.ledger(strand).tip();
@@ -136,7 +132,8 @@ impl Network {
         {
             return None;
         }
-        Some(signal)
+        let round = receiver.ledger(strand).ferry_round().ok()??;
+        signal.includes(round, partition).then_some(signal)
     }
 
     pub fn prune_ferry_signals(&mut self) {
@@ -150,7 +147,7 @@ impl Network {
             if receiver.halt_proof().is_some() {
                 return false;
             }
-            inbox.retain(|&(strand, _, _), (from, note)| {
+            inbox.retain(|&(strand, _), (from, note)| {
                 let tip = receiver.ledger(strand).tip();
                 (*from == to || links.contains_key(&(*from, to)))
                     && current(note, tip, now)

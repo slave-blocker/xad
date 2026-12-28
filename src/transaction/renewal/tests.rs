@@ -130,6 +130,13 @@ fn signed_renewal_batch_after_wrap() -> Result<()> {
 // registration fee comes from an unrelated payer's real spend. Only ticket
 // hashing is stubbed here, not payment or registration verification.
 fn paid_node(chain: &Chain, people: &[(Spend, Address)]) -> Result<crate::node::Node> {
+    Ok(paid_node_and_payer(chain, people)?.0)
+}
+
+fn paid_node_and_payer(
+    chain: &Chain,
+    people: &[(Spend, Address)],
+) -> Result<(crate::node::Node, crate::wallet::Wallet)> {
     use crate::protocol::REWARD_AGE;
     use crate::wallet::Wallet;
     let strand = chain.strand();
@@ -257,7 +264,7 @@ fn paid_node(chain: &Chain, people: &[(Spend, Address)]) -> Result<crate::node::
         assert!(proposal.check_view(&fork).is_err());
         check_readiness(view, &pruned, &fork, &people[0].0, round.id())?;
     }
-    Ok(node)
+    Ok((node, payer))
 }
 
 fn check_readiness(
@@ -271,11 +278,8 @@ fn check_readiness(
     let ready = FerryReadiness::for_spend(view, spend, partition, 1)?;
     let copy = FerryReadiness::from_bytes(&ready.bytes())?;
     assert_eq!(copy.output(), spend.id);
-    assert_eq!(copy.partition(), partition);
-    assert_eq!(
-        copy.directory(),
-        view.matched_ferry(spend.id)?.unwrap().directory()
-    );
+    assert_eq!(copy.choice_count(), 1);
+    assert!(copy.includes(view.ferry_round()?.unwrap(), partition));
     assert_eq!(copy.strand(), view.strand());
     assert_eq!(copy.tip(), view.tip());
     assert_eq!(copy.issued_ms(), 1);
@@ -907,7 +911,7 @@ fn check_ferry_cooperation(
 fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
     use crate::network::Network;
     use crate::node::Node;
-    use crate::wallet::{FerryCandidate, FerryReadiness, READINESS_TTL_MS};
+    use crate::wallet::{FerryCandidate, FerryFilter, FerryReadiness, READINESS_TTL_MS};
     let (parent, _, people) = parents(MAX_HEIGHT - RETAIN, false)?;
     let original = paid_node(&parent, &people)?;
     let view = original.ledger(parent.strand()).clone();
@@ -952,6 +956,13 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
         assert_eq!(network.signal_ferry(0, None, signal)?.len(), 4);
     }
     network.signal_ferry(0, None, &signals[0])?;
+    let passive = FerryFilter {
+        passive: true,
+        ..Default::default()
+    };
+    let observed = FerryCandidate::discover_for(&network, 0, strand, seat, passive)?;
+    assert!(observed[0].missing_only_me());
+    assert_eq!(observed[0].advertisers(), 0);
     let almost = discover(&network)?;
     assert_eq!(
         (almost.ready(), almost.unique_ready(), almost.observers()),
@@ -996,7 +1007,7 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
     assert_eq!(discover(&network)?.ready(), 63);
     network.connect(0, 2)?;
     assert_eq!(discover(&network)?.ready_at(2), 0);
-    network.withdraw_ferry(0, strand, partition, people[1].0.id);
+    network.withdraw_ferry(0, strand, people[1].0.id);
     assert_eq!(discover(&network)?.ready(), 62);
     network.tick(READINESS_TTL_MS / 2)?;
     let refresh = FerryReadiness::for_spend(&view, &people[0].0, partition, network.elapsed_ms())?;
@@ -1008,5 +1019,191 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
     network.tick(READINESS_TTL_MS / 2)?;
     assert_eq!(discover(&network)?.ready(), 0);
     assert!(network.signal_ferry(0, None, &signals[0]).is_err());
+    Ok(())
+}
+
+// Two independently paid registrations over 128 synthetic old receipts.
+// Keep real spend authorizations and the ticket stub used by paid_node.
+#[test]
+fn ferry_bibd_one_readiness_signature_covers_127_choices_but_one_payment_covers_one() -> Result<()>
+{
+    use crate::network::Network;
+    use crate::node::Node;
+    use crate::wallet::{FerryCandidate, FerryCoverage, FerryFilter, FerryReadiness};
+
+    let (mut parent, _, mut people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let (mut extra, _, mut more) = parents(MAX_HEIGHT - RETAIN, false)?;
+    for (spend, _) in &mut more {
+        let output = extra.outputs.remove(&spend.id).unwrap();
+        spend.id.index += 16;
+        assert!(parent.outputs.insert(spend.id, output).is_none());
+    }
+    let strand = parent.strand();
+    let (mut node, payer) = paid_node_and_payer(&parent, &people)?;
+    let view = node.ledger(strand);
+    let reservations = more
+        .iter()
+        .map(|(spend, _)| FerryReservation::new(view, spend))
+        .collect::<Result<Vec<_>>>()?;
+    let tx = payer.register_ferry(view, reservations, BATCH_SIZE as u64)?;
+    node.submit(tx, 600_000)?;
+    node.tick(1_200_000);
+    for _ in 0..crate::ledger::FERRY_ROUND_BLOCKS {
+        let now = node.ledger(strand).next_height() * 120;
+        let block = node.assemble(test_solution(node.tips()), now, &payer)?;
+        node.accept_with(block, &mut Work, now)?;
+    }
+    let view = node.ledger(strand).clone();
+    let round = view.ferry_round()?.unwrap();
+    assert_eq!((round.group_count(), round.roster_count()), (2, 254));
+    let seat = people[0].0.id;
+    let parts: Vec<_> = round.choices(seat).map(|(part, _)| part).collect();
+    assert_eq!(parts.len(), 127);
+    let mut network = Network::default();
+    network.add(0, node)?;
+    for peer in 1..=2 {
+        let mut miner = Node::new();
+        *miner.history.ledger_mut(strand) = view.clone();
+        network.add(peer, miner)?;
+        network.connect(0, peer)?;
+    }
+
+    let spend = &people[0].0;
+    assert!(FerryReadiness::for_choices(&view, spend, &[], 0).is_err());
+    assert!(FerryReadiness::for_choices(&view, spend, &[parts[0]; 2], 0).is_err());
+    let signal = FerryReadiness::for_choices(&view, spend, &parts, 0)?;
+    assert_eq!(signal.choice_count(), 127);
+    let mut changed = signal.bytes();
+    changed[45] ^= 1;
+    assert!(
+        FerryReadiness::from_bytes(&changed)?
+            .verify(&view, 0)
+            .is_err()
+    );
+    // Even the owner cannot announce an unassigned partition. Sign a
+    // complete v2 statement with the reserved high bit set.
+    let mut invalid = strand.bytes();
+    seat.encode(&mut invalid);
+    round.id().encode(&mut invalid);
+    u128::MAX.encode(&mut invalid);
+    view.tip().encode(&mut invalid);
+    0u64.encode(&mut invalid);
+    let message = hash(b"renewal/readiness/v2", &[&invalid]);
+    crate::crypto::relation::Proof::sign_readiness(&message, spend.opening.secret, &mut OsRng)
+        .encode(&mut invalid);
+    assert_eq!(
+        FerryReadiness::from_bytes(&invalid)?.verify(&view, 0),
+        Err(Error("unavailable ferry readiness choice"))
+    );
+    network.signal_ferry(0, None, &signal)?;
+    for &part in &parts {
+        assert!(network.ferry_signal(1, strand, part, seat).is_some());
+    }
+    // Advertising the same directory repeatedly and from multiple miners
+    // must not increase the wallet's count of distinct ferries.
+    for (peer, part) in [(1, parts[0]), (1, parts[0]), (2, parts[0]), (2, parts[126])] {
+        let roster = view.ferry_candidate(seat, part)?.unwrap();
+        let packet = network.invite_ferry(peer, part, &roster)?;
+        network.advertise_ferry(peer, packet)?;
+    }
+    let all = FerryCandidate::discover(&network, 0, strand, seat)?;
+    assert_eq!(
+        FerryCoverage::measure(&all),
+        FerryCoverage {
+            eligible: 127,
+            advertised: 2,
+            carried: 2,
+            propagated: 2,
+            signalled: 127,
+            ready: 0,
+        }
+    );
+    let filter = FerryFilter {
+        pin: Some(1),
+        companions: &[people[1].0.id],
+        ..Default::default()
+    };
+    let pinned = FerryCandidate::discover_for(&network, 0, strand, seat, filter)?;
+    assert_eq!(
+        (pinned.len(), FerryCoverage::measure(&pinned).advertised),
+        (63, 1)
+    );
+    let companions = [people[1].0.id, people[2].0.id];
+    let filter = FerryFilter {
+        companions: &companions,
+        passive: true,
+        ..Default::default()
+    };
+    let together = FerryCandidate::discover_for(&network, 0, strand, seat, filter)?;
+    assert_eq!(together.len(), 31);
+    for candidate in together {
+        assert!(
+            companions
+                .iter()
+                .all(|id| candidate.roster.seats().iter().any(|s| s.output() == *id))
+        );
+    }
+    // A report at a different collector cannot prove an advertiser saw it.
+    network.signal_ferry(0, Some(0), &signal)?;
+    let separate = FerryCandidate::discover(&network, 0, strand, seat)?;
+    let coverage = FerryCoverage::measure(&separate);
+    assert_eq!(
+        (coverage.signalled, coverage.advertised, coverage.carried),
+        (127, 2, 0)
+    );
+    network.signal_ferry(0, None, &signal)?;
+    for (other, _) in &people[1..] {
+        let signal = FerryReadiness::for_spend(&view, other, parts[0], 0)?;
+        network.signal_ferry(0, Some(1), &signal)?;
+    }
+    let choices = FerryCandidate::discover(&network, 0, strand, seat)?;
+    assert_eq!(FerryCoverage::measure(&choices).ready, 1);
+    assert_eq!(choices[0].best_collector(), Some(1));
+    assert_eq!((choices[0].partition, choices[0].ready()), (parts[0], 64));
+    let filter = FerryFilter {
+        directory: Some(choices[0].roster.directory()),
+        passive: true,
+        ..Default::default()
+    };
+    let single = FerryCandidate::discover_for(&network, 0, strand, seat, filter)?;
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].partition, parts[0]);
+    assert_eq!(single[0].advertisers(), 2);
+    assert_eq!(single[0].carriers().collect::<Vec<_>>(), [1, 2]);
+
+    let (spend, to) = people.remove(0);
+    let row = RenewalSubmission::for_roster(
+        &view,
+        &choices[0].roster,
+        spend,
+        to,
+        RENEWAL_FEE,
+        WorkLevel::default(),
+    )?;
+    for (i, candidate) in choices.iter().enumerate() {
+        let mut batch = RenewalBatch::new(candidate.roster.directory());
+        let result = batch.append(&view, row.clone());
+        if i == 0 {
+            result?;
+        } else {
+            assert_eq!(result, Err(Error("wrong or completed directory")));
+        }
+    }
+
+    network.disconnect(0, 2)?;
+    let remaining = FerryCandidate::discover(&network, 0, strand, seat)?;
+    assert_eq!(FerryCoverage::measure(&remaining).advertised, 1);
+    let node = network.node_mut(0)?;
+    let now = view.next_height() * 120;
+    let block = node.assemble(test_solution(node.tips()), now, &payer)?;
+    node.accept_with(block, &mut Work, now)?;
+    let stale = FerryCandidate::discover(&network, 0, strand, seat)?;
+    assert_eq!(
+        FerryCoverage::measure(&stale),
+        FerryCoverage {
+            eligible: 127,
+            ..Default::default()
+        }
+    );
     Ok(())
 }

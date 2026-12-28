@@ -143,18 +143,21 @@ pub const HELP: &str = "XAD isolated development console
   pay-offline FROM TO STRAND AMOUNT [FEE]  Alias for pay. The recipient can be offline
   renew NAME STRAND HEIGHT INDEX [TO] [fee FEE] [payer NAME] [registration-fee FEE] [with H I ...]
                                      Register, wait for a match, sign and relay automatically.
-                                     Keep the wallet open. Trusted peers can get up to three signatures.
+                                     Keep the wallet open. Sign only for a complete group.
                                      Pending requests and signing limits last this session only.
   ferry register NAME STRAND HEIGHT INDEX [HEIGHT INDEX ...] [payer NAME] [fee TOTAL]
                                      Pay for 1 to 64 seats using current funds. Minimum one atom each.
   ferry seats STRAND                 List unused seats by registration height, oldest first
   ferry pool STRAND                  Compare public ferries with each connected node
-  ferry ready NAME STRAND HEIGHT INDEX   Check verified seats, collectors and time before expiry
+  ferry coverage NAME STRAND HEIGHT INDEX  Count assigned, advertised, ready and signed directories
+  ferry ready NAME STRAND HEIGHT INDEX [DIRECTORY]   Inspect choices or one directory by hash
   ferry choices STRAND HEIGHT INDEX [H I ...]   Rank rosters by readiness at one collector
   ferry prefer NAME STRAND HEIGHT INDEX [H I ...]  Require these companions or clear the list
   ferry join NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE] [with H I ...]
-                                     Pin the collector. Advance signing is possible at 63 seats.
+                                     Pin the collector and wait for a complete group.
                                      The node closes and relays the batch. Signers can then disconnect.
+  ferry advance NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE] [with H I ...]
+                                     Opt in to early payment signatures at 63 seats for a trusted collector.
   ferry leave NAME STRAND HEIGHT INDEX  Stop future signing. Previous submissions cannot be revoked.
   ferry status | ferry score NAME    Check local queues and coordinator history
   ferry propose STRAND HEIGHT INDEX [CHOICE]  Work and sign a match, collect neighbor receipts

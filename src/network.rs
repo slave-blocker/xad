@@ -25,6 +25,7 @@ pub struct Network {
     links: BTreeMap<(Peer, Peer), u64>,
     clock: u64,
     readiness: ferries::Inboxes,
+    invitations: BTreeMap<Peer, BTreeMap<(Strand, crate::Hash), FerryInvitation>>,
     #[cfg(feature = "zerosync")]
     deliveries: BTreeMap<(Peer, Peer), zerosync::Deliveries>,
 }

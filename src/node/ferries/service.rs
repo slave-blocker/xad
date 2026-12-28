@@ -2,8 +2,10 @@
 //! A proposal requests one signature per seat. Replaying a proposal does
 //! not create a second request or a second successful departure.
 use super::{BATCH_SIZE, FerryReputation, FerryRoster, Hash, Node, OutputId, Strand};
-use crate::ledger::{FERRY_CHOICES, Ledger};
+use crate::ledger::Ledger;
 use std::collections::BTreeSet;
+
+const MAX_PAYMENT_SIGNATURES: usize = 3;
 
 pub(super) struct Request {
     anchor: Hash,
@@ -56,7 +58,7 @@ impl FerryService {
             return 1;
         }
         if self.settled_groups >= 2 && 2 * self.settled >= self.requests {
-            FERRY_CHOICES
+            MAX_PAYMENT_SIGNATURES
         } else {
             2
         }
