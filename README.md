@@ -489,7 +489,7 @@ The console simulates coordination on the isolated network.
 |---|---|
 | 🎟️ Register | Reuse a confirmed seat, or prove control of the old output, solve 12 bits of work and pay for a seat from current funds. |
 | 🧾 Match | Every four masters, group compatible seats in sets of 64, oldest registration first. Use the following master’s hash to break ties, make two backup lists and shuffle the rings. All 64 outputs can come from the same month. |
-| ⛴️ Board | Check the coordinator’s signed list of 64 seats. Try complete groups first. With one passenger missing, wallets can send advance signatures to proven coordinators. Only complete batches enter relay. |
+| ⛴️ Board | Check the coordinator’s signed work on the assigned 64 seats and verify neighbor receipts. Try complete groups first. With one passenger missing, wallets can send advance signatures to proven coordinators. Only complete batches enter relay. |
 | ⛏️ Close and mine | The collector solves a 23-bit puzzle for the current parent and relays the complete batch. A miner binds its commitment into a RandomX ticket before searching for a winning nonce. |
 
 **Keep your place.** With 65 compatible seats, the oldest 64 get the
@@ -526,6 +526,14 @@ another specific confirmed output. For a queued, registered seat, use
 `H I` to clear it. These signals stay off-chain. They can reveal relationships
 to the coordinator and may leave no compatible match.
 
+**Check cooperation.** At 63 or 64 ready seats, `ferry ready` and
+`ferry choices` show how many direct neighbors acknowledged the proposal.
+The collector and each acknowledging neighbor independently check the same
+chain-derived roster, solve a 12-bit puzzle and sign their work. At equal
+readiness and equal standing for past violations, the wallet prefers more [verified receipts](src/transaction/RENEWALS.md#miner-cooperation).
+Each neighbor key counts once. One operator can run several keys. A receipt
+adds no passengers, and a solo collector can still serve a complete group.
+
 **Check the collector.** Run `ferry pool 2` to compare public ferry IDs
 with connected nodes. One complete ferry can start on an empty network.
 A coordinator must currently carry a public ferry also visible to Alice’s
@@ -561,8 +569,8 @@ and prepare again if the batch was still private.
 | Who | Console command | Action |
 |---|---|---|
 | Miner | `ferry seats 2` | List unused seats by registration height with their source month and group. |
-| Miner | `ferry propose 2 HEIGHT INDEX [CHOICE]` | Send the signed list for this choice off-chain. |
-| Owner | `ferry review alice 0 2 HEIGHT INDEX HEX` | Authenticate node 0’s proposal, check the assignment and record the result. |
+| Miner | `ferry propose 2 HEIGHT INDEX [CHOICE]` | Send this roster to neighbors and print the signed invitation with receipts. |
+| Owner | `ferry review alice 0 2 HEIGHT INDEX HEX` | Check node 0’s assignment, work and neighbor receipts on the current tip. |
 | Owner | `renew-share alice 2 HEIGHT INDEX [TO] [fee FEE]` | Verify the current assignment and return one signed submission. An optional `roster HEX` before the recipient accepts the raw list from `ferry roster`. |
 | Collector | `renew-add HEX` | Verify each submission and display the directory ID and count. |
 | Collector | `renew-close 2 DIRECTORY` | Solve the closing proof after 64 submissions. |

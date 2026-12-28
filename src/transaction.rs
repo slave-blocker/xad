@@ -44,9 +44,9 @@ mod work;
 use expiry::Projection;
 use fail_stop::funding::compact::{self, Credit};
 use fail_stop::funding::serial::{Possession, Serial};
-pub(crate) use work::MAX_LEVEL;
 use work::Stamp;
 pub use work::WorkLevel;
+pub(crate) use work::{FerryWork, MAX_LEVEL};
 
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};

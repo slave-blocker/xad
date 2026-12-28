@@ -21,6 +21,7 @@ pub struct FerryCandidate {
     pub roster: FerryRoster,
     own: u64,
     reports: BTreeMap<Peer, u64>,
+    receipts: BTreeMap<Peer, usize>,
 }
 
 impl Wallet {
@@ -82,20 +83,46 @@ impl FerryCandidate {
                     *reports.entry(peer).or_insert(0) |= bit;
                 }
             }
+            // Only request work when this collector could actually board.
+            // A receipt attests delivery of a public roster, never a seat.
+            let mut receipts = BTreeMap::new();
+            for (&peer, &mask) in &reports {
+                if mask.count_ones() as usize >= BATCH_SIZE - 1 {
+                    let invitation = network.invite_ferry(peer, partition, &roster)?;
+                    let count = network.verify_ferry_invitation(local, peer, &invitation)?;
+                    receipts.insert(peer, count);
+                }
+            }
             candidates.push(Self {
                 choice: index + 1,
                 partition,
                 roster,
                 own,
                 reports,
+                receipts,
             });
         }
         // A wallet looking to board cares first about the other 63 seats
         // sharing one collector. A split set of reports cannot close a ferry.
         candidates.sort_by_key(|c| {
-            Reverse((c.other_ready(), c.ready(), c.observers(), c.unique_ready()))
+            Reverse((
+                c.other_ready(),
+                c.ready(),
+                c.best_receipts(),
+                c.unique_ready(),
+            ))
         });
         Ok(candidates)
+    }
+
+    /// None means no invitation requested. A verified solo proposal has zero receipts.
+    pub fn receipts_at(&self, peer: Peer) -> Option<usize> {
+        self.receipts.get(&peer).copied()
+    }
+
+    pub fn best_receipts(&self) -> Option<usize> {
+        self.best_collector()
+            .and_then(|peer| self.receipts_at(peer))
     }
 
     pub fn observers(&self) -> usize {
@@ -128,6 +155,7 @@ impl FerryCandidate {
                 (
                     (mask & !self.own).count_ones(),
                     mask.count_ones(),
+                    self.receipts_at(peer),
                     Reverse(peer),
                 )
             })

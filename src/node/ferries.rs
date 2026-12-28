@@ -11,91 +11,9 @@ use crate::{Hash, Result, require};
 pub use service::FerryService;
 use std::collections::VecDeque;
 
-#[derive(Clone)]
-pub struct FerryProposal {
-    round: Hash,
-    roster: FerryRoster,
-    signature: Proof,
-}
-
-impl FerryProposal {
-    pub fn strand(&self) -> Strand {
-        // Both roster constructors require 64 seats on a single strand.
-        self.roster.seats()[0].strand()
-    }
-
-    pub fn round(&self) -> Hash {
-        self.round
-    }
-
-    pub fn roster(&self) -> &FerryRoster {
-        &self.roster
-    }
-
-    fn message(round: Hash, roster: &FerryRoster) -> Hash {
-        // The entire ordered roster includes the strand and receipt of
-        // every passenger. A peer cannot substitute seats behind the same ID.
-        hash(b"renewal/proposal/v1", &[&round, &roster.bytes()])
-    }
-
-    fn sign(peer: &Node, round: Hash, roster: &FerryRoster) -> Self {
-        Self {
-            round,
-            roster: roster.clone(),
-            signature: peer.signer.sign_ferry(&Self::message(round, roster)),
-        }
-    }
-
-    fn authenticate(&self, peer: &Node) -> Result<Hash> {
-        let message = Self::message(self.round, &self.roster);
-        self.signature.verify_ferry(&message, peer.template_key())?;
-        Ok(message)
-    }
-}
-
-impl Encode for FerryProposal {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.round.encode(out);
-        self.roster.encode(out);
-        self.signature.encode(out);
-    }
-}
-
-impl Decode for FerryProposal {
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            round: r.array()?,
-            roster: FerryRoster::decode(r)?,
-            signature: Proof::decode(r)?,
-        })
-    }
-}
-
-impl Node {
-    pub fn propose_ferry(&self, round: Hash, roster: &FerryRoster) -> Result<FerryProposal> {
-        self.ensure_running()?;
-        let first = roster.seats()[0];
-        let chain = self.ledger(first.strand());
-        require(
-            chain
-                .ferry_round()?
-                .is_some_and(|r| r.contains_partition(round)),
-            "stale ferry round",
-        )?;
-        require(
-            chain.check_assignment(first.output(), roster)? == round,
-            "proposal uses the wrong shuffle",
-        )?;
-        roster.check(chain)?;
-        Ok(FerryProposal::sign(self, round, roster))
-    }
-
-    /// The caller obtains this node from the authenticated transport link.
-    /// A valid signature still needs the wallet's independent roster check.
-    pub fn verify_ferry_proposal(&self, proposal: &FerryProposal) -> Result<()> {
-        proposal.authenticate(self).map(|_| ())
-    }
-}
+mod cooperation;
+pub use cooperation::FerryProposal;
+pub(crate) use cooperation::FerryReceipt;
 
 const HISTORY: usize = 128;
 type Group = (Strand, Hash, Hash);
@@ -322,7 +240,7 @@ mod tests {
 
     // Synthetic public rosters isolate transport authentication and scoring
     // from the ledger tests that create and verify paid registrations.
-    fn roster(strand: Strand, first: u32) -> Result<FerryRoster> {
+    pub(super) fn roster(strand: Strand, first: u32) -> Result<FerryRoster> {
         let mut bytes = vec![42; 32];
         for i in 0..BATCH_SIZE as u32 {
             strand.encode(&mut bytes);
@@ -345,9 +263,9 @@ mod tests {
         let round = [4; 32];
         // Production signing also checks the collector's ledger.
         assert!(peer.propose_ferry(round, &expected).is_err());
-        let signed = FerryProposal::sign(&peer, round, &expected);
+        let signed = FerryProposal::sign(&peer, round, &expected)?;
         let wire = signed.bytes();
-        assert_eq!(wire.len(), 5096);
+        assert_eq!(wire.len(), 5132);
         assert!(FerryProposal::from_bytes(&wire[1..]).is_err());
         let proposal = FerryProposal::from_bytes(&wire)?;
         peer.verify_ferry_proposal(&proposal)?;
@@ -356,7 +274,7 @@ mod tests {
 
         let seat = expected.seats()[0].output();
         let mut score = FerryReputation::default();
-        for index in [0, 32, wire.len() - 105] {
+        for index in [0, 32, 64, wire.len() - 109, wire.len() - 105] {
             let mut changed = wire.clone();
             changed[index] ^= 1;
             let altered = FerryProposal::from_bytes(&changed)?;
@@ -372,13 +290,13 @@ mod tests {
                 .observe(&peer, &signed, [5; 32], &expected, seat, true)
                 .is_err()
         );
-        let foreign = FerryProposal::sign(&peer, round, &roster(Strand::new(1)?, 0)?);
+        let foreign = FerryProposal::sign(&peer, round, &roster(Strand::new(1)?, 0)?)?;
         assert!(
             score
                 .observe(&peer, &foreign, round, &expected, seat, true)
                 .is_err()
         );
-        let unrelated = FerryProposal::sign(&peer, round, &roster(Strand::new(0)?, 7)?);
+        let unrelated = FerryProposal::sign(&peer, round, &roster(Strand::new(0)?, 7)?)?;
         assert!(
             score
                 .observe(&peer, &unrelated, round, &expected, seat, true)
@@ -405,7 +323,7 @@ mod tests {
         assert_eq!((score.missed_count(), score.value()), (1, -2));
         assert!(!score.clean());
 
-        let proposal = FerryProposal::sign(&peer, round, &expected);
+        let proposal = FerryProposal::sign(&peer, round, &expected)?;
         for seat in &expected.seats()[..2] {
             score.observe(&peer, &proposal, round, &expected, seat.output(), true)?;
         }
@@ -448,8 +366,8 @@ mod tests {
         let expected = roster(strand, 0)?;
         let directory = expected.directory();
         let round = [4; 32];
-        let first = FerryProposal::sign(&peer, round, &expected);
-        let second = FerryProposal::sign(&peer, round, &expected);
+        let first = FerryProposal::sign(&peer, round, &expected)?;
+        let second = FerryProposal::sign(&peer, round, &expected)?;
         let mut score = FerryReputation::default();
         let seat = expected.seats()[0].output();
         score.abandoned(strand, round, directory);
@@ -473,7 +391,7 @@ mod tests {
         );
 
         let next = [5; 32];
-        let retry = FerryProposal::sign(&peer, next, &expected);
+        let retry = FerryProposal::sign(&peer, next, &expected)?;
         score.observe(&peer, &retry, next, &expected, seat, true)?;
         score.abandoned(strand, next, directory);
         score.abandoned(strand, next, directory);
@@ -490,7 +408,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(score.value(), 1);
-        let fresh = FerryProposal::sign(&replacement, next, &expected);
+        let fresh = FerryProposal::sign(&replacement, next, &expected)?;
         score.observe(&replacement, &fresh, next, &expected, seat, true)?;
         assert_eq!(
             (score.matched(), score.closed_count(), score.value()),
@@ -508,8 +426,8 @@ mod tests {
         let changed = roster(strand, 1)?;
         assert_eq!(expected.directory(), changed.directory());
         let round = [4; 32];
-        let correct = FerryProposal::sign(&peer, round, &expected);
-        let wrong = FerryProposal::sign(&peer, round, &changed);
+        let correct = FerryProposal::sign(&peer, round, &expected)?;
+        let wrong = FerryProposal::sign(&peer, round, &changed)?;
         let mut score = FerryReputation::default();
         let seat = expected.seats()[1].output();
         for _ in 0..2 {
@@ -538,7 +456,7 @@ mod tests {
         );
         assert!(!score.missed_opportunity(&peer, strand, round, expected.directory()));
         let next = [5; 32];
-        let fresh = FerryProposal::sign(&peer, next, &expected);
+        let fresh = FerryProposal::sign(&peer, next, &expected)?;
         score.observe(&peer, &fresh, next, &expected, seat, true)?;
         assert_eq!(score.conflicts(), 1);
         Ok(())

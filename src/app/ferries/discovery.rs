@@ -285,7 +285,10 @@ impl Console {
             let mut record = String::from("no observed settlements");
             if let Some(peer) = best {
                 ready = candidate.ready_at(peer);
-                collector = format!("node {peer}");
+                collector = match candidate.receipts_at(peer) {
+                    Some(n) => format!("node {peer} with {n} verified neighbor receipts"),
+                    None => format!("node {peer}"),
+                };
                 if let Some(score) =
                     self.ferries
                         .scores
@@ -340,8 +343,11 @@ impl Console {
                 .map(|id| format!("{} {}", block_number(id.height), id.index))
                 .collect::<Vec<_>>()
                 .join(" ");
+            let receipts = candidate
+                .best_receipts()
+                .map_or_else(|| "not requested".into(), |n| n.to_string());
             println!(
-                "Choice {}   best ready {}/{BATCH_SIZE}   {} reporting nodes   {pairs}",
+                "Choice {}   best ready {}/{BATCH_SIZE}   verified neighbor receipts {receipts}   {} reporting nodes   {pairs}",
                 candidate.choice,
                 candidate.ready(),
                 candidate.observers()

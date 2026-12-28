@@ -2,6 +2,7 @@
 //! canonical wire bytes. There are no public network endpoints or background
 //! workers. The caller drives the monotonic relay clock and synchronization.
 mod ferries;
+pub use ferries::FerryInvitation;
 mod templates;
 #[cfg(feature = "zerosync")]
 mod zerosync;

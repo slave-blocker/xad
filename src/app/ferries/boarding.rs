@@ -61,7 +61,7 @@ impl Candidates {
             .collect::<Vec<_>>();
         // Finish a ready backup before waiting for a missing passenger.
         // Among equally full rosters prefer the oldest-first partition.
-        groups.sort_by_key(|g| Reverse((g.present, g.primary, g.reports.len(), g.signals)));
+        groups.sort_by_key(|g| Reverse((g.present, g.primary, g.signals)));
         groups
     }
 }
@@ -84,6 +84,19 @@ struct Rating {
     live: bool,
     efficiency: usize,
     points: i128,
+}
+
+// Keep the readiness and history safeguards ahead of propagation.
+// A lucky digest or a faster response never changes this order.
+fn priority(ready: usize, receipts: usize, lowest: Rating, total: i128, peer: Peer) -> impl Ord {
+    (ready, lowest.clean, receipts, lowest, total, Reverse(peer))
+}
+
+struct Offer {
+    peer: Peer,
+    invitation: FerryInvitation,
+    signers: Vec<OutputId>,
+    complete: bool,
 }
 
 impl Console {
@@ -121,7 +134,37 @@ impl Console {
             .collect()
     }
 
-    fn coordinators(&self, group: &Group) -> Vec<Peer> {
+    fn offer(&self, group: &Group, peer: Peer) -> Option<(Offer, usize)> {
+        let strand = group.strand;
+        let chain = running(&self.network, peer, strand).ok()?;
+        let roster = candidate(chain, group.ids[0], group.partition).ok()?;
+        let key = (peer, strand, roster.directory());
+        if self.renewals.contains_key(&key) {
+            return None;
+        }
+        // Avoid asking miners for work when no wallet can sign.
+        let (signers, complete) = self.willing(group, key);
+        let local = self.ferries.waiting[&(strand, *signers.first()?)].local;
+        let invitation = self
+            .network
+            .invite_ferry(peer, group.partition, &roster)
+            .ok()?;
+        let receipts = self
+            .network
+            .verify_ferry_invitation(local, peer, &invitation)
+            .ok()?;
+        Some((
+            Offer {
+                peer,
+                invitation,
+                signers,
+                complete,
+            },
+            receipts,
+        ))
+    }
+
+    fn coordinators(&self, group: &Group) -> Vec<Offer> {
         let strand = group.strand;
         let mut observers = BTreeMap::new();
         for &id in &group.ids {
@@ -137,12 +180,8 @@ impl Console {
             }
             observers.insert((&client.name, client.local, client.pinned), client);
         }
-        let Some(first) = observers.values().next() else {
-            return Vec::new();
-        };
         let mut peers = Vec::new();
-        for peer in std::iter::once(first.local).chain(self.network.peers(first.local)) {
-            let count = group.reports.get(&peer).copied().unwrap_or_default();
+        for (&peer, &count) in &group.reports {
             if count < BATCH_SIZE - 1 {
                 continue;
             }
@@ -152,14 +191,9 @@ impl Console {
             {
                 continue;
             }
-            let Ok(chain) = running(&self.network, peer, strand) else {
+            let Some((offer, receipts)) = self.offer(group, peer) else {
                 continue;
             };
-            if !current_round(chain).is_ok_and(|r| r.contains_partition(group.partition))
-                || !group.ids.iter().all(|&id| chain.ferry_registered(id))
-            {
-                continue;
-            }
             // Give each wallet one vote, regardless of its seat count.
             // A previously delivered row is tied to its collector in willing().
             let mut ratings = BTreeMap::new();
@@ -172,10 +206,10 @@ impl Console {
             }
             let lowest = ratings.values().min().copied().unwrap_or_default();
             let total = ratings.values().map(|rank| rank.points).sum::<i128>();
-            peers.push((Reverse((count, lowest, total)), peer));
+            peers.push((priority(count, receipts, lowest, total, peer), offer));
         }
-        peers.sort_unstable();
-        peers.into_iter().map(|(_, peer)| peer).collect()
+        peers.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        peers.into_iter().map(|(_, offer)| offer).collect()
     }
 
     // Only the owner can issue new rows. Cached rows cannot change the
@@ -228,19 +262,15 @@ impl Console {
 
     pub(super) fn board(&mut self, group: Group) -> Result<()> {
         let strand = group.strand;
-        for peer in self.coordinators(&group) {
-            let node = self.network.node(peer)?;
-            let roster = candidate(node.ledger(strand), group.ids[0], group.partition)?;
-            let key = (peer, strand, roster.directory());
-            if self.renewals.contains_key(&key) {
-                continue;
-            }
-            let (signers, complete) = self.willing(&group, key);
-            if signers.is_empty() {
-                continue;
-            }
-            let proposal =
-                FerryProposal::from_bytes(&node.propose_ferry(group.partition, &roster)?.bytes())?;
+        for Offer {
+            peer,
+            invitation,
+            signers,
+            complete,
+        } in self.coordinators(&group)
+        {
+            let proposal = invitation.proposal();
+            let key = (peer, strand, proposal.roster().directory());
             let observers = signers
                 .iter()
                 .map(|&id| {
@@ -249,7 +279,7 @@ impl Console {
                 })
                 .collect::<BTreeMap<_, _>>();
             if !observers.iter().all(|((name, local), &id)| {
-                self.observe_proposal(name, *local, peer, strand, id, &proposal)
+                self.observe_invitation(name, *local, peer, strand, id, &invitation)
                     .is_ok()
             }) {
                 continue;
@@ -345,6 +375,19 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ferry_cooperation_ranks_eligible_collectors_deterministically() {
+        let clean = Rating {
+            clean: true,
+            ..Rating::default()
+        };
+        let more = priority(64, 3, clean, 0, 7);
+        assert!(more > priority(64, 2, clean, 0, 1));
+        assert!(more > priority(64, 3, clean, 0, 8));
+        assert!(more > priority(63, 4, clean, 0, 1));
+        assert!(more > priority(64, 4, Rating::default(), 0, 1));
+    }
 
     #[test]
     fn ferry_budget_reserves_a_final_signature_across_all_peers() {

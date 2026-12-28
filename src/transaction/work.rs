@@ -8,6 +8,7 @@ use crate::{Error, Hash, Result, require};
 pub(crate) const MAX_LEVEL: u8 = 10;
 const BASE_BITS: u32 = 12;
 const COUNTER_BITS: u32 = 28;
+const COOPERATION_BITS: u32 = 12;
 const RESERVATION_BITS: u32 = 12;
 const CLOSING_BITS: u32 = 23;
 const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < COUNTER_BITS);
@@ -19,16 +20,29 @@ fn meets_target(digest: Hash, bits: u32) -> bool {
     prefix.leading_zeros() >= bits
 }
 
-/// Both puzzles take a fixed-size digest so a trial never rehashes a payment.
+/// All puzzles take a fixed-size digest so a trial never rehashes a payment.
 #[derive(Clone, Copy)]
-pub(super) enum FerryWork {
+pub(crate) enum FerryWork {
+    // Off-chain only. Neither puzzle is accepted for a reservation or closure.
+    Proposal,
+    Receipt,
     Reservation,
     Close,
 }
 
 impl FerryWork {
-    pub(super) fn check(self, seed: &Hash, nonce: u32) -> Result<Hash> {
+    pub(crate) fn check(self, seed: &Hash, nonce: u32) -> Result<Hash> {
         let (domain, bits, error): (&[u8], _, _) = match self {
+            Self::Proposal => (
+                b"ferry/proposal-work/v1",
+                COOPERATION_BITS,
+                "invalid ferry proposal work",
+            ),
+            Self::Receipt => (
+                b"ferry/receipt-work/v1",
+                COOPERATION_BITS,
+                "invalid ferry receipt work",
+            ),
             Self::Reservation => (
                 b"renewal/reserve-work/v1",
                 RESERVATION_BITS,
@@ -45,7 +59,7 @@ impl FerryWork {
         Ok(digest)
     }
 
-    pub(super) fn solve(self, seed: &Hash) -> Result<(u32, Hash)> {
+    pub(crate) fn solve(self, seed: &Hash) -> Result<(u32, Hash)> {
         for nonce in 0..=u32::MAX {
             if let Ok(digest) = self.check(seed, nonce) {
                 return Ok((nonce, digest));
@@ -149,7 +163,11 @@ impl Transaction {
 
 #[test]
 fn ferry_work_targets() {
-    for (bits, expected) in [(RESERVATION_BITS, 12), (CLOSING_BITS, 23)] {
+    for (bits, expected) in [
+        (COOPERATION_BITS, 12),
+        (RESERVATION_BITS, 12),
+        (CLOSING_BITS, 23),
+    ] {
         let mut digest = [0xff; 32];
         let limit = u32::MAX >> expected;
         digest[..4].copy_from_slice(&limit.to_be_bytes());

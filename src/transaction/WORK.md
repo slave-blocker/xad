@@ -77,6 +77,8 @@ expansion.
 | Who | Target in leading zero bits | What the proof covers |
 |---|---:|---|
 | Wallet reserving a seat | 12 | Old output and receipt bound to their strand, category, sealed period and scale. Checked on-chain. |
+| Collector proposing a roster | 12 | Current tip, partition, roster and collector key. Checked off-chain. |
+| Neighbor acknowledging delivery | 12 | Both session keys and the exact signed proposal. Checked off-chain. |
 | Sender choosing level 1–10 | 12 + level | The payment, fee and projection, including any registrations or signed renewal share digest and directory. |
 | Mining node closing the ferry | 23 | All 64 signed payment IDs in order, the directory, parent and next RandomX difficulty. |
 

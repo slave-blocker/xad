@@ -104,7 +104,7 @@ The wallet independently verifies the notices. A 64-bit mask records the
 participating positions at each node. A second report of the same output
 at another node adds no seat to the union. Rank candidates by the number
 of **other** seats together at one collector, then total ready there,
-number of reporting nodes and distinct seats across reports. A pinned
+verified neighbor receipts there and distinct seats across reports. A pinned
 wallet considers its selected collector first. The history shown is that
 wallet's local experience of the indicated peer on this strand. Unknown
 history carries no evidence of successful settlement.
@@ -170,9 +170,8 @@ The signals carry no spending authority and add no data to blocks.
 
 The scheduler tries complete groups at a single collector first. It
 counts a previously delivered row only at its holder. Ties favor the
-oldest-first partition, then more reporting nodes, then more passengers
-with explicit requirements. This greedy choice does not guarantee the
-largest set of disjoint ferries. With 63 available passengers, qualified
+oldest-first partition, then more passengers with explicit requirements.
+This greedy choice does not guarantee the largest set of disjoint ferries. With 63 available passengers, qualified
 wallets may send advance submissions.
 With fewer, wallets wait. Each submission is specific to one roster and
 one recipient. The console retains it for its original collector and can
@@ -182,12 +181,64 @@ for those seats. Signed copies outside the console cannot be recalled.
 The ordinary pool rejects conflicting spends. There is no competing
 partial transaction in the public pool.
 
+### Miner cooperation
+
+**Agreement** requires a [signed proposal with proof of work](../node/ferries/cooperation.rs)
+for the wallet’s current strand tip and partition. Each participant
+reconstructs the ordered list of 64 seats and directory from the ledger,
+including the current registration check. A miner cannot choose a different
+list by finding a better nonce. A tip change expires the proposal even
+within a four-master round.
+
+**Propagation** counts distinct direct neighbors of the proposing miner
+that acknowledge that exact signed proposal. The [isolated network](../network/ferries/invitation.rs)
+delivers the proposal to each running neighbor on the same tip. A recipient
+checks the sender's work and signature and independently checks agreement
+before solving and signing its own receipt. The wallet verifies the entire
+list with the transport's current links and session keys. The collector must
+be local or directly connected to the wallet's node. Its neighbors can be
+one hop farther away. The verifier rejects self-receipts, repeated keys,
+invalid signatures or work, disconnected links and stale tips.
+
+With XAD's length-prefixed SHAKE256 hash H, compressed collector key K and
+neighbor key N, the exact statements are
+
+```text
+assignment = H("renewal/proposal/v1", partition, roster)
+seed       = H("ferry/proposer/v1", K, tip, assignment)
+proposal   = H("ferry/proposal-work/v1", seed, LE32(nonce))
+delivery   = H("ferry/delivery/v1", K, N, encoded_signed_proposal)
+receipt    = H("ferry/receipt-work/v1", delivery, LE32(neighbor_nonce))
+```
+
+Each work digest must begin with 12 zero bits. Its signer uses the existing
+Curve41417 coordinator proof on the digest. The local search starts at zero.
+Any qualifying nonce earns exactly the same weight. Repeating an invitation
+recomputes the current count without accumulating votes. Changing the
+proposal signature or nonce requires new receipts. Reissuing the same
+assignment leaves its history identity unchanged.
+
+The encoded proposal is 5,132 bytes in partition, tip, roster, nonce and
+proof order (32 + 32 + 4,960 + 4 + 104). The invitation adds a one-byte
+count and at most 64 receipts sorted strictly by peer ID, each consisting
+of a u64 peer ID, u32 nonce and 104-byte proof. The maximum is 12,557 bytes.
+Wallets reject the earlier proposal format, which omitted the proof of work.
+
+Automatic boarding and discovery request work only at 63 or 64 seats
+together. Manual proposals can be requested earlier. A verified solo
+proposal has zero receipts. Each distinct responding key adds one to the
+count for that invitation only. At the 12-bit target, one proposal and n
+receipts cost an expected 4,096 × (1 + n) hash trials under uniform hashing.
+A lookup can repeat work and reveal interest
+in a roster to the collector's neighbors. No readiness proofs, payment
+terms or signed payments are forwarded with it. One operator can control
+several keys. Receipts attest one-hop delivery and agreement within the
+simulation. They cannot establish independent operators, later forwarding
+or settlement. These puzzles grant no spending authority, extra signature
+allowance, mining weight, fees or relay credit.
+
 ### Local coordinator history
 
-A coordinator signs the partition ID and ordered roster with its node
-session key under a separate domain. The [proposal](../node/ferries.rs)
-is 5,096 bytes, including the 4,960-byte roster, 32-byte partition and
-104-byte proof. Each wallet checks the assignment against its own ledger.
 One proposal per observed group counts within a rolling window of 128
 groups for this wallet, local node, strand and coordinator key.
 
@@ -244,8 +295,10 @@ and directory needs no fresh signature.
 For reachable coordinators compatible with all pins, the console ranks
 each wallet's experience by clean history, allowed signature count, live
 public overlap, integer efficiency percentage and points. It maximizes
-the number of ready seats at one collector, then the lowest wallet rating,
-then total points, then prefers the lowest node ID. Each wallet counts once. This choice uses the shared simulation.
+the number of ready seats at one collector, then prefers a clean history
+across wallets, more verified neighbor receipts, the highest minimum wallet
+rating and the highest total points. The lowest node ID breaks a final tie.
+Each wallet counts once. This choice uses the shared simulation.
 Independent processes would need their own coordination. Reputation has
 no effect on consensus, proof of work or relay scoring. A new key can
 start over. Even a high score cannot guarantee honest future behavior.
@@ -301,8 +354,8 @@ old records. Local pruning cannot authorize a new registration.
 
 The miner runs `ferry propose STRAND HEIGHT INDEX [CHOICE]` using a choice
 number from `ferry choices`. The first distinct choice is the default.
-An owner runs `ferry review NAME NODE STRAND HEIGHT INDEX HEX` on the signed
-proposal. This updates local observations without spending. Use
+An owner runs `ferry review NAME NODE STRAND HEIGHT INDEX HEX` on the invitation
+including its receipts. This updates local observations without spending. Use
 `renew-share NAME STRAND HEIGHT INDEX [TO] [fee FEE]` to sign independently
 for the first assignment. This is the primary when assigned, otherwise
 the first backup. For a different choice, supply the matching raw roster.

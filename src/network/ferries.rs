@@ -1,10 +1,12 @@
 //! Per-recipient readiness inboxes in the isolated transport. These notices
 //! never enter transaction relay, mining, peer reputation or consensus.
+mod invitation;
 use super::{Network, Peer};
 use crate::codec::{Decode, Encode};
 use crate::protocol::{OutputId, Strand};
 use crate::wallet::{FerryReadiness, READINESS_TTL_MS};
 use crate::{Hash, Result, require};
+pub use invitation::FerryInvitation;
 use std::collections::BTreeMap;
 
 const MAX_NOTICES: usize = 32 * crate::transaction::BATCH_SIZE * crate::ledger::FERRY_CHOICES;

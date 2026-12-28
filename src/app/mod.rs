@@ -157,8 +157,8 @@ pub const HELP: &str = "XAD isolated development console
                                      The node closes and relays the batch. Signers can then disconnect.
   ferry leave NAME STRAND HEIGHT INDEX  Stop future signing. Previous submissions cannot be revoked.
   ferry status | ferry score NAME    Check local queues and coordinator history
-  ferry propose STRAND HEIGHT INDEX [CHOICE]  Sign one of this seat's distinct matches (1..3)
-  ferry review NAME NODE STRAND HEIGHT INDEX HEX  Check a signed assignment and score its sender
+  ferry propose STRAND HEIGHT INDEX [CHOICE]  Work and sign a match, collect neighbor receipts
+  ferry review NAME NODE STRAND HEIGHT INDEX HEX  Verify roster, work and neighbor receipts
   ferry roster STRAND HEIGHT INDEX ...  Print a roster for 64 seats assigned together
   renew-share NAME STRAND HEIGHT INDEX [roster HEX] [TO] [fee FEE]
                                      Check a proposal and print a signed payment. Omit TO for self.

@@ -6,7 +6,8 @@ use super::*;
 use rand::seq::SliceRandom;
 use rand_core::OsRng;
 use std::collections::BTreeSet;
-use xad::node::{FerryProposal, FerryReputation};
+use xad::network::FerryInvitation;
+use xad::node::FerryReputation;
 use xad::protocol::OutputId;
 use xad::transaction::{FerryRoster, FerrySeat};
 use xad::wallet::{FerryCandidate, FerryReadiness, RenewalPlan};
@@ -356,8 +357,10 @@ impl Console {
                     .ok_or(Error("no such ferry choice for this seat"))?;
                 self.compatible_passengers(chain.strand(), selected)?;
                 let roster = candidate(chain, id, partition)?;
-                let proposal = node.propose_ferry(partition, &roster)?;
-                println!("{}", mining::hex(&proposal.bytes()));
+                let invitation = self
+                    .network
+                    .invite_ferry(self.selected, partition, &roster)?;
+                println!("{}", mining::hex(&invitation.bytes()));
                 Ok(())
             }
             ["review", name, peer, s, height, index, hex] => {
@@ -365,11 +368,18 @@ impl Console {
                 let chain = running(&self.network, self.selected, strand(s)?)?;
                 let id = source(chain, height, index)?;
                 self.wallet(name)?.check_ferry(chain, id, RENEWAL_FEE)?;
-                let proposal = FerryProposal::from_bytes(&mining::decode(hex, 8192)?)?;
-                self.observe_proposal(name, self.selected, peer, chain.strand(), id, &proposal)?;
+                let invitation = FerryInvitation::from_bytes(&mining::decode(hex, 16_384)?)?;
+                let receipts = self.observe_invitation(
+                    name,
+                    self.selected,
+                    peer,
+                    chain.strand(),
+                    id,
+                    &invitation,
+                )?;
                 println!(
-                    "Verified matching proposal for {}",
-                    mining::hex(&proposal.roster().directory())
+                    "Verified matching proposal for {} with {receipts} neighbor receipts",
+                    mining::hex(&invitation.proposal().roster().directory())
                 );
                 Ok(())
             }
@@ -517,15 +527,16 @@ impl Console {
 }
 
 impl Console {
-    fn observe_proposal(
+    fn observe_invitation(
         &mut self,
         name: &str,
         local: Peer,
         peer: Peer,
         strand: Strand,
         id: OutputId,
-        proposal: &FerryProposal,
-    ) -> Result<()> {
+        invitation: &FerryInvitation,
+    ) -> Result<usize> {
+        let proposal = invitation.proposal();
         if !linked(&self.network, local, peer) {
             return Err(Error("proposal requires a directly connected coordinator"));
         }
@@ -533,6 +544,20 @@ impl Console {
         let round = current_round(chain)?;
         let partition = proposal.round();
         let expected = candidate(chain, id, partition)?;
+        if proposal.tip() != chain.tip() {
+            return Err(Error("stale ferry proposal"));
+        }
+        // Keep evidence of signed mismatches. Only a matching proposal
+        // with a valid receipt list can receive positive credit.
+        let proposed = proposal.roster();
+        let receipts = if proposed.seats() == expected.seats()
+            && proposed.directory() == expected.directory()
+        {
+            self.network
+                .verify_ferry_invitation(local, peer, invitation)?
+        } else {
+            0
+        };
         let timely = chain.height() - round.seed_height() < xad::ledger::FERRY_ROUND_BLOCKS / 2;
         self.ferries
             .scores
@@ -555,7 +580,7 @@ impl Console {
             *watch = (partition, BTreeSet::new());
         }
         watch.1.insert((name.into(), local));
-        Ok(())
+        Ok(receipts)
     }
 
     /// Only a complete, verified collection that the coordinator explicitly

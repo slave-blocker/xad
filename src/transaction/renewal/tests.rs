@@ -252,6 +252,9 @@ fn paid_node(chain: &Chain, people: &[(Spend, Address)]) -> Result<crate::node::
     assert!(fork.ferry_round()?.unwrap().id() != round.id());
     assert!(fork.matched_ferry(id)?.is_none());
     if people.len() == BATCH_SIZE {
+        let proposal = node.propose_ferry(round.id(), &view.matched_ferry(id)?.unwrap())?;
+        proposal.check_view(&pruned)?;
+        assert!(proposal.check_view(&fork).is_err());
         check_readiness(view, &pruned, &fork, &people[0].0, round.id())?;
     }
     Ok(node)
@@ -815,13 +818,99 @@ fn ferry_signatures_for_two_rosters_conflict_on_the_same_receipt() -> Result<()>
     Ok(())
 }
 
+fn check_ferry_cooperation(
+    network: &mut crate::network::Network,
+    mut advanced: crate::node::Node,
+    view: &Ledger,
+    seat: OutputId,
+) -> Result<()> {
+    use crate::network::FerryInvitation;
+    let partition = view.ferry_round()?.unwrap().id();
+    let roster = view.matched_ferry(seat)?.unwrap();
+    let strand = view.strand();
+    let invitation = network.invite_ferry(0, partition, &roster)?;
+    let wire = invitation.bytes();
+    let header = invitation.proposal().bytes().len();
+    let receipt = 8 + 4 + 104;
+    assert_eq!(wire.len(), header + 1 + 3 * receipt);
+    let decoded = FerryInvitation::from_bytes(&wire)?;
+    assert_eq!(decoded.bytes(), wire);
+    for _ in 0..2 {
+        assert_eq!(network.verify_ferry_invitation(1, 0, &decoded)?, 3);
+    }
+    assert!(network.verify_ferry_invitation(0, 1, &decoded).is_err());
+    let mut extra = wire.clone();
+    extra.push(0);
+    assert!(FerryInvitation::from_bytes(&extra).is_err());
+    assert!(FerryInvitation::from_bytes(&wire[1..]).is_err());
+    let mut invalid = wire.clone();
+    invalid[header] = u8::MAX;
+    assert!(FerryInvitation::from_bytes(&invalid).is_err());
+    let start = header + 1;
+    invalid = wire.clone();
+    invalid.copy_within(start..start + receipt, start + receipt);
+    assert!(FerryInvitation::from_bytes(&invalid).is_err());
+
+    // Wrong recipient, altered work, wrong signature, and a genuine receipt
+    // for a different signed delivery of the very same assignment.
+    let reject = |bytes: &[u8]| {
+        assert!(
+            FerryInvitation::from_bytes(bytes)
+                .and_then(|packet| network.verify_ferry_invitation(0, 0, &packet))
+                .is_err()
+        );
+    };
+    for pos in [start, start + 8, start + 12, wire.len() - 1] {
+        let mut changed = wire.clone();
+        changed[pos] ^= 1;
+        reject(&changed);
+    }
+    let fresh = network.invite_ferry(0, partition, &roster)?;
+    let mut swapped = fresh.bytes();
+    swapped[start..start + receipt].copy_from_slice(&wire[start..start + receipt]);
+    reject(&swapped);
+    let mut wrong_peer = wire.clone();
+    wrong_peer.copy_within(start + 8..start + receipt, start + receipt + 8);
+    reject(&wrong_peer);
+
+    network.disconnect(0, 3)?;
+    assert!(network.verify_ferry_invitation(1, 0, &decoded).is_err());
+    let alone = network.invite_ferry(3, partition, &roster)?;
+    assert_eq!(network.verify_ferry_invitation(3, 3, &alone)?, 0);
+    assert!(network.verify_ferry_invitation(1, 3, &alone).is_err());
+    network.connect(0, 3)?;
+
+    // A new tip invalidates receipts even when the partition is unchanged.
+    let now = view.next_height() * 120;
+    let block = advanced.assemble(
+        test_solution(advanced.tips()),
+        now,
+        crate::wallet::Wallet::new().address(),
+    )?;
+    advanced.accept_with(block, &mut Work, now)?;
+    let next = advanced.ledger(strand);
+    assert_eq!(next.ferry_round()?.unwrap().id(), partition);
+    *network.node_mut(3)?.history.ledger_mut(strand) = next.clone();
+    assert!(network.verify_ferry_invitation(1, 0, &decoded).is_err());
+    let reduced = network.invite_ferry(0, partition, &roster)?;
+    assert_eq!(network.verify_ferry_invitation(1, 0, &reduced)?, 2);
+    assert!(network.verify_ferry_invitation(3, 0, &reduced).is_err());
+    *network.node_mut(0)?.history.ledger_mut(strand) = next.clone();
+    assert!(network.verify_ferry_invitation(0, 0, &decoded).is_err());
+    for peer in [0, 3] {
+        *network.node_mut(peer)?.history.ledger_mut(strand) = view.clone();
+    }
+    Ok(())
+}
+
 #[test]
 fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
     use crate::network::Network;
     use crate::node::Node;
     use crate::wallet::{FerryCandidate, FerryReadiness, READINESS_TTL_MS};
     let (parent, _, people) = parents(MAX_HEIGHT - RETAIN, false)?;
-    let view = paid_node(&parent, &people)?.ledger(parent.strand()).clone();
+    let original = paid_node(&parent, &people)?;
+    let view = original.ledger(parent.strand()).clone();
     let mut network = Network::default();
     let strand = view.strand();
     let partition = view.ferry_round()?.unwrap().id();
@@ -834,6 +923,7 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
         }
     }
     let seat = people[63].0.id;
+    check_ferry_cooperation(&mut network, original, &view, seat)?;
     let discover = |net: &Network| -> Result<FerryCandidate> {
         let mut candidates = FerryCandidate::discover(net, 0, strand, seat)?;
         assert_eq!(candidates.len(), 1);
@@ -856,6 +946,7 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
         (63, 32, 2)
     );
     assert!(!split.missing_only_me());
+    assert_eq!(split.best_receipts(), None);
     // Each miner receives the same authenticated seat. Duplicates count once.
     for signal in &signals[..63] {
         assert_eq!(network.signal_ferry(0, None, signal)?.len(), 4);
@@ -867,6 +958,25 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
         (63, 63, 4)
     );
     assert!(almost.missing_only_me());
+    assert_eq!(
+        (almost.best_collector(), almost.best_receipts()),
+        (Some(0), Some(3))
+    );
+    assert_eq!(almost.receipts_at(1), Some(1));
+    // Three extra witnesses know no passenger notices. Their worked
+    // receipts break the readiness tie, without increasing the seat count.
+    for peer in 4..=6 {
+        let mut node = Node::new();
+        *node.history.ledger_mut(strand) = view.clone();
+        network.add(peer, node)?;
+        network.connect(1, peer)?;
+    }
+    let relayed = discover(&network)?;
+    assert_eq!(
+        (relayed.best_collector(), relayed.best_receipts()),
+        (Some(1), Some(4))
+    );
+    assert_eq!((relayed.ready(), relayed.unique_ready()), (63, 63));
     let other = FerryCandidate::discover(&network, 0, strand, people[0].0.id)?;
     assert_eq!(other[0].other_ready(), 62);
     assert!(!other[0].missing_only_me());
@@ -876,6 +986,10 @@ fn ferry_wallet_builds_an_almost_full_roster_across_miners() -> Result<()> {
     let full = discover(&network)?;
     assert_eq!((full.ready(), full.best_collector()), (64, Some(2)));
     assert_eq!(full.ready_at(1), 63);
+    assert_eq!(
+        (full.best_receipts(), full.receipts_at(1)),
+        (Some(1), Some(4))
+    );
     assert!(!full.missing_only_me());
     assert_eq!(network.node(2)?.public_ferries(strand).count(), 0);
     network.disconnect(0, 2)?;
