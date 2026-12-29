@@ -1,8 +1,13 @@
 # XAD ZeroSync on CPU
 
-**[Paid checkpoints](PAID.md) are the default.** Each new master
-covered by a settled proof earns its beneficiary one atom. A miner
-can still mine without a proof. Nodes enforce the payment when due.
+**[Paid checkpoints](PAID.md) are the default.** After the unpaid genesis
+receipt, each proof must cover at least 20 new masters across the eight
+strands combined. Settlement pays one atom per newly covered master.
+RandomX mining continues independently. On first use per strand, the
+receipt travels in a [dedicated proof slave](PAID.md#proof-storage-and-recovery).
+The default retention window is 4,320 masters on that strand, about six
+days at target. Use `window zerosync all full` to keep proof slaves
+throughout the retained history.
 
 With the [local toolchain](#run-it) installed, use these commands
 from the repository root.
@@ -11,9 +16,9 @@ from the repository root.
 |---|---|
 | `./zerosync/run.sh demo` | Check two saved receipts and the separate miner and prover payments on two nodes. |
 | `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore, receipt import and eight-strand bootstrap. |
-| `./zerosync/run.sh test` | Check settlements, wallet accounting, replay and reorgs. |
+| `./zerosync/run.sh test` | Check settlements, wallet accounting, proof pruning, peer recovery, replay and reorgs. |
 | `./zerosync/run.sh shell` | Open the CPU prover console. Use `zerosync prove WALLET` with an open wallet. |
-| `./zerosync/run.sh prove-demo` | Generate a genesis receipt and a paid successor with disposable wallets. |
+| `./zerosync/run.sh prove-demo` | Generate a genesis receipt and a paid 20-master successor with disposable wallets. |
 | `./zerosync/run.sh resume RUN` | Continue from the first saved receipt using the printed run name. |
 | `./zerosync/run.sh guest` | Build the version 3 guest. |
 
@@ -21,6 +26,8 @@ The default Cargo feature `paid-checkpoints` includes the verifier.
 Proof generation requires `zerosync-prover` and the matching guest.
 The previous `paid-*` commands still work. Start a fresh chain when
 switching from version 2. Genesis IDs, masters and receipts differ.
+The combined minimum changes the pinned version 3 guest. Older receipts
+and blocks containing them require a fresh development history.
 
 On an empty version 3 node, connect peers and run `zerosync sync` for
 [checkpoint bootstrap](PAID.md#fresh-node-bootstrap). This relies on

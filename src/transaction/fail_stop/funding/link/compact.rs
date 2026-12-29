@@ -313,7 +313,6 @@ mod tests {
                 key: G1::generator() * nonzero(&mut OsRng),
                 amount: Binding::public(i as u64),
                 old: false,
-                normalized: true,
             })
             .collect::<Vec<_>>();
         let blind = mask_of(note.mask)[1];
@@ -321,7 +320,6 @@ mod tests {
             key: G1::generator() * note.debit,
             amount: Binding::public(note.amount) + Binding::hidden([blind; 2]),
             old: false,
-            normalized: true,
         };
         Ok(RingLink {
             sources,

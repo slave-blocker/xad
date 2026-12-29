@@ -51,24 +51,6 @@ fn plan(max: u64) -> Result<Vec<(usize, u64)>> {
     Ok(places)
 }
 
-// Some exact ceilings need three binary rows after the last radix-six
-// place. Widen only the digit proof if a full place saves a row. The
-// independently checked total still bounds either credit by net minus one.
-pub(super) fn cover(max: u64) -> Result<u64> {
-    let mut power = 1u64;
-    while power <= max {
-        power *= 6;
-    }
-    let wider = (power - 1).min(CAPACITY - 1);
-    let cost =
-        |limit| -> Result<usize> { Ok(plan(limit)?.iter().map(|&(i, _)| alphabet(i).n).sum()) };
-    Ok(if cost(wider)? < cost(max)? {
-        wider
-    } else {
-        max
-    })
-}
-
 fn choose(n: usize, k: usize) -> Fr {
     let mut x = 1;
     for i in 1..=k {

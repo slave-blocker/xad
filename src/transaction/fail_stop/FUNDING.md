@@ -1,10 +1,12 @@
 # Optional conservation checks for individual payments
 
-> Historical version 6 notes. Version 7 embeds compact proofs, limits
-> current payments to two inputs and two outputs, and moves old balances
-> only in [complete batches](../RENEWALS.md). The optional detached check
-> is still available for current payments. Earlier wire sizes and examples
-> of mixed-period spending apply only to the experiments below.
+> Historical version 6 notes. [Version 11](../WORK.md#version-11-wire-format) transactions embed compact proofs,
+> limit current payments to two inputs and two outputs, and renew old
+> receipts [publicly or by ferry](../RENEWALS.md). The optional detached check
+> is still available for current payments. The v11 attachment uses the
+> `funding/attachment/v4` digest and proves every input and output against
+> strand capacity, including reward-only rings. Earlier wire sizes, range
+> shortcuts and examples of mixed-period spending apply only to the experiments below.
 
 The recipient of an ordinary payment can later spend it with a proof.
 The verifier needs the current transaction and the ledger's ring outputs.

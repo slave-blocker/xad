@@ -217,7 +217,7 @@ impl Pool {
             .collect();
         // The map and stable sort preserve transaction ID order on a tie.
         public.sort_by(|(_, a, ra), (_, b, rb)| {
-            bid_order((a.tx.fee(), a.bytes), (b.tx.fee(), b.bytes))
+            bid_order((a.tx.miner_fee(), a.bytes), (b.tx.miner_fee(), b.bytes))
                 .then_with(|| ra.cmp(rb))
                 .then_with(|| {
                     a.advertised
@@ -301,7 +301,7 @@ impl Node {
             });
             let pays = proof.is_some_and(|p| p.paying_strand() == strand)
                 && terms.is_some_and(|(_, reward)| reward > 0);
-            (extra + crate::zerosync::attachment_bytes(attachment), pays)
+            (extra + crate::block::checkpoint_bytes(attachment), pays)
         };
         #[cfg(not(feature = "paid-checkpoints"))]
         let pays_prover = false;
@@ -327,7 +327,7 @@ impl Node {
         }
         let (_, mut required) = pool.select(
             chain,
-            block.master().extra_bytes(),
+            block.extra_bytes(),
             block.master().prover_reward() > 0,
             block.master().renewals(),
             block.master().spend_ages(),

@@ -109,7 +109,7 @@ impl Stamp {
     }
 
     fn valid(self, seed: &Hash) -> bool {
-        let digest = hash(b"sender/work/v10", &[seed, &self.0.to_le_bytes()]);
+        let digest = hash(b"sender/work/v11", &[seed, &self.0.to_le_bytes()]);
         self.level().accepts(digest)
     }
 
@@ -135,7 +135,7 @@ fn challenge(core: &Core, projection: &Projection) -> Hash {
     let mut statement = Vec::new();
     core.write_with_stamp(&mut statement, Stamp::default());
     projection.encode(&mut statement);
-    hash(b"sender/statement/v10", &[&statement])
+    hash(b"sender/statement/v11", &[&statement])
 }
 
 impl Transaction {

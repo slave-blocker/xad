@@ -105,7 +105,7 @@ impl Boundary {
     pub fn seal(&self) -> Hash {
         let mut header = Vec::new();
         self.header(&mut header);
-        hash(b"boundary/v8", &[&header, self.hashes.as_flattened()])
+        hash(b"boundary/v9", &[&header, self.hashes.as_flattened()])
     }
 
     pub fn spent(&self, image: &Compressed) -> bool {
@@ -261,12 +261,8 @@ impl Ledger {
         witnesses: BTreeMap<OutputId, RingRecord>,
     ) -> Result<Self> {
         use crate::protocol::subsidy;
-        let mut bytes = (RETAIN * subsidy(height - RETAIN)).bytes();
-        0u64.encode(&mut bytes);
-        #[cfg(feature = "paid-checkpoints")]
-        0u64.encode(&mut bytes);
-        bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
-        (RETAIN * subsidy(height) + imported).encode(&mut bytes);
+        let remaining = RETAIN * subsidy(height) + imported;
+        let expired = RETAIN * subsidy(height - RETAIN);
         let mut hashes = witnesses
             .iter()
             .map(|(&id, &record)| member_digest(id, record))
@@ -280,7 +276,7 @@ impl Ledger {
             strand,
             height,
             history: History::default(),
-            pools: PoolLedger::read(height, &mut Reader::new(&bytes))?,
+            pools: PoolLedger::test_snapshot(height, remaining, expired, 0, 0)?,
             raw_tip: [3; 32],
             hashes,
             witnesses,
@@ -327,8 +323,7 @@ fn boundary_authenticates_both_closing_ages() -> Result<()> {
 impl Ledger {
     // A real settled genesis receipt on a sparse strand with a known seal time.
     pub(crate) fn test_paid_parent(height: u64, timestamp: u64) -> Result<Self> {
-        let first =
-            crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+        let first = crate::zerosync::fixture::first()?;
         let strand = first.strand();
         let parent = Self::test_parent_at_cut(strand, height, 0, BTreeMap::new())?;
         let mut boundary = parent.pending.as_deref().unwrap().clone();
@@ -337,7 +332,7 @@ impl Ledger {
             difficulty: 1,
             bytes: first.bytes().len(),
         });
-        boundary.checkpoint = first.master().attachment.clone();
+        boundary.checkpoint = first.receipt().cloned();
         boundary.settled = boundary.checkpoint.clone();
         let seal = boundary.seal();
         Self::start_replay(strand, Some(boundary.into()), seal, RETAIN as usize)
@@ -357,8 +352,8 @@ fn paid_boundary_commits_to_the_verified_watermark() -> Result<()> {
     )?;
     let mut boundary = chain.pending.as_deref().unwrap().clone();
     assert!(chain.active_checkpoint().is_none());
-    let first = crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
-    boundary.checkpoint = first.master().attachment.clone();
+    let first = crate::zerosync::fixture::first()?;
+    boundary.checkpoint = first.receipt().cloned();
     boundary.settled = boundary.checkpoint.clone();
     let seal = boundary.seal();
     let parsed = Boundary::from_bytes(&boundary.bytes())?;

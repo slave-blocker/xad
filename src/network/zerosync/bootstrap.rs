@@ -61,6 +61,7 @@ impl Network {
         for strand in Strand::all() {
             ledgers[strand.index()] = sender.ledger(strand).stage_retained(
                 receiver.ledger(strand).slave_window(),
+                receiver.ledger(strand).zerosync_window(),
                 |master| self.complete(local, master),
                 engine,
                 now,

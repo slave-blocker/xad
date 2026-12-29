@@ -13,10 +13,14 @@ const EARLY: u64 = BATCH_FEES + BATCH_SIZE as u64;
 // Generate public integer statements only. No private amounts or claims
 // about the existence of wallet transactions for these extremes are needed.
 fn pool(h: u64, slots: &[(u64, u64)], fees: u64) -> MasterPool {
+    registered_pool(h, slots, fees, 0)
+}
+
+fn registered_pool(h: u64, slots: &[(u64, u64)], fees: u64, burned: u64) -> MasterPool {
     let mut bytes = vec![];
-    let credit = subsidy(h) + slots.iter().map(|&(_, v)| v).sum::<u64>();
+    let credit = subsidy(h) + slots.iter().map(|&(_, v)| v).sum::<u64>() - burned;
     credit.encode(&mut bytes);
-    ((1u32 << 31) | slots.len() as u32).encode(&mut bytes);
+    ((1u32 << 31) | ((burned as u32) << 2) | slots.len() as u32).encode(&mut bytes);
     fees.encode(&mut bytes);
     #[cfg(feature = "paid-checkpoints")]
     0u64.encode(&mut bytes);
@@ -25,6 +29,132 @@ fn pool(h: u64, slots: &[(u64, u64)], fees: u64) -> MasterPool {
         amount.encode(&mut bytes);
     }
     MasterPool::from_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn a_mixed_master_cannot_count_a_registration_burn_as_settlement_fees() -> Result<()> {
+    let ages = SpendAges::default();
+    let mut full = PoolLedger::test_snapshot(RETAIN, INITIAL, 0, 0, 0)?;
+    let mut window = Window::new(HISTORY_LIMIT)?;
+    let mut carry = 0;
+    for offset in 1..=REWARD_AGE + 2 {
+        let height = RETAIN + offset;
+        let burn = if offset == REWARD_AGE + 1 {
+            BATCH_SIZE as u64
+        } else {
+            0
+        };
+        let slots = [(height - 1, carry)];
+        let master = registered_pool(height, &slots[..usize::from(carry > 0)], burn, burn);
+        window.push(height, subsidy(height), &master, 0, 0, ages)?;
+        full.apply_master(height, &master, ages)?;
+        carry = master.created();
+    }
+
+    // Settle the previous 64 seats and register two others on the same master.
+    let height = RETAIN + REWARD_AGE + 3;
+    let slots = [(RETAIN, EARLY), (height - 1, carry)];
+    let short = registered_pool(height, &slots, BATCH_FEES, 2);
+    assert!(
+        window
+            .push(
+                height,
+                subsidy(height) + short.miner_fees(),
+                &short,
+                1,
+                0,
+                ages
+            )
+            .is_err()
+    );
+    let miner_fees = BATCH_FEES + 3;
+    let master = registered_pool(height, &slots, miner_fees + 2, 2);
+    window.push(height, subsidy(height) + miner_fees, &master, 1, 0, ages)?;
+    full.apply_master(height, &master, ages)?;
+    assert_eq!(window.live.burned, BATCH_SIZE as u64 + 2);
+    assert_eq!(window.live.current, carry + EARLY + subsidy(height) - 2);
+    assert_eq!(full.pool_balance(height), Some(window.live.current));
+    assert_eq!(full.pool_balance(RETAIN), Some(INITIAL - EARLY));
+    assert_eq!(
+        full.supply().remaining + window.live.burned,
+        full.supply().issued
+    );
+    Ok(())
+}
+
+#[test]
+fn registration_burn_survives_cuts_without_becoming_issuance_or_expiry() -> Result<()> {
+    let mut full = PoolLedger::default();
+    let ages = SpendAges::default();
+    for (period, burn) in [0u64, 64, 1, 0].into_iter().enumerate() {
+        let start = period as u64 * RETAIN;
+        let end = start + RETAIN;
+        let mut window = Window::new(end)?;
+        let before = full.supply();
+        let mut carry = 0;
+        for height in start + 1..=end {
+            let burned = if height == start + REWARD_AGE + 1 {
+                burn
+            } else {
+                0
+            };
+            let tip = u64::from(burned != 0) * 3;
+            let slots = [(height - 1, carry)];
+            let m = registered_pool(
+                height,
+                &slots[..usize::from(carry > 0)],
+                burned + tip,
+                burned,
+            );
+            assert_eq!(m.miner_fees(), tip);
+            assert_eq!(m.burned(), burned);
+            if burned > 0 {
+                let mut refunded = m.bytes();
+                refunded[..8].copy_from_slice(&(m.created() + burned).to_le_bytes());
+                assert!(MasterPool::from_bytes(&refunded).is_err());
+                let wrong = full.supply();
+                assert!(
+                    full.apply_amounts(height, m.created(), m.fees(), m.deductions())
+                        .is_err()
+                );
+                assert_eq!(full.supply(), wrong);
+                assert!(
+                    window
+                        .push(height, subsidy(height) + m.fees(), &m, 0, 0, ages)
+                        .is_err()
+                );
+            }
+            window.push(height, subsidy(height) + tip, &m, 0, 0, ages)?;
+            full.apply_master(height, &m, ages)?;
+            carry = m.created();
+        }
+        let live = window.finish()?;
+        full.check_live(end, live)?;
+        let closing = full.supply();
+        assert_eq!(closing.issued, RETAIN * subsidy(end));
+        assert_eq!(closing.burned, burn);
+        assert_eq!(closing.remaining + burn, closing.issued);
+        assert_eq!(closing.expired, before.remaining);
+        if period > 0 {
+            live.check_cut(before, closing)?;
+            assert!(
+                live.check_cut(
+                    before,
+                    Supply {
+                        burned: burn + 1,
+                        ..closing
+                    }
+                )
+                .is_err()
+            );
+        }
+        let mut bytes = Vec::new();
+        full.encode(&mut bytes);
+        let restored = PoolLedger::read(end, &mut Reader::new(&bytes))?;
+        assert_eq!(restored, full);
+        full = restored;
+    }
+    Ok(())
 }
 
 // Independent closed form for a period with optional early renewals.
@@ -56,6 +186,7 @@ fn feed(window: &mut Window, height: u64, pool: &MasterPool) -> Result<()> {
         subsidy(height) + pool.fees(),
         pool,
         batches,
+        0,
         SpendAges::default(),
     )
 }
@@ -90,6 +221,7 @@ fn live_state_repeats_without_carrying_a_lifetime_counter() {
 
     let live = LiveSupply {
         subsidies: MINER_TAIL,
+        burned: 0,
         imported: RETAINED_LIMIT,
         required_opening: RETAINED_LIMIT,
         opening_floor: MINER_TAIL,
@@ -99,13 +231,13 @@ fn live_state_repeats_without_carrying_a_lifetime_counter() {
     };
     let mut balance = RETAINED_LIMIT;
     for _ in 0..1000 {
-        live.check_transition(balance, live.remaining(), 0, MINER_TAIL)
+        live.check_transition(balance, 0, live.remaining(), 0, MINER_TAIL)
             .unwrap();
         balance = live.remaining();
     }
     assert_eq!(balance, RETAINED_LIMIT);
     assert!(
-        live.check_transition(balance, balance + 1, 0, MINER_TAIL)
+        live.check_transition(balance, 0, balance + 1, 0, MINER_TAIL)
             .is_err()
     );
 }
@@ -177,14 +309,7 @@ fn opening(height: u64, remaining: u64) -> Result<PoolLedger> {
 }
 
 fn snapshot(height: u64, remaining: u64, expired: u64, reduced: u64) -> Result<PoolLedger> {
-    let mut bytes = Vec::new();
-    expired.encode(&mut bytes);
-    reduced.encode(&mut bytes);
-    #[cfg(feature = "paid-checkpoints")]
-    0u64.encode(&mut bytes);
-    bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
-    remaining.encode(&mut bytes);
-    PoolLedger::read(height, &mut Reader::new(&bytes))
+    PoolLedger::test_snapshot(height, remaining, expired, reduced, 0)
 }
 
 #[test]
@@ -445,27 +570,27 @@ fn a_renewal_must_leave_locked_subsidies_even_without_old_bodies() {
 }
 
 #[test]
-fn early_blocks_allow_zero_batches_but_no_unfunded_fees() {
+fn early_blocks_allow_zero_renewals_but_no_unfunded_fees() {
     for boundary in [RETAIN, HISTORY_LIMIT, LOOP_START, MAX_HEIGHT - RETAIN] {
         for age in 1..=SPEND_AGE {
             for offset in 1..=age {
                 let h = boundary + offset;
-                check_batches(h, boundary, 0, 0, 0, age).unwrap();
-                assert!(check_batches(h, boundary, 0, 1, 0, age).is_err());
-                for count in [1, 2, SPEND_AGE] {
-                    let fees = count * BATCH_FEES;
-                    check_batches(h, boundary, fees + count, fees, count, age).unwrap();
-                    check_batches(h, boundary, fees + count + 9, fees + 9, count, age).unwrap();
-                    assert!(
-                        check_batches(h, boundary, fees + count, fees - 1, count, age).is_err()
-                    );
-                    assert!(
-                        check_batches(h, boundary, fees + count, fees + 1, count, age).is_err()
-                    );
+                check_renewals(h, boundary, 0, 0, 0, 0, age).unwrap();
+                assert!(check_renewals(h, boundary, 0, 1, 0, 0, age).is_err());
+                for (batches, solos) in [(1, 0), (2, 0), (SPEND_AGE, 0), (0, 1), (0, 2), (1, 3)] {
+                    let fees = batches * BATCH_FEES + solos * RENEWAL_FEE;
+                    let gross = fees + batches + solos;
+                    let check =
+                        |moved, bid| check_renewals(h, boundary, moved, bid, batches, solos, age);
+                    check(gross, fees).unwrap();
+                    check(gross + 9, fees + 9).unwrap();
+                    assert!(check(gross - 1, fees).is_err());
+                    assert!(check(gross, fees - 1).is_err());
+                    assert!(check(gross, fees + 1).is_err());
                 }
             }
             let next = boundary + age + 1;
-            check_batches(next, boundary, 0, 1, 0, age).unwrap();
+            check_renewals(next, boundary, 0, 1, 0, 0, age).unwrap();
         }
     }
 }
@@ -490,7 +615,7 @@ fn early_release_moves_only_the_payment_hold_and_cannot_relock_it() -> Result<()
     );
     assert!(
         window
-            .push(h, subsidy(h) + 1, &payment, 0, SpendAges::default())
+            .push(h, subsidy(h) + 1, &payment, 0, 0, SpendAges::default())
             .is_err()
     );
     for bad_age in [0, SPEND_AGE + 1] {
@@ -513,6 +638,7 @@ fn early_release_moves_only_the_payment_hold_and_cannot_relock_it() -> Result<()
         subsidy(h) + 1,
         &payment,
         0,
+        0,
         SpendAges {
             payment: 1,
             ..SpendAges::default()
@@ -531,6 +657,7 @@ fn early_release_moves_only_the_payment_hold_and_cannot_relock_it() -> Result<()
         h + 1,
         subsidy(h + 1) + net - 1,
         &next,
+        0,
         0,
         SpendAges {
             payment: 2,
@@ -631,13 +758,13 @@ fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
     let first = pool(1, &[], 0);
     assert!(
         window
-            .push(1, INITIAL_SUBSIDY + 1, &first, 0, SpendAges::default())
+            .push(1, INITIAL_SUBSIDY + 1, &first, 0, 0, SpendAges::default())
             .is_err()
     );
     feed(&mut window, 1, &first).unwrap();
     let fee = pool(2, &[(1, INITIAL_SUBSIDY)], 1);
     assert_eq!(
-        window.push(2, INITIAL_SUBSIDY + 1, &fee, 0, SpendAges::default()),
+        window.push(2, INITIAL_SUBSIDY + 1, &fee, 0, 0, SpendAges::default()),
         Err(Error("immature claims exceed pool credit")),
     );
     let mut window = Window::new(2).unwrap();
@@ -656,7 +783,14 @@ fn require_complete_ordered_history_exact_carry_rewards_and_batches() {
     let batch = pool(h, &[(RETAIN, EARLY)], BATCH_FEES);
     assert!(
         window
-            .push(h, subsidy(h) + BATCH_FEES, &batch, 0, SpendAges::default())
+            .push(
+                h,
+                subsidy(h) + BATCH_FEES,
+                &batch,
+                0,
+                0,
+                SpendAges::default()
+            )
             .is_err()
     );
     assert!(
@@ -713,7 +847,7 @@ fn reward_release_can_fund_fees_but_cannot_relock_or_exceed_the_credit() -> Resu
     assert_eq!(ledger, before);
     let funded = pool(h + 1, &[(h, INITIAL_SUBSIDY)], INITIAL_SUBSIDY);
     ledger.apply_amounts_with_ages(h + 1, credit, funded.fees(), funded.deductions(), ages)?;
-    window.push(h + 1, credit, &funded, 0, ages)?;
+    window.push(h + 1, credit, &funded, 0, 0, ages)?;
     assert_eq!(window.live.current, credit);
     let before = ledger.clone();
     assert!(
@@ -779,7 +913,7 @@ fn old_reward_reserve_uses_the_unreleased_suffix_at_the_seal() -> Result<()> {
     ledger.apply_amounts_with_ages(h, max.created(), BATCH_FEES, max.deductions(), closing)?;
     assert_eq!(ledger.pool_balance(RETAIN), Some(2 * INITIAL_SUBSIDY));
     let mut window = Window::new(HISTORY_LIMIT)?;
-    window.push(h, subsidy(h) + BATCH_FEES, &max, 1, closing)?;
+    window.push(h, subsidy(h) + BATCH_FEES, &max, 1, 0, closing)?;
     assert_eq!(window.live.required_opening, INITIAL);
     Ok(())
 }

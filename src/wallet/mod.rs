@@ -1,7 +1,7 @@
 //! A wallet has one set of private keys, but separate balances, inputs,
 //! change and settlement transactions for each of the eight strands.
 mod ferries;
-pub use ferries::{FerryCandidate, FerryCoverage, FerryFilter};
+pub use ferries::FerryCandidate;
 mod funding;
 mod readiness;
 pub use readiness::{FerryReadiness, READINESS_TTL_MS};
@@ -56,7 +56,7 @@ pub struct Coin {
     pub last_spend_height: u64,
     /// Available for an ordinary payment in the current period.
     pub spendable: bool,
-    /// Old balance large enough for a batch submission. Completion depends on the rest of the group.
+    /// Mature older receipt that can cover a public renewal or a ferry settlement.
     pub renewable: bool,
 }
 
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn old_balances_are_batch_only_during_rollover() {
+    fn old_balances_are_renewable_during_rollover() {
         let prior = (0..RING_SIZE).map(|month| OutputId {
             height: 1 + month as u64 * BLOCKS_PER_MONTH,
             index: 0,

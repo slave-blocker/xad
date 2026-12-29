@@ -25,7 +25,6 @@ pub struct Network {
     links: BTreeMap<(Peer, Peer), u64>,
     clock: u64,
     readiness: ferries::Inboxes,
-    invitations: BTreeMap<Peer, BTreeMap<(Strand, crate::Hash), FerryInvitation>>,
     #[cfg(feature = "zerosync")]
     deliveries: BTreeMap<(Peer, Peer), zerosync::Deliveries>,
 }
@@ -316,10 +315,10 @@ impl Network {
             if signed.slave_hash(index) != Some(expected) {
                 continue;
             }
-            if let Some(body) = chain.slave(master.height(), index) {
-                if let Ok(verified) = master.decode_slave(index, &body.bytes()) {
-                    return Ok(verified);
-                }
+            if let Some(body) = chain.slave(master.height(), index)
+                && let Ok(verified) = master.decode_slave(index, &body.bytes())
+            {
+                return Ok(verified);
             }
         }
         Err(Error("no connected peer has the required slave"))
@@ -333,21 +332,13 @@ impl Network {
         Block::join(signed, slaves)
     }
 
-    /// Restore a complete block inside a widened window. The cached state
-    /// changes only after every slave matches the local signed master.
+    /// Restore missing bodies inside their respective windows. A payment
+    /// refill can leave a pruned proof alone and vice versa.
     pub fn refill(&mut self, local: Peer, strand: Strand, height: u64) -> Result<()> {
         let chain = self.node(local)?.ledger(strand);
-        require(
-            crate::protocol::distance(height, chain.height())
-                .is_some_and(|age| age < chain.slave_window()),
-            "outside slave window",
-        )?;
-        let master = chain
-            .master(height)
-            .ok_or(Error("master outside retained history"))?;
-        require(chain.block(height).is_none(), "slaves already present")?;
-        let block = self.complete(local, master)?;
-        self.node_mut(local)?.refill(block)
+        let refill =
+            chain.prepare_refill(height, |master, i| self.request_slave(local, master, i))?;
+        self.node_mut(local)?.refill(refill)
     }
 
     pub fn audit(
@@ -369,6 +360,14 @@ impl Network {
     ) -> Result<SegmentReport> {
         let node = self.node(local)?;
         for master in node.ledger(strand).masters() {
+            #[cfg(feature = "paid-checkpoints")]
+            if master.checkpoint_id() != [0; 32] {
+                let statement = node
+                    .ledger(strand)
+                    .checkpoint_at(master.height())
+                    .ok_or(Error("missing checkpoint statement"))?;
+                node.history.check_paid_master(master, statement, true)?;
+            }
             if master.spend_ages() != crate::protocol::SpendAges::default() {
                 node.history.check_ticket_confirmations(master)?;
             }
@@ -461,6 +460,8 @@ impl Network {
                 omissions.extend(ours.omission(&block));
                 Ok(block)
             },
+            #[cfg(feature = "paid-checkpoints")]
+            |master, index| self.request_slave(local, master, index),
             engine,
             now,
         )?;

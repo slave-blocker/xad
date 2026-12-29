@@ -1,8 +1,54 @@
-# Paid seat registration and confidential renewal
+# Public solo renewal and confidential ferries
 
-Only a complete 64-member renewal batch moves value from the older
-16-month period. Each old receipt needs a paid registration in a prior
-master of the same strand. A miner proposes the actual group off-chain.
+Each mature ordinary receipt from the preceding 16-month period can move
+once on its strand, through either route. Both send the entire converted
+value less the signed fee to one ordinary address. The owner can pay
+themselves. The receipt must leave at least one atom after rounding and
+the fee. An unsettled swap lock cannot renew.
+
+## Public solo renewal
+
+Use `renew-public alice 2 HEIGHT INDEX` for self-payment or
+`renew-public alice 2 HEIGHT INDEX bob fee 5` to send to Bob. The
+[wallet API](../wallet/renewal.rs) is `Wallet::renew_public`. These are
+explicit choices. A failed ferry never triggers disclosure automatically.
+**Broadcast reveals the converted gross amount, fee and net amount** even
+if the transaction never confirms. A public amount can narrow the possible
+sources to a single receipt.
+
+The wallet selects 15 passive decoys locally from the older period on
+the same strand, preferring other rewards for a reward and other payments
+for a payment. Spent decoys remain eligible. All 16 references must be
+mature, ordinary, distinct and ordered. Months may repeat. The owner
+signs once without contacting those wallets. This route needs no current
+funds, registration, snapshot, coordinator, closing work or ticket commitment.
+It can confirm in any master of the renewal period, including the first
+and last. Ordinary relay and block limits apply.
+
+[Projection tag 9](expiry.rs) carries a gross debit, a debit proof and
+an aggregate funding mask. The transaction has one old input and one
+ordinary output. Nodes check the public debit against both the ordinary
+commitment and the independent funding binding, including the signed fee.
+The existing range, rounding, authorization and serial checks still apply.
+The debit proof uses the `renewal/solo/v1` domain and the transaction core
+with its work field cleared. The optional sender stamp covers the disclosure.
+The signature binds the
+entire transaction to the strand, sealed period and scale. The block miner
+receives the signed fee, at least two atoms. No new money is issued.
+
+The same receipt gives the same key image and debit serial on both routes.
+Only one spend can confirm. Existing ferry signatures cannot be withdrawn,
+and a conflicting pending spend can prevent relay. After the local node
+accepts a solo transaction the console withdraws that wallet's queued
+readiness for the receipt. Registration payments can still confirm.
+The solo ring does not name the real input, so it leaves the on-chain seat
+registry alone. A registered seat can remain listed through expiry even
+when the owner has spent it independently.
+
+## Confidential ferry renewal
+
+A complete ferry has 64 members. Each receipt needs a paid registration
+in a prior master of the same strand. A miner proposes a certified roster off-chain.
 All senders can disconnect after submitting their signed payments.
 There is no final sender, release message or decryption authority.
 
@@ -15,11 +61,12 @@ closing work or mining a ticket. A registration can be reorganized out
 of the chain. Neither a fee nor a confirmation guarantees settlement.
 
 The wallet defaults to the consensus minimum at each step. Registration
-costs **one atom per seat** from current funds, payable to the miner who
-includes it. Settlement costs **two atoms per passenger** from the old
-receipt, payable to the miner who includes the complete batch. These can
-be different miners. A confirmed registration remains paid across failed
-matches. Signing, closing and relaying a ferry earn no settlement fees.
+burns **one atom per seat** from current funds. Only the excess bid goes
+to the miner who includes the registration. Settlement charges **at least
+two atoms per passenger** from the old receipt. The miner including the
+complete certified batch receives those fees. These can be different
+miners. A confirmed registration remains paid across failed matches.
+Signing, proposing, closing and relaying earn no separate reward.
 
 ## Temporary ferries
 
@@ -33,10 +80,10 @@ keeps the recipient and fee private until signing. The recipient can be offline.
 | `renew alice 2 HEIGHT INDEX bob fee 5 payer carol registration-fee 2` | Carol pays two atoms to register. Bob receives the renewal less five atoms if it settles. |
 | `ferry register alice 2 H1 I1 H2 I2 payer carol fee 5` | Register two seats together for five atoms total. |
 | `ferry seats 2` | Show the snapshot and seed when available, then list unused seats by registration height. |
+| `ferry cover 2` | Inspect eligible seats, the minimum cover, disjoint capacity and still-unredeemed rosters on strand 2. |
+| `ferry cover 2 HEIGHT` | Inspect the construction counts and partition for each settlement in a retained master. |
 | `ferry join alice 0 2 HEIGHT INDEX` | Require an already confirmed seat and pin node 0 as coordinator. |
-| `ferry advance alice 0 2 HEIGHT INDEX` | Pin node 0 and allow early payment releases at 63 seats, subject to the coordinator's history. |
-| `ferry coverage alice 2 HEIGHT INDEX` | Count existing advertisements, readiness and released payments. This scan requests no new invitations. |
-| `ferry ready alice 2 HEIGHT INDEX [DIRECTORY]` | Check all choices or one 32-byte directory hash in hex. See the best collector, distinct ready seats, observed history and remaining heights. Follow an automatic batch through confirmation. |
+| `ferry ready alice 2 HEIGHT INDEX` | Check the best collector, distinct ready seats, observed settlement history and remaining heights. Follow an automatic batch through confirmation. |
 | `ferry choices 2 HEIGHT INDEX [H I ...]` | List candidates ranked by verified readiness. Extra output pairs narrow this preview. |
 | `renew alice 2 HEIGHT INDEX with H1 I1 H2 I2` | Queue renewal with two required companions. Put `with` last, after any payment terms. |
 | `ferry prefer alice 2 HEIGHT INDEX [H I ...]` | Replace a queued confirmed seat's required companions or clear them by omitting the pairs. |
@@ -60,78 +107,77 @@ submissions and reputation are lost. Check past submissions before retrying.
 The [matcher](../ledger/ferries.rs) uses a four-master cadence per strand.
 At offsets 1, 5, 9 and so on within a period, freeze the set of confirmed,
 unredeemed registrations. Use the next master at offset 2, 6, 10 and so on
-as the seed. The round ID hashes the strand, sealed period anchor, snapshot
+as the seed. The salt hashes the strand, sealed period anchor, snapshot
 master ID and seed master ID. A branch change can replace the result.
 
 1. Separate seats by source category, period, scale and strand. All 64
    outputs may have originated in one month. In each category order the
    primary list by the height that confirmed the registration, oldest first.
-   Break ties by hashing the round ID, group and output ID, then by output
-   ID. Take consecutive groups of 64.
-2. Relabel seats within each primary group and the remainder using the
-   same hash order. Compute [balanced alternatives](FERRY-DESIGN.md) for
-   the category size. Each partition has disjoint 64-seat rosters. Only
-   different partitions may overlap. The primary partition ID is the round
-   ID. Others hash it with a one-byte index under `ferry/alternative/v2`.
-3. Carry all unredeemed registrations into the next snapshot with their
+   Break ties by hashing the salt, group and output ID, then by output
+   ID. Take consecutive groups of 64. Categories with fewer than 64
+   registrations wait for another snapshot.
+2. Shuffle whole primary groups by hash into balanced buckets of at most
+   four groups. Give the first bucket the remaining zero to 63 seats.
+   Within each bucket use two independent hash orders to form backups.
+   Each backup puts the preceding partition's leftovers first. The second
+   also places the first backup's initial group last when there is a
+   remainder. Each seat has at most three distinct choices.
+3. Add one overlapping roster for each category with a remainder. The
+   first backup's initial group covers the primary leftovers and the
+   second backup's leftovers. The second backup's initial group covers
+   the first backup's leftovers. All three covers use existing rosters.
+   Commit the salt, seed height, covered count and the ordered rosters
+   of all three covers into one plan hash. This is the round ID. The
+   primary uses that ID and each backup derives its ID from it.
+4. Carry all unredeemed registrations into the next snapshot with their
    original priority and no new registration fee or PoW. Registration and redemption
    heights come from the current branch, including pruned blocks. Later
    registrations wait for the next snapshot. A redemption invalidates
    rosters containing that seat without disturbing other assignments.
 
-Each category with n compatible seats contributes `floor(n / 64)` rosters
-per partition it constructs. For example, 10,000 seats yield 156 primary
-rosters and 16 leftover seats with backup assignments. With exactly 64
-seats there is one choice and one absentee can stall it. At 128 seats,
-each seat has 127 choices and each pair shares 63. Rebuilding the index
-costs O(p n log n) time and O(p n) space for up to p = 127 partitions.
+**Minimum cover.** Each roster offers 64 places in one category, so
+covering n ≥ 64 compatible seats requires at least `ceil(n / 64)` rosters.
+The construction attains this bound in every eligible category. Sum those
+minima across categories. Each partition can settle at most
+`floor(n / 64)` disjoint groups per category. For example, 10,000 seats
+need 157 offers to cover all seats. Only 156 ferries can settle together.
+Every seat still needs willing companions. At exactly 64, all three
+lists give the same group and one absentee can stall it. Constructing
+the plan takes O(n log n) time and O(n) space.
 
-Priority and matching are wallet rules. Consensus checks prior registration
-and ring composition. Only renewal members and batches can repeat months
-once the ordinary monthly rule applies. A previously signed batch can
-still settle after a round changes. A future block hash does not guarantee
-unbiased sampling or unique owners. The seed producer may have choices
-that affect the shuffle.
+**What consensus checks.** A [57-byte certificate](../ledger/ferries/certificate.rs)
+contains the seed height (u64), plan hash (32 bytes), number of covered
+seats (u64), minimum roster count (u64) and partition (u8, zero-based).
+Integers use little endian. Each batch carries one certificate. Validators
+reconstruct the claimed snapshot on this branch, check both counts and
+the plan, and require the exact selected roster and ring layout. Duplicate
+choices use the earliest partition. All 64 registrations must remain
+unspent. The signed directory binds the plan. The closing proof binds the
+certificate and current parent. Previously signed payments can settle
+after a round changes if the original construction still verifies.
+
+Seats covered by the plan can wait or decline. The certificate proves
+membership in a minimum cover. It cannot establish that all offers were
+broadcast, that wallets were online or that coverage led to settlement.
+The seed producer may have choices affecting the shuffle. Both renewal
+routes can repeat months once the ordinary monthly rule applies.
 
 ### How close is a ferry to leaving?
 
 A [wallet](../wallet/ferries.rs) can look up a confirmed receipt before
 joining. It constructs every eligible full roster containing that seat
-using its own branch. It checks every required companion and can restrict
-the view to a pinned collector. A directory hash passed to `ferry ready`
-filters the eligible set before contacting collectors. This is a query
-filter. It does not change the queued seat's preferences.
-
-`ferry coverage` compares the snapshot assignments with live eligible
-directories and counts existing evidence from the local node and direct
-links. Each directory contributes at most one to each count.
-
-| Count | Evidence for that directory |
-|---|---|
-| Advertised | At least one currently verifiable invitation published by a collector |
-| Propagated | An advertised invitation with at least one verified neighbor receipt |
-| Other 63 ready together | One collector holds live notices for every other seat |
-| Signalled by this seat | A collector holds this output's notice covering this choice |
-| Notice held by an advertiser | The same collector advertises the directory and holds this seat's notice for it |
-
-The last count divided by advertised directories measures observed
-coverage when at least one advertisement exists. The wallet also reports
-each advertised directory hash and the node IDs of the advertisers that
-hold the notice. Copy a hash into `ferry ready` to inspect one match.
-
-The wallet tracks distinct payment directories and released payment
-signatures for this seat in the current session and sealed period. These counts include
-manual releases. A notice, an invitation and a released payment each
-describe a different stage. Only settlement moves funds.
+using its own branch. `ferry ready` requests signed notices from the local
+node and directly linked collectors. Each notice refers to one complete
+roster by its directory hash. An owner cannot be added to a different
+63-person list without changing the directory.
 
 The wallet independently verifies the notices. A 64-bit mask records the
 participating positions at each node. A second report of the same output
 at another node adds no seat to the union. Rank candidates by the number
 of **other** seats together at one collector, then total ready there,
-verified neighbor receipts there and distinct seats across reports. Break
-ties by the lowest directory hash. A pinned wallet considers only its
-selected collector. The history shown is that wallet's local experience
-of the indicated peer on this strand. Unknown
+verified neighbor receipts there and distinct seats across reports. A pinned
+wallet considers its selected collector first. The history shown is that
+wallet's local experience of the indicated peer on this strand. Unknown
 history carries no evidence of successful settlement.
 
 For example, two nodes reporting disjoint sets of 32 and 31 seats show
@@ -152,28 +198,22 @@ console clears the local tracking data.
 #### Signed readiness messages
 
 An open `renew` request automatically signals compatible rosters to the
-local node and direct peers on the same tip. A pinned request sends
+local node and direct peers on the same tip. A pinned `ferry join` sends
 only to the specified collector. A signal names one confirmed public
 output. Its [owner proof](../wallet/readiness.rs) uses a separate domain
 of the existing Curve41417 Schnorr proof. The signed statement binds
-the strand, receipt, round ID, 128-bit partition mask, current master
-hash and time under `renewal/readiness/v2`. Each set bit selects the
-unique roster containing this seat in that partition. Bit zero denotes
-the primary partition. An empty mask, an unassigned bit, an unavailable
-roster or a stale branch invalidates the entire notice.
+the strand, receipt, partition, directory, current master hash and time.
 Neither the recipient nor a spending authorization nor a masked amount
 is sent. No readiness message can substitute for a CLSAG signature.
 
-One notice encodes 1 + 12 + 32 + 16 + 32 + 8 + 104 = **205 bytes** for
-up to 127 choices. This replaces the incompatible 221-byte single-choice
-notice. For one complete ferry a collector receives 13,120 bytes of notices
+One notice encodes 1 + 12 + 32 + 32 + 32 + 8 + 104 = **221 bytes**.
+For one complete ferry a collector receives 14,144 bytes of notices
 before framing and refreshes. The [isolated transport](../network/ferries.rs)
-bounds each recipient's inbox to 2,048 strand and output pairs. It uses
-the shared simulated clock. Notices expire at an age of 120 seconds or
-when the tip changes. After console commands an open wallet refreshes at
-age 60 seconds, on a new tip or when the selection changes. There is no
-background timer while the console is idle. A disconnect, wallet closure,
-change of eligibility or departure
+bounds each recipient's inbox to 6,144 entries. It uses the shared
+simulated clock. Notices expire at an age of 120 seconds or when the
+tip changes. After console commands an open wallet refreshes at age 60
+seconds or on a new tip. There is no background timer while the console
+is idle. A disconnect, wallet closure, change of eligibility or departure
 can remove messages from the simulated inboxes sooner. Previously seen
 copies can still be checked until expiry.
 
@@ -199,16 +239,16 @@ They can strand a passenger after a reshuffle or a companion’s settlement.
 An observer of requests or successive previews may infer relationships.
 The signals carry no spending authority and add no data to blocks.
 
-The scheduler tries complete groups at a single collector first. It
-counts a previously delivered row only at its holder. Ties favor the
-oldest-first partition, then more passengers with explicit requirements,
-then the lowest directory hash. This greedy choice does not guarantee
-the largest set of disjoint ferries. By default `renew` and `ferry join`
-wait for a complete group and release at most one payment per queued
-seat. Only `ferry advance` allows a qualified pinned collector to receive
-early submissions at 63 seats. With fewer, wallets wait.
-Each submission is specific to one roster and one recipient.
-The console retains it for its original collector and can
+The [scheduler](../app/ferries/boarding/schedule.rs) compares groups
+ready at one collector. It credits a delivered row only at its holder.
+Each connected set of overlapping candidates contains at most twelve
+rosters, giving at most 4,096 subsets to check. Among complete, eligible
+offers the console first maximizes disjoint ferries, then minimizes fresh
+payment signatures. Ties favor primary assignments and then more explicit
+companion requests. The session's batch limit still applies. With 63
+available passengers, qualified wallets may send one advance per round.
+With fewer, wallets wait. Each submission is specific to one roster and
+one recipient. The console retains it for its original collector and can
 use it if the wallet later closes. It reserves one signature slot for a
 complete ferry. Once a ferry completes, it drops its local alternatives
 for those seats. Signed copies outside the console cannot be recalled.
@@ -258,12 +298,11 @@ count and at most 64 receipts sorted strictly by peer ID, each consisting
 of a u64 peer ID, u32 nonce and 104-byte proof. The maximum is 12,557 bytes.
 Wallets reject the earlier proposal format, which omitted the proof of work.
 
-Automatic boarding and active discovery request work only at 63 or 64
-seats together. Manual `ferry propose` can publish earlier. Each collector
-holds up to 512 advertisements keyed by strand and directory. A repeat
-replaces its entry. Stale advertisements and invalid receipts are excluded
-when queried. Active discovery can solicit missing invitations, so its
-advertised count may exceed the passive `ferry coverage` count. A verified solo
+Each interested wallet gets a signed, worked proposal when it signals a
+compatible roster. One collector shares the same proposal across live
+subscriptions to that roster and tip. Automatic boarding and discovery
+request neighbor receipts at 63 or 64 seats together. Manual proposals
+can request neighbor receipts earlier. A verified solo
 proposal has zero receipts. Each distinct responding key adds one to the
 count for that invitation only. At the 12-bit target, one proposal and n
 receipts cost an expected 4,096 × (1 + n) hash trials under uniform hashing.
@@ -319,8 +358,8 @@ can remove credit. A replacement closure must itself become public.
 A transaction mined before a shared observation earns no service credit.
 
 The following thresholds are experimental wallet defaults. One signature
-for a complete group is possible even on a quiet strand. Additional
-signatures require explicit `ferry advance` and a coordinator with a positive score, no
+for a complete group is possible even on a quiet strand. To authorize
+additional signatures the coordinator must have a positive score, no
 observed mismatch, conflict or abandonment in the window, at least one
 confirmed public ferry and at least one **currently** shared public
 ferry on this strand. Publication and settlement must each reach one
@@ -356,8 +395,9 @@ start over. Even a high score cannot guarantee honest future behavior.
    console takes one owner per command. Consensus checks the normal
    current payment, including its CLSAG authorization, balance, funding
    and range proofs. It also checks each [reservation](renewal/booking.rs)
-   and a minimum fee of one atom per seat. The fee goes to the miner who
-   includes that payment. The old receipts supply no money at this step.
+   and a minimum fee of one atom per seat. The master burns exactly that
+   minimum and pays only any excess to the miner. The old receipts
+   supply no money at this step.
 3. The projection uses tag 6 and a little-endian u32 count of 1 to 64.
    Each record adds 120 bytes, consisting of a 12-byte public output ID,
    four-byte work nonce and 104-byte owner proof. The list is strictly
@@ -378,9 +418,10 @@ The [ledger](../ledger/mod.rs) applies changes only after block validation.
 A fork rebuilds the registry from the retained branch. [Local compact
 records](../ledger/compact.rs) preserve registrations and redemptions
 under versioned pins. A pruned master containing a ferry also records the
-validated per-passenger minimum in one byte. Older pruned ferry records
-lack the individual bids needed to check the new rule. They require
-replay from full blocks. Records without ferries are unchanged.
+validated per-passenger minimum in one byte and one construction
+certificate per batch. Local recovery checks the amount burned against
+the registered seats and reconstructs the certified lists for redemptions.
+Only full replay can independently check all payment proofs and bids.
 
 At a cut, even an unused registration needs the old receipt witness to
 replay its owner proof. Live seat state clears at
@@ -432,13 +473,13 @@ The collector checks both aggregate openings before starting the closing
 search. The completed proof stays with the batch so repeated submissions
 on the same parent have the same transaction ID.
 The [collector and verifier](renewal.rs) compute the same work statement
-for directory D, parent P and next RandomX difficulty d.
+for directory D, encoded certificate A, parent P and next RandomX difficulty d.
 
 ```text
 prefix[0] = D
-prefix[i] = hash("renewal/link/v10", prefix[i-1], signed_payment_id[i])
+prefix[i] = hash("renewal/link/v11", prefix[i-1], signed_payment_id[i])
             for i = 1..64
-S = hash("renewal/close/v2", D, prefix[64], P, little_endian_u64(d))
+S = hash("renewal/close/v3", D, prefix[64], A, P, little_endian_u64(d))
 C = hash("renewal/close-work/v1", S, little_endian_u32(nonce))
 ```
 
@@ -458,7 +499,7 @@ On a new parent the old close expires. The next prepare retries closing
 automatic groups, which may need time to relay before another prepare.
 For a manual batch repeat close and submit. The same 64 payments can be
 used while eligible under the same sealed period. A removed registration,
-spent input or expired source can invalidate the batch. Session queues
+replaced seed, spent input or expired source can invalidate the batch. Session queues
 and submissions are in memory. Dropping a group cannot withdraw a payment
 already sent to another party.
 
@@ -475,8 +516,7 @@ assembly even when its digest is signed correctly.
 For any participant i, knowing M and the other 63 gross values determines
 `value[i] = M − sum(value[j] for j ≠ i)`. This holds regardless of how
 the aggregate was released. Fees and per-seat work price registration
-but cannot prove independent ownership. A miner may collect its own
-registration fees. A seat can appear in many proposals before settlement.
+but cannot prove independent ownership. A seat can appear in many proposals before settlement.
 The protocol does not charge per failed proposal or prevent information
 leakage across overlapping groups. A miner can withhold the batch after
 learning M. There is no guarantee of delayed disclosure, permanent
@@ -495,6 +535,14 @@ never counted again. The existing public integer checks, conversions,
 credit proofs and aggregate opening checks still apply. The registration
 proof provides no independent guarantee of monetary safety.
 
+For a miner paying registration bid B for k of its own seats, paying
+their renewal bids F and mining both blocks, the ferry cash flow is
+`−B + (B − k) − F + F = −k` atoms. A self-funded 64-seat batch costs
+64 atoms even at higher bids. This excludes the ordinary block subsidy,
+other passengers' fees, outside sponsorship and unrelated transactions.
+No ownership test or additional issuance is needed. A minimum-bid
+registration leaves no direct fee incentive for its inclusion.
+
 ## Rollover and availability
 
 Each new 345,600-master period starts with no current funds. A quiet
@@ -503,18 +551,21 @@ current payer, a complete current ring and a mature old source. The first
 reward qualifies after 60 confirmations, possibly including dependent
 [side confirmations](../node/MATURITY.md). With only local confirmations,
 the earliest registration funded by that reward is at offset 61.
-Consensus could accept redemption at 62. The wallet uses master 62
-as the seed and can first settle at 63. The final snapshot is at offset
+The first eligible snapshot then includes master 61. Consensus uses
+master 62 as the seed and can first settle at 63. The final snapshot is at offset
 345,597, the seed at 345,598 and the last two settlement opportunities
 at 345,599 and 345,600. Start well before that snapshot. The wallet
-refuses to create a new paid registration after it. No fee extends expiry.
+refuses to create a new paid registration after it. A public renewal can
+still confirm through offset 345,600. No fee extends expiry.
 Conditional swap outputs must settle in their funding period.
 
 A complete group occupies one payment slave. The signed master records
 64 key images. A block carrying just this group and the coinbase has a
 2 MiB minimum weight limit to accommodate conversion proofs. Mixed blocks
-follow the standard dynamic limit. Earlier batch tag 5 and compact pins
-from before paid registrations are incompatible. Use a fresh isolated chain.
+follow the standard dynamic limit. Batch tags 5 and 7, earlier boundary
+seals and earlier snapshot pins are incompatible. Use a fresh isolated chain.
+Blocks without solo renewals retain the certified-ferry wire encoding.
+Upgrade all nodes together before using public renewals.
 
 ## Local verification
 

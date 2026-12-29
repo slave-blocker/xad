@@ -3,18 +3,24 @@ use anyhow::{Result, ensure};
 use std::io::Write;
 use std::path::Path;
 use xad::block::Block;
-use xad::codec::{Decode, Encode};
+use xad::codec::{Decode, Encode, Reader};
 use xad::node::Node;
+use xad::protocol::Strand;
 use xad::ticket::{Candidate, RandomX};
 use xad::wallet::Wallet;
+use xad::zerosync::MIN_CHECKPOINT_MASTERS;
 
-fn mine(node: &mut Node, rx: &mut RandomX, time: u64) -> Result<Block> {
-    let target = node.mining_checkpoint()?.paying_strand();
+const NOW: u64 = 1_800_000_000;
+
+fn mine(node: &mut Node, rx: &mut RandomX, time: u64, target: Strand, bind: bool) -> Result<Block> {
+    let difficulties = node.difficulties()?;
     let solution = loop {
         let mut ticket = Candidate::new(node.tips(), &mut rand_core::OsRng);
-        ticket.bind_checkpoint(node)?;
+        if bind {
+            ticket.bind_checkpoint(node)?;
+        }
         let solution = ticket
-            .attempt(0, &node.difficulties()?, rx)
+            .attempt(0, &difficulties, rx)
             .map_err(|_| anyhow::anyhow!("expected development difficulty one"))?;
         if solution.strand() == target {
             break solution;
@@ -27,11 +33,35 @@ fn mine(node: &mut Node, rx: &mut RandomX, time: u64) -> Result<Block> {
     Ok(block)
 }
 
+// Settle genesis on strand zero, then mine without a receipt. Spread the
+// batch over seven strands, leaving the successor's payer empty for the demo.
+fn batch(node: &mut Node, rx: &mut RandomX, path: &Path) -> Result<()> {
+    if path.exists() {
+        let bytes = std::fs::read(path)?;
+        let mut input = Reader::new(&bytes);
+        for _ in 0..MIN_CHECKPOINT_MASTERS {
+            node.accept(Block::decode(&mut input)?, rx, NOW)?;
+        }
+        ensure!(input.remaining() == 0, "trailing batch data");
+    } else {
+        let strands = [0, 2, 3, 4, 5, 6, 7];
+        let mut bytes = Vec::new();
+        for i in 0..MIN_CHECKPOINT_MASTERS {
+            let target = Strand::new(strands[i as usize % strands.len()])?;
+            let time = NOW - (MIN_CHECKPOINT_MASTERS - i) * 20;
+            mine(node, rx, time, target, i == 0)?.encode(&mut bytes);
+        }
+        std::fs::File::create_new(path)?.write_all(&bytes)?;
+    }
+    ensure!(node.uncheckpointed_masters()? == MIN_CHECKPOINT_MASTERS);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [path, rest @ ..] = args.as_slice() else {
         anyhow::bail!(
-            "usage: paid_checkpoint NEW_PACKET [GENESIS_PACKET FIRST_BLOCK [SECOND_BLOCK]]"
+            "usage: paid_checkpoint NEW_PACKET [GENESIS_PACKET BATCH_BLOCKS [EXTRA_BLOCK]]"
         )
     };
     let guest = std::fs::read(std::env::var("XAD_ZEROSYNC_GUEST")?)?;
@@ -40,31 +70,18 @@ fn main() -> Result<()> {
     let mut rx = RandomX::new()?;
     ensure!(matches!(rest.len(), 0 | 2 | 3));
     let mut masters = 0;
-    if let [genesis, block, ..] = rest {
+    if let [genesis, blocks, ..] = rest {
         ensure!(node.import_zerosync(&std::fs::read(genesis)?)?);
-        let first = if Path::new(block).exists() {
-            let first = Block::from_bytes(&std::fs::read(block)?)?;
-            node.accept(first.clone(), &mut rx, 1_800_000_000)?;
-            first
-        } else {
-            let first = mine(&mut node, &mut rx, 1_800_000_000)?;
-            std::fs::File::create_new(block)?.write_all(&first.bytes())?;
-            first
-        };
-        println!(
-            "First master on strand {}, {} bytes",
-            first.strand().index(),
-            first.bytes().len()
-        );
+        batch(&mut node, &mut rx, Path::new(blocks))?;
+        masters = MIN_CHECKPOINT_MASTERS;
+    }
+    // One more master yields a competing proof with equal checkpoint work.
+    if let [_, _, extra] = rest {
+        let block = mine(&mut node, &mut rx, NOW, Strand::new(7)?, false)?;
+        std::fs::File::create_new(extra)?.write_all(&block.bytes())?;
         masters += 1;
     }
-    // A second master referencing the same root gives a competing proof
-    // with equal checkpoint work and greater native coverage.
-    if let [_, _, second] = rest {
-        let block = mine(&mut node, &mut rx, 1_800_000_120)?;
-        std::fs::File::create_new(second)?.write_all(&block.bytes())?;
-        masters += 1;
-    }
+    println!("Proving {masters} newly covered masters");
     let (wire, report) = node
         .zerosync_request(payee.address())?
         .prove(&guest, std::env::var("RISC0_SERVER_PATH")?)?;
@@ -74,7 +91,8 @@ fn main() -> Result<()> {
     println!("Verified paid checkpoint {} bytes {report:?}", wire.len());
     let (covered, amount) = node.paid_terms()?;
     ensure!((covered, amount) == (masters, masters));
-    let paid = mine(&mut node, &mut rx, 1_800_000_120 + 120 * masters)?;
+    let payer = node.mining_checkpoint()?.paying_strand();
+    let paid = mine(&mut node, &mut rx, NOW + 120, payer, true)?;
     let ledger = node.ledger(paid.strand());
     ensure!(payee.balance(ledger)?.total == amount.into());
     ensure!(payee.scan_for_scammers(ledger)?.is_none());

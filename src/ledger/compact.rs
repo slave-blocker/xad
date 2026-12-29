@@ -2,7 +2,7 @@
 //! from the network. A compact record is also usable after a local restart
 //! when its exact bytes are authenticated by the node's separate pins.
 use super::trail::Transfer;
-use super::{Entry, Ledger};
+use super::{Entry, FerryCertificate, Ledger};
 use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode, Reader, put_list};
 use crate::difficulty::MAX_BLOCK_BYTES;
@@ -17,12 +17,18 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) enum Stored {
+    // Every payment and the coinbase are present. A proof slot can still
+    // be projected. Use full() to serve or replay a complete block.
     Full(Arc<Block>),
+    // Payment witnesses were pruned independently of the proof slot.
     Compact(Arc<Compact>),
 }
 
+#[derive(Clone)]
 pub(super) struct Compact {
     master: SignedMaster,
+    #[cfg(feature = "paid-checkpoints")]
+    proof: Option<Slave>,
     // These deliveries and output keys remain necessary for every wallet.
     coinbase: Slave,
     // Use the original consensus weight for future difficulty history.
@@ -35,18 +41,31 @@ pub(super) struct Compact {
     tracked_ids: Vec<Hash>,
     settlements: Vec<Action>,
     serials: Vec<Serial>,
-    // These are also exactly the old references needing cutoff witnesses.
+    // Ferry witnesses are indexed here. Solo rings survive in the trail.
     registrations: Vec<OutputId>,
     redemptions: Vec<OutputId>,
+    // One fixed-size witness per settled group in transaction order.
+    constructions: Vec<FerryCertificate>,
     // Keep the public inputs and credits needed to rebuild the trail.
     pub(super) trail: Arc<[Transfer]>,
 }
 
 impl Compact {
     pub(super) fn check_recovered(&self, block: &Block) -> Result<()> {
-        let weight = block.bytes().len();
+        let weight = block.original_weight();
+        let projected = Self::project(block, weight);
+        #[cfg(feature = "paid-checkpoints")]
+        let projected = {
+            let mut projected = projected;
+            if self.proof.as_ref().is_some_and(|p| p.missing_bytes() != 0)
+                && let Some(proof) = &mut projected.proof
+            {
+                proof.prune_checkpoint();
+            }
+            projected
+        };
         require(
-            weight == self.weight as usize && self.bytes() == Self::project(block, weight).bytes(),
+            weight == self.weight as usize && self.bytes() == projected.bytes(),
             "recovered block disagrees with local records",
         )
     }
@@ -82,6 +101,12 @@ impl Compact {
         );
         Self {
             master: block.master().clone(),
+            #[cfg(feature = "paid-checkpoints")]
+            proof: block
+                .master()
+                .checkpoint_slave_index()
+                .and_then(|i| block.slave(i))
+                .cloned(),
             coinbase: block.miner_slave().clone(),
             weight: weight as u32,
             fees,
@@ -94,6 +119,10 @@ impl Compact {
                 .collect(),
             registrations,
             redemptions,
+            constructions: block
+                .transactions()
+                .filter_map(Transaction::ferry_certificate)
+                .collect(),
             trail: block.transactions().map(Transfer::project).collect(),
         }
     }
@@ -112,6 +141,26 @@ impl Compact {
     /// Rebuild indexes from pinned state. Missing proofs cannot be rechecked
     /// here. A fresh audit fetches the original slaves and validates them.
     fn restore_effects(&self, view: &Ledger) -> Result<Effects> {
+        require(
+            self.master.pool().burned()
+                == self.registrations.len() as u64 * crate::transaction::REGISTRATION_BURN,
+            "incorrect compact registration burn",
+        )?;
+        for (&proof, seats) in self
+            .constructions
+            .iter()
+            .zip(self.redemptions.chunks_exact(BATCH_SIZE))
+        {
+            let roster = view.certified_roster(proof, seats[0])?;
+            require(
+                roster
+                    .seats()
+                    .iter()
+                    .map(|s| s.output())
+                    .eq(seats.iter().copied()),
+                "incorrect compact ferry construction",
+            )?;
+        }
         let mut effects = Effects::default();
         for image in self.master.images() {
             require(
@@ -142,6 +191,21 @@ impl Compact {
                 "spent swap lock",
             )?;
         }
+        for ring in self.trail.iter().filter_map(Transfer::solo_ring) {
+            let ring: &crate::protocol::References = ring
+                .try_into()
+                .map_err(|_| Error("invalid compact solo ring"))?;
+            crate::protocol::validate_rings_with(
+                [ring],
+                view.next_height(),
+                view.next_spend_ages(),
+                crate::protocol::RingPolicy::Renewal,
+            )?;
+            require(
+                ring.iter().all(|&id| view.credit(id).is_some()),
+                "missing compact renewal credit",
+            )?;
+        }
         for (id, state) in self.ferry_changes() {
             require(
                 effects.seats.insert(id, state).is_none(),
@@ -161,6 +225,11 @@ impl Compact {
 impl Encode for Compact {
     fn encode(&self, out: &mut Vec<u8>) {
         self.master.encode(out);
+        #[cfg(feature = "paid-checkpoints")]
+        if let Some(proof) = &self.proof {
+            u8::from(proof.missing_bytes() != 0).encode(out);
+            proof.encode(out);
+        }
         self.coinbase.encode(out);
         self.weight.encode(out);
         self.fees.encode(out);
@@ -170,6 +239,9 @@ impl Encode for Compact {
         put_list(&self.serials, out);
         put_list(&self.registrations, out);
         put_list(&self.redemptions, out);
+        for proof in &self.constructions {
+            proof.encode(out);
+        }
         put_list(&self.trail, out);
         // The local pin covers these bytes. A pruned trail retains the total
         // but loses the individual bids, so bind the rule used to check them.
@@ -182,6 +254,20 @@ impl Encode for Compact {
 impl Decode for Compact {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let master = SignedMaster::decode(input)?;
+        #[cfg(feature = "paid-checkpoints")]
+        let proof = if let Some(index) = master.checkpoint_slave_index() {
+            Some(match u8::decode(input)? {
+                0 => {
+                    let slave = Slave::decode(input)?;
+                    master.check_slave(index, &slave)?;
+                    slave
+                }
+                1 => Slave::read_pruned(&master, input)?,
+                _ => return Err(Error("invalid local checkpoint tag")),
+            })
+        } else {
+            None
+        };
         let coinbase = Slave::decode(input)?;
         let images = master.images().count();
         let weight = u32::decode(input)?;
@@ -200,7 +286,7 @@ impl Decode for Compact {
             "missing compact transaction IDs, restore full blocks",
         )?;
         require(
-            !outputs.is_empty() && outputs.iter().all(|o| o.bounds.is_some()),
+            !outputs.is_empty() && outputs.iter().all(|o| o.binding.is_some()),
             "invalid compact outputs",
         )?;
         let settlements = input.list(images)?;
@@ -210,11 +296,19 @@ impl Decode for Compact {
             "wrong compact serial count",
         )?;
         let registrations = input.list(images * BATCH_SIZE)?;
+        require(
+            master.pool().burned()
+                == registrations.len() as u64 * crate::transaction::REGISTRATION_BURN,
+            "incorrect compact registration burn",
+        )?;
         let redemptions = input.list(images)?;
         require(
             redemptions.len() == master.renewal_batches() * BATCH_SIZE,
             "wrong compact ferry redemption count",
         )?;
+        let constructions = (0..master.renewal_batches())
+            .map(|_| FerryCertificate::decode(input))
+            .collect::<Result<Vec<_>>>()?;
         require(
             input.remaining() != 0,
             "missing local trail, restore full blocks",
@@ -222,9 +316,18 @@ impl Decode for Compact {
         let trail: Vec<Transfer> = input.list(master.payment_count())?;
         require(
             trail.len() == master.payment_count()
+                && trail.iter().filter_map(Transfer::solo_ring).count() == master.public_renewals()
                 && trail.iter().map(Transfer::output_count).sum::<usize>() == outputs.len(),
             "missing local payment",
         )?;
+        // The authenticated trail still identifies the original payment
+        // boundaries after pruning. Validate the ferry markers per payment.
+        let mut remaining = outputs.as_slice();
+        for tx in &trail {
+            let (group, rest) = remaining.split_at(tx.output_count());
+            Output::check_split_markers(group)?;
+            remaining = rest;
+        }
         if !redemptions.is_empty() {
             require(
                 input.remaining() != 0 && crate::codec::read_varint(input)? == RENEWAL_FEE,
@@ -233,6 +336,8 @@ impl Decode for Compact {
         }
         Ok(Self {
             master,
+            #[cfg(feature = "paid-checkpoints")]
+            proof,
             coinbase,
             weight,
             fees,
@@ -242,13 +347,52 @@ impl Decode for Compact {
             serials,
             registrations,
             redemptions,
+            constructions,
             trail: trail.into(),
         })
     }
 }
 
 impl Stored {
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn proof_slave(&self) -> Option<&Slave> {
+        let index = self.master().checkpoint_slave_index()?;
+        match self {
+            Self::Full(block) => block.slave(index),
+            Self::Compact(record) => record.proof.as_ref(),
+        }
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn receipt(&self) -> Option<&crate::zerosync::ReceiptRef> {
+        self.proof_slave()?.receipt()
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn statement(&self) -> Option<&crate::zerosync::Statement> {
+        self.proof_slave()?.statement()
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn proof_slave_mut(&mut self) -> Option<&mut Slave> {
+        match self {
+            Self::Full(block) => Arc::make_mut(block).proof_slave_mut(),
+            Self::Compact(record) => Arc::make_mut(record).proof.as_mut(),
+        }
+    }
+
+    pub fn missing_proof_bytes(&self) -> usize {
+        #[cfg(feature = "paid-checkpoints")]
+        return self.proof_slave().map_or(0, Slave::missing_bytes);
+        #[cfg(not(feature = "paid-checkpoints"))]
+        0
+    }
+
     pub fn full(&self) -> Option<&Arc<Block>> {
+        self.payments().filter(|_| self.missing_proof_bytes() == 0)
+    }
+
+    pub fn payments(&self) -> Option<&Arc<Block>> {
         match self {
             Self::Full(block) => Some(block),
             Self::Compact(_) => None,
@@ -271,7 +415,7 @@ impl Stored {
 
     pub fn weight(&self) -> usize {
         match self {
-            Self::Full(block) => block.bytes().len(),
+            Self::Full(block) => block.original_weight(),
             Self::Compact(record) => record.weight as usize,
         }
     }
@@ -300,7 +444,7 @@ impl Stored {
             .enumerate()
             .map(|(i, output)| (i as u32, output));
         let payments = self
-            .full()
+            .payments()
             .into_iter()
             .flat_map(|b| b.transactions())
             .flat_map(Transaction::outputs)
@@ -311,7 +455,7 @@ impl Stored {
     }
 
     pub fn settlements(&self) -> impl Iterator<Item = Action> + '_ {
-        self.full()
+        self.payments()
             .into_iter()
             .flat_map(|b| b.transactions())
             .flat_map(Transaction::actions)
@@ -324,7 +468,7 @@ impl Stored {
     }
 
     pub fn ferry_changes(&self) -> impl Iterator<Item = (OutputId, FerryState)> + '_ {
-        self.full()
+        self.payments()
             .into_iter()
             .flat_map(|b| b.transactions())
             .flat_map(Transaction::ferry_changes)
@@ -332,25 +476,27 @@ impl Stored {
     }
 
     pub fn references(&self) -> impl Iterator<Item = OutputId> + '_ {
-        self.full()
+        self.payments()
             .into_iter()
             .flat_map(|b| b.transactions())
             .flat_map(Transaction::references)
-            .chain(
-                self.compact()
-                    .into_iter()
-                    .flat_map(|r| r.registrations.iter().chain(&r.redemptions).copied()),
-            )
+            .chain(self.compact().into_iter().flat_map(|r| {
+                r.registrations
+                    .iter()
+                    .chain(&r.redemptions)
+                    .chain(r.trail.iter().filter_map(Transfer::solo_ring).flatten())
+                    .copied()
+            }))
     }
 }
 
 impl Entry {
     fn prune(&mut self, trail: &mut super::trail::Trail) {
-        if let Stored::Full(block) = &self.block {
-            if block.slave_count() > 1 {
-                self.block = Stored::Compact(Arc::new(Compact::project(block, self.sample.bytes)));
-                trail.release_body(&self.block);
-            }
+        if let Stored::Full(block) = &self.block
+            && block.master().payment_count() > 0
+        {
+            self.block = Stored::Compact(Arc::new(Compact::project(block, self.sample.bytes)));
+            trail.refresh_body(&self.block);
         }
     }
 }
@@ -362,26 +508,90 @@ pub struct StorageStats {
     pub compact_masters: usize,
     pub local_slaves: usize,
     pub pruned_slaves: usize,
+    #[cfg(feature = "paid-checkpoints")]
+    pub local_zerosync_slaves: usize,
+    #[cfg(feature = "paid-checkpoints")]
+    pub pruned_zerosync_slaves: usize,
     pub original_bytes: u64,
     pub stored_bytes: u64,
 }
 
+// Prepared against a local signed master, installed only once all requested
+// bodies have been authenticated and agree with the stored projection.
+pub(crate) struct Refill {
+    pub(crate) strand: crate::protocol::Strand,
+    height: u64,
+    block: Stored,
+}
+
 impl Ledger {
-    pub(crate) fn refill(&mut self, block: Block) -> Result<()> {
-        let height = block.height();
-        require(
-            crate::protocol::distance(height, self.height).is_some_and(|age| age < self.window),
-            "outside slave window",
-        )?;
-        let entry = self.entry(height).ok_or(Error("unknown master"))?;
-        let record = entry
-            .block
-            .compact()
-            .ok_or(Error("slaves already present"))?;
-        record.check_recovered(&block)?;
-        let position = crate::protocol::distance(self.first_height(), height)
+    pub(crate) fn prepare_refill(
+        &self,
+        height: u64,
+        mut fetch: impl FnMut(&SignedMaster, usize) -> Result<Slave>,
+    ) -> Result<Refill> {
+        let stored = &self
+            .entry(height)
+            .ok_or(Error("master outside retained history"))?
+            .block;
+        require(stored.full().is_none(), "slaves already present")?;
+        let age = crate::protocol::distance(height, self.height).ok_or(Error("unknown height"))?;
+        let master = stored.master();
+        #[cfg(feature = "paid-checkpoints")]
+        let proof = stored.missing_proof_bytes() != 0 && age < self.zerosync_window;
+        if age < self.window
+            && let Some(record) = stored.compact()
+        {
+            let mut bodies = Vec::new();
+            for i in 0..master.slave_count() - 1 {
+                #[cfg(feature = "paid-checkpoints")]
+                if Some(i) == master.checkpoint_slave_index() && !proof {
+                    bodies.push(
+                        stored
+                            .proof_slave()
+                            .expect("signed checkpoint slot")
+                            .clone(),
+                    );
+                    continue;
+                }
+                bodies.push(fetch(master, i)?);
+            }
+            bodies.push(stored.miner_slave().clone());
+            let block = Block::restore_payments(master.clone(), bodies)?;
+            record.check_recovered(&block)?;
+            return Ok(Refill {
+                strand: self.strand,
+                height,
+                block: Stored::Full(Arc::new(block)),
+            });
+        }
+        #[cfg(feature = "paid-checkpoints")]
+        if proof {
+            let i = master.checkpoint_slave_index().expect("pruned checkpoint");
+            let mut block = stored.clone();
+            block.recover_proof(fetch(master, i)?)?;
+            return Ok(Refill {
+                strand: self.strand,
+                height,
+                block,
+            });
+        }
+        Err(Error("outside slave window"))
+    }
+
+    pub(crate) fn refill(&mut self, refill: Refill) -> Result<()> {
+        let position = crate::protocol::distance(self.first_height(), refill.height)
             .ok_or(Error("unknown height"))? as usize;
-        self.entries[position].block = Stored::Full(Arc::new(block));
+        let entry = self
+            .entries
+            .get_mut(position)
+            .ok_or(Error("unknown height"))?;
+        require(
+            entry.block.master().raw_id() == refill.block.master().raw_id(),
+            "stale refill",
+        )?;
+        entry.block = refill.block;
+        self.trail.refresh_body(&entry.block);
         Ok(())
     }
 
@@ -405,6 +615,8 @@ impl Ledger {
     }
 
     pub(super) fn prune_next(&mut self) {
+        #[cfg(feature = "paid-checkpoints")]
+        self.prune_checkpoint_next();
         if let Some(i) = self.entries.len().checked_sub(self.window as usize + 1) {
             self.entries[i].prune(&mut self.trail);
         }
@@ -415,15 +627,25 @@ impl Ledger {
         for entry in &self.entries {
             stats.masters += 1;
             stats.original_bytes += entry.sample.bytes as u64;
+            let missing = entry.block.missing_proof_bytes();
+            #[cfg(feature = "paid-checkpoints")]
+            if entry.block.proof_slave().is_some() {
+                stats.local_zerosync_slaves += usize::from(missing == 0);
+                stats.pruned_zerosync_slaves += usize::from(missing != 0);
+            }
             match &entry.block {
                 Stored::Full(b) => {
-                    stats.local_slaves += b.slave_count();
-                    stats.stored_bytes += entry.sample.bytes as u64;
+                    stats.local_slaves += b.slave_count() - usize::from(missing != 0);
+                    stats.pruned_slaves += usize::from(missing != 0);
+                    stats.stored_bytes += (entry.sample.bytes - missing) as u64;
                 }
                 Stored::Compact(record) => {
                     stats.compact_masters += 1;
-                    stats.local_slaves += 1;
-                    stats.pruned_slaves += record.master.slave_count() - 1;
+                    let local = 1;
+                    #[cfg(feature = "paid-checkpoints")]
+                    let local = local + usize::from(entry.block.receipt().is_some());
+                    stats.local_slaves += local;
+                    stats.pruned_slaves += record.master.slave_count() - local;
                     stats.stored_bytes += record.bytes().len() as u64;
                 }
             }
@@ -463,6 +685,20 @@ impl Ledger {
         }
     }
 
+    /// Validated settlement metadata is available even after local pruning.
+    pub fn ferry_certificates_at(&self, height: u64) -> Result<Vec<FerryCertificate>> {
+        let entry = self
+            .entry(height)
+            .ok_or(Error("master outside retained history"))?;
+        Ok(match &entry.block {
+            Stored::Full(block) => block
+                .transactions()
+                .filter_map(Transaction::ferry_certificate)
+                .collect(),
+            Stored::Compact(record) => record.constructions.clone(),
+        })
+    }
+
     /// Check only the master at the observed closure's target height.
     /// Reorganizations replace that entry. A ticket commitment or a
     /// different batch spending the same seats is insufficient evidence.
@@ -493,7 +729,41 @@ impl Ledger {
 }
 
 #[cfg(test)]
-pub(crate) fn check_pruned_batch(block: &Block) -> Result<()> {
+pub(crate) fn check_pruned_solo(
+    block: &Block,
+    view: &Ledger,
+    verifier: &mut impl crate::ticket::VerifyWork,
+) -> Result<()> {
+    let mut compact = Compact::project(block, block.bytes().len());
+    let restored = Compact::from_bytes(&compact.bytes())?;
+    restored.check_recovered(block)?;
+    compact.outputs[0].first_split = !compact.outputs[0].first_split;
+    assert_eq!(
+        Compact::from_bytes(&compact.bytes()).err(),
+        Some(Error("wrong credit split marker"))
+    );
+    assert!(restored.constructions.is_empty());
+    assert!(restored.redemptions.is_empty());
+    assert!(restored.registrations.is_empty());
+    assert!(restored.restore_effects(view)?.seats.is_empty());
+    let stored = Stored::Compact(Arc::new(restored));
+    assert!(
+        stored
+            .references()
+            .eq(block.transactions().flat_map(Transaction::references))
+    );
+    let mut replay = view.clone();
+    replay.append_stored(stored, verifier, block.timestamp())?;
+    assert!(
+        block
+            .transactions()
+            .all(|tx| replay.validate_transaction(tx).is_err())
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn check_pruned_batch(block: &Block, view: Option<&Ledger>) -> Result<()> {
     let mut record = Compact::project(block, block.bytes().len());
     let mut bytes = record.bytes();
     let restored = Compact::from_bytes(&bytes)?;
@@ -502,10 +772,24 @@ pub(crate) fn check_pruned_batch(block: &Block) -> Result<()> {
     bytes.push(1);
     assert!(Compact::from_bytes(&bytes).is_err());
     restored.check_recovered(block)?;
+    assert_eq!(restored.constructions.len(), 1);
+    assert_eq!(
+        restored.constructions.first().copied(),
+        block.transactions().next().unwrap().ferry_certificate()
+    );
     assert_eq!(
         restored.tracked_ids,
         vec![block.transactions().next().unwrap().id()]
     );
+    if let Some(view) = view {
+        assert_eq!(restored.restore_effects(view)?.seats.len(), BATCH_SIZE);
+        record.constructions[0].ferries += 1;
+        assert!(record.restore_effects(view).is_err());
+        record.constructions[0].ferries -= 1;
+        record.redemptions.swap(1, 2);
+        assert!(record.restore_effects(view).is_err());
+        record.redemptions.swap(1, 2);
+    }
     record.tracked_ids.clear();
     assert!(Compact::from_bytes(&record.bytes()).is_err());
     require(
@@ -518,7 +802,7 @@ pub(crate) fn check_pruned_batch(block: &Block) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn check_pruned_registration(block: &Block, view: &Ledger, count: usize) -> Result<()> {
-    let compact = Compact::project(block, block.bytes().len());
+    let mut compact = Compact::project(block, block.bytes().len());
     let restored = Compact::from_bytes(&compact.bytes())?;
     restored.check_recovered(block)?;
     assert_eq!(restored.registrations.len(), count);
@@ -527,5 +811,8 @@ pub(crate) fn check_pruned_registration(block: &Block, view: &Ledger, count: usi
         restored.restore_effects(view)?.seats,
         block.verify_payments(view)?.seats
     );
+    compact.registrations.pop();
+    assert!(Compact::from_bytes(&compact.bytes()).is_err());
+    assert!(compact.restore_effects(view).is_err());
     Ok(())
 }

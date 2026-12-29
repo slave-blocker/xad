@@ -3,12 +3,18 @@
 mod boundary;
 mod compact;
 mod ferries;
-pub use ferries::{FERRY_CHOICES, FERRY_ROUND_BLOCKS, FerryRound};
+pub use ferries::{
+    FERRY_CHOICES, FERRY_GROUPS_PER_BUCKET, FERRY_ROUND_BLOCKS, FerryCertificate, FerryRound,
+};
+#[cfg(feature = "paid-checkpoints")]
+mod checkpoints;
 mod live;
 mod pools;
 mod replay;
 mod storage;
 mod trail;
+#[cfg(feature = "paid-checkpoints")]
+pub use checkpoints::DEFAULT_ZEROSYNC_WINDOW;
 pub(crate) use trail::FundingPayment;
 pub use trail::{Spend, SpendPool, TrailReport};
 
@@ -25,10 +31,11 @@ use crate::ticket::VerifyWork;
 use crate::transaction::{Effects, FerryState, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use boundary::Boundary;
+pub(crate) use compact::Refill;
 pub use compact::StorageStats;
 use compact::Stored;
 #[cfg(test)]
-pub(crate) use compact::{check_pruned_batch, check_pruned_registration};
+pub(crate) use compact::{check_pruned_batch, check_pruned_registration, check_pruned_solo};
 pub use live::LiveSupply;
 pub use pools::{PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
@@ -39,9 +46,7 @@ pub use storage::Pins;
 #[derive(Clone)]
 struct Entry {
     #[cfg(feature = "paid-checkpoints")]
-    checkpoint: Option<crate::zerosync::ReceiptRef>,
-    #[cfg(feature = "paid-checkpoints")]
-    settled: Option<crate::zerosync::ReceiptRef>,
+    origins: checkpoints::Origins,
     block: Stored,
     id: Hash,
     sample: Sample,
@@ -63,6 +68,8 @@ pub struct Ledger {
     pools: PoolLedger,
     trail: trail::Trail,
     window: u64,
+    #[cfg(feature = "paid-checkpoints")]
+    zerosync_window: u64,
     images: BTreeMap<Compressed, u64>,
     keys: BTreeMap<Compressed, u64>,
     locks: BTreeMap<OutputId, u64>,
@@ -112,6 +119,8 @@ impl Ledger {
             pools: PoolLedger::default(),
             trail: trail::Trail::default(),
             window: HISTORY_LIMIT,
+            #[cfg(feature = "paid-checkpoints")]
+            zerosync_window: DEFAULT_ZEROSYNC_WINDOW,
             images: BTreeMap::new(),
             keys: BTreeMap::new(),
             locks: BTreeMap::new(),
@@ -121,105 +130,6 @@ impl Ledger {
             pending: None,
             replaying: false,
         }
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn checkpoint_at(&self, h: u64) -> Option<&crate::zerosync::Checkpoint> {
-        self.entry(h).and_then(|e| e.checkpoint.as_deref())
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn current_receipt(&self) -> Option<&crate::zerosync::ReceiptRef> {
-        self.entries
-            .back()
-            .and_then(|e| e.checkpoint.as_ref())
-            .or_else(|| {
-                self.retained
-                    .as_deref()
-                    .or_else(|| self.historical())
-                    .and_then(|b| b.checkpoint.as_ref())
-            })
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn active_checkpoint(&self) -> Option<&crate::zerosync::Checkpoint> {
-        self.current_receipt().map(Arc::as_ref)
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn settled_at(&self, h: u64) -> Option<&crate::zerosync::Checkpoint> {
-        if h != 0 && h == self.floor() {
-            return self.boundary()?.settled.as_deref();
-        }
-        self.entry(h).and_then(|e| e.settled.as_deref())
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn settled(&self) -> Option<&crate::zerosync::ReceiptRef> {
-        self.entries
-            .back()
-            .and_then(|e| e.settled.as_ref())
-            .or_else(|| {
-                self.retained
-                    .as_deref()
-                    .or_else(|| self.historical())
-                    .and_then(|b| b.settled.as_ref())
-            })
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn claim_amount(&self, proof: &crate::zerosync::Checkpoint, covered: u64) -> u64 {
-        if self.strand == proof.paying_strand()
-            && self
-                .settled()
-                .is_none_or(|old| old.checkpoints() < proof.checkpoints())
-        {
-            covered
-        } else {
-            0
-        }
-    }
-
-    #[cfg(feature = "paid-checkpoints")]
-    pub(crate) fn resolve_checkpoint<'a>(
-        &'a self,
-        block: &'a SignedMaster,
-    ) -> Result<Option<&'a crate::zerosync::ReceiptRef>> {
-        let id = block.checkpoint_id();
-        if id == [0; 32] {
-            require(
-                block.attachment.is_none()
-                    && block.checkpoint_coverage() == 0
-                    && block.prover_reward() == 0,
-                "invalid empty checkpoint",
-            )?;
-            return Ok(None);
-        }
-        let old = self.current_receipt();
-        let same = old.is_some_and(|prior| prior.id() == id);
-        require(
-            same == block.attachment.is_none(),
-            "missing or redundant checkpoint proof",
-        )?;
-        let proof = block
-            .attachment
-            .as_ref()
-            .or(old)
-            .ok_or(Error("missing checkpoint receipt"))?;
-        require(proof.id() == id, "wrong checkpoint ID")?;
-        if let Some(settled) = self.settled() {
-            require(
-                settled.id() == id
-                    || proof.checkpoints() > settled.checkpoints()
-                        && proof.chainwork() > settled.chainwork(),
-                "checkpoint already superseded",
-            )?;
-        }
-        require(
-            self.claim_amount(proof, block.checkpoint_coverage()) == block.prover_reward(),
-            "wrong checkpoint issuance",
-        )?;
-        Ok(Some(proof))
     }
 
     pub fn strand(&self) -> Strand {
@@ -426,6 +336,18 @@ impl Ledger {
         self.entry(height)?.block.full().map(Arc::as_ref)
     }
 
+    // Payment consumers do not require a historical ZeroSync receipt.
+    // Never use these projections to serve a block or for independent replay.
+    pub(crate) fn payment_block(&self, height: u64) -> Option<&Block> {
+        self.entry(height)?.block.payments().map(Arc::as_ref)
+    }
+
+    pub(crate) fn payment_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.block.payments().map(Arc::as_ref))
+    }
+
     pub fn block_id(&self, height: u64) -> Option<Hash> {
         if height == 0 {
             return Some(Self::genesis(self.strand));
@@ -473,10 +395,14 @@ impl Ledger {
     /// pruning the payment proofs.
     pub fn slave(&self, height: u64, index: usize) -> Option<&Slave> {
         let stored = &self.entry(height)?.block;
+        #[cfg(feature = "paid-checkpoints")]
+        if Some(index) == stored.master().checkpoint_slave_index() {
+            return stored.proof_slave().filter(|s| s.checkpoint().is_some());
+        }
         if index == stored.master().slave_count() - 1 {
             Some(stored.miner_slave())
         } else {
-            stored.full()?.slave(index)
+            stored.payments()?.slave(index)
         }
     }
 
@@ -557,6 +483,11 @@ impl Ledger {
         verifier: &mut impl VerifyWork,
         now: u64,
     ) -> Result<()> {
+        #[cfg(feature = "paid-checkpoints")]
+        require(
+            block.master().checkpoint_slave_index().is_some() == block.receipt().is_some(),
+            "new block requires a full checkpoint slave",
+        )?;
         self.append_stored(Stored::Full(Arc::new(block)), verifier, now)
     }
 
@@ -576,7 +507,7 @@ impl Ledger {
             bytes <= block.weight_limit(self.weight_limit()),
             "dynamic block weight exceeded",
         )?;
-        if let Some(full) = stored.full() {
+        if let Some(full) = stored.payments() {
             full.check_sender_budget(bytes, self.weight_baseline())?;
         }
         let difficulty = self.difficulty()?;
@@ -587,7 +518,7 @@ impl Ledger {
         block.verify(self.tip, difficulty, verifier)?;
         #[cfg(feature = "paid-checkpoints")]
         {
-            if let Some(proof) = self.resolve_checkpoint(block)? {
+            if let Some(proof) = self.resolve_checkpoint(block, stored.statement())? {
                 stored.miner_slave().check_prover(
                     block.paid_ticket(),
                     proof,
@@ -635,21 +566,10 @@ impl Ledger {
         }
         self.tip = block.master().raw_id();
         #[cfg(feature = "paid-checkpoints")]
-        let referenced = self
-            .resolve_checkpoint(block.master())
-            .expect("validated checkpoint");
-        #[cfg(feature = "paid-checkpoints")]
-        let settled = referenced
-            .filter(|p| p.paying_strand() == self.strand)
-            .or_else(|| self.settled())
-            .cloned();
-        #[cfg(feature = "paid-checkpoints")]
-        let checkpoint = referenced.or_else(|| self.current_receipt()).cloned();
+        let origins = self.next_origins(&block);
         self.entries.push_back(Entry {
             #[cfg(feature = "paid-checkpoints")]
-            checkpoint,
-            #[cfg(feature = "paid-checkpoints")]
-            settled,
+            origins,
             block,
             id: self.tip,
             sample,
@@ -698,6 +618,10 @@ impl Ledger {
         Arc::make_mut(&mut boundary).witnesses = witnesses;
         self.entries
             .retain(|entry| crate::protocol::previous_period(entry.block.master().height()) == cut);
+        #[cfg(feature = "paid-checkpoints")]
+        for entry in &mut self.entries {
+            entry.origins.rebase(cut);
+        }
         // Only work on the retained suffix survives, including during replay.
         self.work = self
             .entries
@@ -722,6 +646,19 @@ impl Ledger {
 }
 
 impl View for Ledger {
+    fn check_construction(
+        &self,
+        proof: FerryCertificate,
+        seat: OutputId,
+        directory: Hash,
+    ) -> Result<()> {
+        let roster = self.certified_roster(proof, seat)?;
+        require(
+            roster.directory() == directory,
+            "uncertified ferry directory",
+        )
+    }
+
     fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
         self.seats.get(&id).map(ferries::Registration::state)
     }

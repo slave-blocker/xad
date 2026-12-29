@@ -96,7 +96,7 @@ impl Wallet {
         let mut report = ScanReport {
             pruned_masters: chain
                 .masters()
-                .filter(|m| chain.block(m.height()).is_none())
+                .filter(|m| chain.payment_block(m.height()).is_none())
                 .count(),
             ..ScanReport::default()
         };
@@ -219,8 +219,11 @@ impl Observations {
                     "known older spends exceed public migration",
                 ));
             }
-            if pool.fees().checked_add(subsidy(height)) != Some(master.reward()) {
-                return Ok(warning(height, "reward differs from subsidy plus fees"));
+            if pool.miner_fees().checked_add(subsidy(height)) != Some(master.reward()) {
+                return Ok(warning(
+                    height,
+                    "reward differs from subsidy plus unburned fees",
+                ));
             }
             if let Some(issue) = period.check(master, change) {
                 return Ok(Some(issue));

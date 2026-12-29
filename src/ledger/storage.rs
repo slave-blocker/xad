@@ -12,10 +12,19 @@ use crate::{Error, Hash, Result, require};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"XADDEV10";
-const LOCAL_MAGIC: &[u8; 8] = b"XADLOC10";
+const MAGIC: &[u8; 8] = if cfg!(feature = "paid-checkpoints") {
+    b"XADDEV14"
+} else {
+    b"XADDEV13"
+};
+const LOCAL_MAGIC: &[u8; 8] = if cfg!(feature = "paid-checkpoints") {
+    b"XADLOC14"
+} else {
+    b"XADLOC13"
+};
 const COMPACT: u64 = 1 << 63;
-const MAX_MANIFEST: u64 = (4 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
+const PRUNED_PROOF: u64 = 1 << 62;
+const MAX_MANIFEST: u64 = (8 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
 // An ordinary local manifest starts with a window no greater than HISTORY_LIMIT.
 const HALT: &[u8; 4] = b"HALT";
 
@@ -88,6 +97,12 @@ fn read_bytes(input: &mut impl Read, len: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// A local pin authorizes replay without the original payment proofs.
+// Bind it to the validation format even if the manifest itself is unchanged.
+fn manifest_digest(bytes: &[u8]) -> Hash {
+    hash(b"snapshot/manifest", &[LOCAL_MAGIC, bytes])
+}
+
 fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
     let magic = read::<8>(input)?;
     let Some(expected) = pins.manifest else {
@@ -99,7 +114,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
     require(len <= MAX_MANIFEST, "oversized local manifest")?;
     let bytes = read_bytes(input, len)?;
     require(
-        hash(b"snapshot/manifest", &[&bytes]) == expected,
+        manifest_digest(&bytes) == expected,
         "unrecognized local manifest",
     )?;
     Ok(bytes)
@@ -109,25 +124,61 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
     hash(
-        b"snapshot/compact/sender-work/swap-balance/paid-seats/v11",
+        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/v13",
         &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
     )
 }
 
+impl Stored {
+    // Both representations omit evidence. The digest covers the exact
+    // local projection, including the journal and original packet length.
+    fn local_record(&self) -> Option<(u64, Vec<u8>)> {
+        match self {
+            Self::Compact(record) => Some((COMPACT, record.bytes())),
+            Self::Full(block) if self.missing_proof_bytes() != 0 => {
+                Some((PRUNED_PROOF, block.bytes()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn projection_digest(kind: u64, bytes: &[u8]) -> Hash {
+    if kind == COMPACT {
+        compact_digest(bytes)
+    } else {
+        hash(
+            b"snapshot/pruned-zerosync/v1",
+            &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
+        )
+    }
+}
+
 fn read_block(input: &mut impl Read, manifest: &mut Reader<'_>) -> Result<Stored> {
     let tag = u64::from_le_bytes(read(input)?);
-    let length = tag & !COMPACT;
+    let kind = tag & (COMPACT | PRUNED_PROOF);
+    let length = tag ^ kind;
     require(length <= MAX_BLOCK_BYTES as u64, "oversized stored block")?;
     let bytes = read_bytes(input, length)?;
-    if tag & COMPACT == 0 {
+    if kind == 0 {
         return Ok(Stored::Full(Arc::new(Block::from_bytes(&bytes)?)));
     }
     let expected = manifest.array::<32>()?;
     require(
-        compact_digest(&bytes) == expected,
+        projection_digest(kind, &bytes) == expected,
         "unrecognized compact record",
     )?;
-    Ok(Stored::Compact(Arc::new(Compact::from_bytes(&bytes)?)))
+    match kind {
+        COMPACT => Ok(Stored::Compact(Arc::new(Compact::from_bytes(&bytes)?))),
+        #[cfg(feature = "paid-checkpoints")]
+        PRUNED_PROOF => {
+            let mut reader = Reader::new(&bytes);
+            let block = Block::read_pruned(&mut reader)?;
+            require(reader.remaining() == 0, "trailing local checkpoint bytes")?;
+            Ok(Stored::Full(Arc::new(block)))
+        }
+        _ => Err(Error("invalid local block tag")),
+    }
 }
 
 impl Node {
@@ -143,11 +194,16 @@ impl Node {
             let chain = self.ledger(strand);
             (chain.window as u32).encode(&mut bytes);
             local |= chain.window != HISTORY_LIMIT;
+            #[cfg(feature = "paid-checkpoints")]
+            {
+                (chain.zerosync_window as u32).encode(&mut bytes);
+                local |= chain.zerosync_window != super::DEFAULT_ZEROSYNC_WINDOW;
+            }
         }
         for strand in Strand::all() {
             for entry in &self.ledger(strand).entries {
-                if let Stored::Compact(record) = &entry.block {
-                    compact_digest(&record.bytes()).encode(&mut bytes);
+                if let Some((kind, projected)) = entry.block.local_record() {
+                    projection_digest(kind, &projected).encode(&mut bytes);
                     local = true;
                 }
             }
@@ -167,7 +223,7 @@ impl Node {
             write(out, LOCAL_MAGIC)?;
             write(out, &(bytes.len() as u64).to_le_bytes())?;
             write(out, &bytes)?;
-            Some(hash(b"snapshot/manifest", &[&bytes]))
+            Some(manifest_digest(&bytes))
         } else {
             write(out, MAGIC)?;
             None
@@ -183,13 +239,11 @@ impl Node {
             }
             write(out, &(chain.entries.len() as u32).to_le_bytes())?;
             for entry in &chain.entries {
-                match &entry.block {
-                    Stored::Full(block) => record(block.as_ref(), out)?,
-                    Stored::Compact(compact) => {
-                        let bytes = compact.bytes();
-                        write(out, &(COMPACT | bytes.len() as u64).to_le_bytes())?;
-                        write(out, &bytes)?;
-                    }
+                if let Some((kind, bytes)) = entry.block.local_record() {
+                    write(out, &(kind | bytes.len() as u64).to_le_bytes())?;
+                    write(out, &bytes)?;
+                } else {
+                    record(entry.block.full().expect("complete block").as_ref(), out)?;
                 }
             }
         }
@@ -224,9 +278,15 @@ impl Node {
             None
         };
         let mut windows = [HISTORY_LIMIT; STRANDS];
+        #[cfg(feature = "paid-checkpoints")]
+        let mut zerosync_windows = [super::DEFAULT_ZEROSYNC_WINDOW; STRANDS];
         if pins.manifest.is_some() {
-            for window in &mut windows {
-                *window = u64::from(u32::decode(&mut manifest)?);
+            for i in 0..STRANDS {
+                windows[i] = u64::from(u32::decode(&mut manifest)?);
+                #[cfg(feature = "paid-checkpoints")]
+                {
+                    zerosync_windows[i] = u64::from(u32::decode(&mut manifest)?);
+                }
             }
         }
         let mut ledgers = Strand::all().map(Ledger::new);
@@ -245,6 +305,8 @@ impl Node {
             let count = u32::from_le_bytes(read(input)?) as usize;
             let mut chain = Ledger::start_replay(strand, boundary, pins.parents[i], count)?;
             chain.set_slave_window(windows[i])?;
+            #[cfg(feature = "paid-checkpoints")]
+            chain.set_zerosync_window(zerosync_windows[i])?;
             for _ in 0..count {
                 chain.append_stored(read_block(input, &mut manifest)?, engine, now_sec)?;
             }
@@ -252,6 +314,8 @@ impl Node {
                 !chain.replaying && chain.tip() == pins.tips[i],
                 "snapshot tip mismatch",
             )?;
+            #[cfg(feature = "paid-checkpoints")]
+            chain.check_live_receipts()?;
             chain.check_supply()?;
             ledgers[i] = chain;
         }
@@ -276,4 +340,34 @@ impl Node {
         }
         Ok(node)
     }
+}
+
+#[test]
+fn v11_rejects_previous_snapshot_headers_and_local_pins() -> Result<()> {
+    let (old, old_local) = if cfg!(feature = "paid-checkpoints") {
+        (b"XADDEV12", b"XADLOC12")
+    } else {
+        (b"XADDEV11", b"XADLOC11")
+    };
+    let mut node = Node::new();
+    let pins = node.snapshot(&mut Vec::new())?;
+    assert_eq!(
+        read_manifest(&mut old.as_slice(), &pins),
+        Err(Error("wrong snapshot format"))
+    );
+    node.set_slave_window(Strand::new(0)?, 0)?;
+    let mut bytes = Vec::new();
+    let mut pins = node.snapshot(&mut bytes)?;
+    assert_eq!(
+        read_manifest(&mut old_local.as_slice(), &pins),
+        Err(Error("expected local snapshot"))
+    );
+    let manifest = read_manifest(&mut bytes.as_slice(), &pins)?;
+    // The pre-v11 digest did not include the local format identifier.
+    pins.manifest = Some(hash(b"snapshot/manifest", &[&manifest]));
+    assert_eq!(
+        read_manifest(&mut bytes.as_slice(), &pins),
+        Err(Error("unrecognized local manifest"))
+    );
+    Ok(())
 }

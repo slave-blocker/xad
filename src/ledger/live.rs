@@ -9,7 +9,7 @@ use crate::protocol::{
     HISTORY_LIMIT, INITIAL_SUBSIDY, MAX_HEIGHT, MIN_BLOCK_OUTPUTS, RETAIN, SpendAges, Strand,
     first_retained, linear_height, next_height, previous_period, subsidy,
 };
-use crate::transaction::MIN_BATCH_FEE;
+use crate::transaction::{MIN_BATCH_FEE, RENEWAL_FEE};
 use crate::{Error, Result, require};
 
 const _: () = assert!(RETAIN * INITIAL_SUBSIDY <= RETAINED_LIMIT);
@@ -23,11 +23,13 @@ pub(super) fn opening_floor(height: u64) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveSupply {
     pub subsidies: u64,
+    /// Registration fees permanently removed by the retained masters.
+    pub burned: u64,
     /// Gross transfers from outside the retained history, including fees.
     pub imported: u64,
     /// Lower bound imposed by imports and still-immature subsidies.
     pub required_opening: u64,
-    /// Lower bound guaranteed by the preceding period's issuance alone.
+    /// Preceding period's gross issuance floor, before its registration burns.
     pub opening_floor: u64,
     pub reduction: u64,
     pub previous: u64,
@@ -84,6 +86,7 @@ impl LiveSupply {
                 master.reward(),
                 master.pool(),
                 master.renewal_batches(),
+                master.public_renewals(),
                 master.spend_ages(),
             )?;
         }
@@ -99,26 +102,33 @@ impl LiveSupply {
     fn check_transition(
         &self,
         opening: u64,
+        opening_burned: u64,
         closing: u64,
         expired: u64,
         reduced: u64,
     ) -> Result<()> {
         require(
-            opening >= self.required_opening.max(self.opening_floor),
+            opening
+                >= self
+                    .required_opening
+                    .max(self.opening_floor.saturating_sub(opening_burned)),
             "insufficient opening balance",
         )?;
         require(
             add(expired, self.imported)? == opening
                 && reduced == self.reduction
                 && closing == self.remaining()
-                && add(opening, self.subsidies)? == add(add(closing, expired)?, reduced)?,
+                && add(opening, self.subsidies)?
+                    == add(add(add(closing, expired)?, reduced)?, self.burned)?,
             "incorrect losses at cut",
         )
     }
 
     fn check_cut(&self, opening: Supply, closing: Supply) -> Result<()> {
+        require(closing.burned == self.burned, "incorrect burns at cut")?;
         self.check_transition(
             opening.remaining,
+            opening.burned,
             closing.remaining,
             closing.expired,
             closing.reduced,
@@ -191,6 +201,7 @@ impl Window {
         reward: u64,
         pool: &MasterPool,
         batches: usize,
+        solos: usize,
         ages: SpendAges,
     ) -> Result<()> {
         require(
@@ -226,12 +237,13 @@ impl Window {
             }
         }
         require(carry == self.live.current, "incorrect live carry")?;
-        check_batches(
+        check_renewals(
             height,
             boundary,
             moved,
-            pool.fees(),
+            pool.miner_fees(),
             batches as u64,
+            solos as u64,
             ages.youngest(),
         )?;
         if moved != 0 {
@@ -241,17 +253,21 @@ impl Window {
         let issued = subsidy(height) + pool.prover_reward();
         let withdrawn = add(carry, moved)?;
         require(
-            pool.fees() <= withdrawn && reward == add(subsidy(height), pool.fees())?,
+            pool.burned() <= carry
+                && (pool.burned() == 0 || (boundary > 0 && height - boundary > ages.youngest()))
+                && pool.fees() <= withdrawn
+                && reward == add(subsidy(height), pool.miner_fees())?,
             "incorrect live reward",
         )?;
         live.subsidies = add(live.subsidies, issued)?;
-        live.current = add(withdrawn, issued)?;
+        live.burned = add(live.burned, pool.burned())?;
+        live.current = add(withdrawn - pool.burned(), issued)?;
         require(pool.created() == live.current, "incorrect live credit")?;
         self.immature = self.immature.advance_paid(
             height,
             live.current,
             moved,
-            pool.fees(),
+            pool.miner_fees(),
             ages,
             pool.prover_reward(),
         )?;
@@ -278,7 +294,8 @@ impl Window {
         let backing = add(live.previous, live.current)?;
         require(
             backing <= CAPACITY
-                && add(backing, live.reduction)? == add(live.subsidies, live.imported)?,
+                && add(add(backing, live.reduction)?, live.burned)?
+                    == add(live.subsidies, live.imported)?,
             "live backing mismatch",
         )?;
         Ok(live)
@@ -289,25 +306,27 @@ fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b).ok_or(Error("live supply overflow"))
 }
 
-fn check_batches(
+fn check_renewals(
     height: u64,
     boundary: u64,
     moved: u64,
     fees: u64,
     batches: u64,
+    solos: u64,
     youngest_age: u64,
 ) -> Result<()> {
-    // Each signed member pays at least the minimum. The seal requires
-    // a positive remainder for each indivisible batch.
-    let batch_fees = batches * MIN_BATCH_FEE;
+    // Every signed renewal pays the minimum. Each disclosed total
+    // (one batch or one solo receipt) must leave a positive remainder.
+    let minimum = batches * MIN_BATCH_FEE + solos * RENEWAL_FEE;
+    let groups = batches + solos;
     require(
-        (moved == 0) == (batches == 0) && moved >= batch_fees + batches && fees >= batch_fees,
-        "inconsistent renewal batches",
+        (moved == 0) == (groups == 0) && moved >= minimum + groups && fees >= minimum,
+        "inconsistent renewal totals",
     )?;
     // Before any new output matures, all bids must come from the
     // imported value. Even age one excludes same-master spending.
     if boundary != 0 && height - boundary <= youngest_age {
-        require(fees <= moved - batches, "unfunded rollover fees")?;
+        require(fees <= moved - groups, "unfunded rollover fees")?;
     }
     Ok(())
 }

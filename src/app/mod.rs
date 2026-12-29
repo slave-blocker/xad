@@ -29,7 +29,12 @@ use xad::wallet::{
 };
 use xad::{Error, Result, SafetyProof};
 
-pub const PRIVACY_WARNING: &str = "A ferry registration names a public output. The collector can learn the total as soon as all 64 payments arrive. The other 63 seats together can infer your amount. Readiness links a seat to candidate rosters. Overlapping ferries may reveal additional information.";
+pub const PRIVACY_WARNING: &str = concat!(
+    "renew-public reveals your individual amount and fee as soon as the transaction is shared. ",
+    "A ferry registration names a public output. The collector can learn the total as soon as all ",
+    "64 payments arrive. The other 63 seats together can infer your amount. Readiness links a seat ",
+    "to candidate rosters. Overlapping ferries may reveal additional information."
+);
 
 fn retained(chain: &Ledger, label: &str) -> Result<u64> {
     chain
@@ -113,7 +118,7 @@ pub const HELP: &str = "XAD isolated development console
   tick MILLISECONDS                  Advance relay and five-second template rounds
   sync ID [STRAND]                   Compare linked histories across all strands
   sides STRAND HEIGHT                Show local, side and total confirmations
-  window STRAND|all HEIGHTS|full     Keep slaves for the newest N masters
+  window STRAND|all HEIGHTS|full     Keep payment slaves for the newest N masters
   storage STRAND                     Show local records and pruned slaves
   fetch STRAND HEIGHT INDEX          Verify one slave without caching it
   refill STRAND HEIGHT               Restore bodies inside a widened window
@@ -141,23 +146,24 @@ pub const HELP: &str = "XAD isolated development console
   fetch-funding ID STRAND HEIGHT TXID  Check a linked peer's confirmed proof
   pay FROM TO STRAND AMOUNT [FEE]    Pay an open wallet name or a public address in hex
   pay-offline FROM TO STRAND AMOUNT [FEE]  Alias for pay. The recipient can be offline
+  renew-public NAME STRAND HEIGHT INDEX [TO] [fee FEE]
+                                     Renew one receipt without a ferry. Omit TO for self.
+                                     Relaying reveals the amount and fee, even before confirmation.
   renew NAME STRAND HEIGHT INDEX [TO] [fee FEE] [payer NAME] [registration-fee FEE] [with H I ...]
                                      Register, wait for a match, sign and relay automatically.
-                                     Keep the wallet open. Sign only for a complete group.
+                                     Keep the wallet open. Trusted peers can get up to three signatures.
                                      Pending requests and signing limits last this session only.
   ferry register NAME STRAND HEIGHT INDEX [HEIGHT INDEX ...] [payer NAME] [fee TOTAL]
-                                     Pay for 1 to 64 seats using current funds. Minimum one atom each.
+                                     Burn one atom per seat from current funds. Any extra bid goes to the miner.
   ferry seats STRAND                 List unused seats by registration height, oldest first
+  ferry cover STRAND [HEIGHT]        Show this round's minimum cover or confirmed certificates at a master
   ferry pool STRAND                  Compare public ferries with each connected node
-  ferry coverage NAME STRAND HEIGHT INDEX  Count assigned, advertised, ready and signed directories
-  ferry ready NAME STRAND HEIGHT INDEX [DIRECTORY]   Inspect choices or one directory by hash
+  ferry ready NAME STRAND HEIGHT INDEX   Check verified seats, collectors and time before expiry
   ferry choices STRAND HEIGHT INDEX [H I ...]   Rank rosters by readiness at one collector
   ferry prefer NAME STRAND HEIGHT INDEX [H I ...]  Require these companions or clear the list
   ferry join NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE] [with H I ...]
-                                     Pin the collector and wait for a complete group.
+                                     Pin the collector. Advance signing is possible at 63 seats.
                                      The node closes and relays the batch. Signers can then disconnect.
-  ferry advance NAME NODE STRAND HEIGHT INDEX [TO] [fee FEE] [with H I ...]
-                                     Opt in to early payment signatures at 63 seats for a trusted collector.
   ferry leave NAME STRAND HEIGHT INDEX  Stop future signing. Previous submissions cannot be revoked.
   ferry status | ferry score NAME    Check local queues and coordinator history
   ferry propose STRAND HEIGHT INDEX [CHOICE]  Work and sign a match, collect neighbor receipts
@@ -178,7 +184,8 @@ pub const HELP: &str = "XAD isolated development console
 
 Use integer atoms (1 = 0.0001 XAD) or exact XAD (e.g. 0.6XAD) for amounts.
 Defaults and minimums are one atom per ordinary payment or seat registration
-and two atoms per passenger when a ferry settles. Higher bids are allowed.
+and two atoms per renewal (public or ferry). Higher bids are allowed.
+One atom per registered seat burns on confirmation. The settlement miner receives all renewal fees.
 Local relay may require more. Use relay STRAND BYTES [LEVEL] to check before signing.
 Omitting FEE on a swap funding retry reuses the saved fee.
 Block numbers run from 1 through 691200 and repeat. Swap deadlines stay in the current period.
@@ -395,6 +402,10 @@ impl Console {
         );
         let batch_fee = fee.max(MIN_BATCH_FEE);
         println!(
+            "For a public renewal, bid at least {} atoms.",
+            fee.max(RENEWAL_FEE)
+        );
+        println!(
             "For a {BATCH_SIZE}-member renewal batch, bid at least {batch_fee} atoms in total with at least {RENEWAL_FEE} per member."
         );
         Ok(())
@@ -499,10 +510,11 @@ impl Console {
                 let live = ledger.audit_live_supply()?;
                 let xad = |n: u64| ledger.next_scale().format_xad(n.into());
                 println!(
-                    "Height {}   retained subsidies {}   imported renewals {}   reduction {}",
+                    "Height {}   retained subsidies {}   imported renewals {}   registration burns {}   reduction {}",
                     ledger.number(),
                     xad(live.subsidies),
                     xad(live.imported),
+                    xad(live.burned),
                     xad(live.reduction)
                 );
                 println!(
@@ -513,7 +525,7 @@ impl Console {
                 );
                 if live.imported != 0 {
                     println!(
-                        "Prior backing needed for imports and locked subsidies ≥ {}   protocol minimum {}",
+                        "Prior backing needed for imports and locked subsidies ≥ {}   prior subsidy before burns {}",
                         xad(live.required_opening),
                         xad(live.opening_floor)
                     );
@@ -536,9 +548,10 @@ impl Console {
                     supply.prover_issued
                 );
                 println!(
-                    "Height {}   retained subsidies {}   remaining {}   last expiry {}   last reduction {} atoms",
+                    "Height {}   retained subsidies {}   registration burns {}   remaining {}   last expiry {}   last reduction {} atoms",
                     ledger.number(),
                     supply.issued,
+                    supply.burned,
                     supply.remaining,
                     supply.expired,
                     supply.reduced
@@ -600,7 +613,7 @@ impl Console {
                     pool.created(),
                     ledger.number()
                 );
-                let fees = ledger.master_fees(height)?;
+                let fees = pool.miner_fees();
                 let reward = xad::protocol::subsidy(height)
                     .checked_add(fees)
                     .ok_or(Error("miner reward overflow"))?;
@@ -612,7 +625,8 @@ impl Console {
                 #[cfg(feature = "paid-checkpoints")]
                 println!("ZeroSync {} atoms", pool.prover_reward());
                 println!(
-                    "Miner {reward} atoms including {fees} in fees   backing after miner allocation {payments} atoms"
+                    "Miner {reward} atoms including {fees} in fees   registration burn {} atoms   backing after miner allocation {payments} atoms",
+                    pool.burned()
                 );
                 for (source, debit) in pool.deductions() {
                     println!(
@@ -737,24 +751,39 @@ impl Console {
         Ok(())
     }
 
+    fn set_window(
+        &mut self,
+        scope: &str,
+        limit: &str,
+        kind: &str,
+        set: fn(&mut Node, Strand, u64) -> Result<()>,
+    ) -> Result<()> {
+        let heights = if limit == "full" {
+            HISTORY_LIMIT
+        } else {
+            amount(limit)?
+        };
+        let node = self.network.node_mut(self.selected)?;
+        if scope == "all" {
+            for s in Strand::all() {
+                set(node, s, heights)?;
+            }
+        } else {
+            set(node, strand(scope)?, heights)?;
+        }
+        println!("{kind} slave window set to {heights} master heights on {scope}");
+        Ok(())
+    }
+
     fn storage(&mut self, words: &[&str]) -> Result<()> {
         let local = self.selected;
         match words {
             ["window", scope, limit] => {
-                let heights = if *limit == "full" {
-                    HISTORY_LIMIT
-                } else {
-                    amount(limit)?
-                };
-                let node = self.network.node_mut(local)?;
-                if *scope == "all" {
-                    for s in Strand::all() {
-                        node.set_slave_window(s, heights)?;
-                    }
-                } else {
-                    node.set_slave_window(strand(scope)?, heights)?;
-                }
-                println!("Slave window set to {heights} master heights on {scope}");
+                self.set_window(scope, limit, "Payment", Node::set_slave_window)?;
+            }
+            #[cfg(feature = "paid-checkpoints")]
+            ["window", "zerosync", scope, limit] => {
+                self.set_window(scope, limit, "ZeroSync", Node::set_zerosync_window)?;
             }
             ["storage", s] => {
                 let chain = self.network.node(local)?.ledger(strand(s)?);
@@ -770,6 +799,13 @@ impl Console {
                 println!(
                     "Encoded records {} bytes   complete {} bytes",
                     stats.stored_bytes, stats.original_bytes
+                );
+                #[cfg(feature = "paid-checkpoints")]
+                println!(
+                    "ZeroSync window {}   local proofs {}   pruned proofs {}",
+                    chain.zerosync_window(),
+                    stats.local_zerosync_slaves,
+                    stats.pruned_zerosync_slaves
                 );
             }
             ["fetch", s, height, index] => {
@@ -867,7 +903,7 @@ impl Console {
                     scale.format_xad(value.total)
                 );
                 println!(
-                    "Up to {} in one payment before fees. {} in potential batch inputs.",
+                    "Up to {} in one payment before fees. {} eligible for renewal.",
                     scale.format_xad(value.one_payment),
                     scale.format_xad(value.renewable)
                 );
@@ -878,7 +914,7 @@ impl Console {
                 println!("Amounts at height {}", block_number(chain.next_height()));
                 if coins.iter().any(|c| c.renewable) {
                     println!(
-                        "Last registration height for matching {}. Allow time for other passengers and settlement.",
+                        "Last ferry registration height for matching {}. Use renew-public to renew independently and reveal the amount. Either must confirm by the last spend height.",
                         block_number(chain.last_ferry_snapshot())
                     );
                 }
@@ -894,7 +930,7 @@ impl Console {
                         } else if coin.spendable {
                             "available"
                         } else if coin.renewable {
-                            "batch candidate"
+                            "renewable"
                         } else {
                             "waiting for maturity or decoys"
                         },

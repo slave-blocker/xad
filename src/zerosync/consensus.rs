@@ -1,6 +1,7 @@
 //! Paid network only. No local peer scores, optional proof cache, receipt
 //! arrival times or wall clocks enter the ticket validity calculation.
-use super::{Checkpoint, MAX_PACKET_BYTES, protocol};
+use super::protocol::paid::{new_masters, paid_coverage};
+use super::{Checkpoint, MAX_PACKET_BYTES, Statement, protocol};
 use crate::block::SignedMaster;
 use crate::codec::{Decode, Encode, Reader};
 use crate::node::{History, Node};
@@ -10,12 +11,6 @@ use crate::{Error, Result, require};
 use std::sync::Arc;
 
 pub(crate) type ReceiptRef = Arc<Checkpoint>;
-
-// The ticket contains the ID and new coverage. Only the first use on a strand
-// transports a new seal. All subsequent references inherit it by ID.
-pub(crate) fn attachment_bytes(receipt: Option<&Checkpoint>) -> usize {
-    32 + 8 + 4 + receipt.map_or(0, |p| p.as_bytes().len())
-}
 
 pub(crate) fn write_attachment(receipt: Option<&ReceiptRef>, out: &mut Vec<u8>) {
     let bytes = receipt.map_or(&[][..], |p| p.as_bytes());
@@ -32,20 +27,17 @@ pub(crate) fn read_attachment(input: &mut Reader<'_>) -> Result<Option<ReceiptRe
     Ok(Some(Arc::new(Checkpoint::verify(input.take(len)?)?)))
 }
 
-fn new_masters(previous: &[u64; STRANDS], current: &[u64; STRANDS]) -> Result<u64> {
-    current
-        .iter()
-        .zip(previous)
-        .try_fold(0u64, |sum, (&new, &old)| {
-            let delta = new
-                .checked_sub(old)
-                .ok_or(Error("checkpoint height decreased"))?;
-            sum.checked_add(delta)
-                .ok_or(Error("checkpoint coverage overflow"))
-        })
-}
+impl Statement {
+    pub(crate) const SIZE: usize = protocol::paid::PAID_LEN;
 
-impl Checkpoint {
+    pub(crate) fn write_local(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.state.paid_journal(super::IMAGE.into(), &self.payee));
+    }
+
+    pub(crate) fn read_local(input: &mut Reader<'_>) -> Result<Self> {
+        Self::read(input.take(Self::SIZE)?)
+    }
+
     /// Resolve logical heights only after checking the exact eight tips,
     /// their period seals, dependency closure and timestamp on the replay.
     pub(crate) fn bootstrap_heights(&self, history: &History) -> Result<[u64; STRANDS]> {
@@ -93,10 +85,10 @@ impl History {
         self.coverage_at(tips, proof, false)
     }
 
-    fn coverage_at(&self, tips: &Tips, proof: &Checkpoint, replay: bool) -> Result<u64> {
+    fn coverage_at(&self, tips: &Tips, proof: &Statement, replay: bool) -> Result<u64> {
         let labels = proof.heights().map(protocol::label);
         let mut heights = [0; STRANDS];
-        let mut best: Option<&Checkpoint> = None;
+        let mut best: Option<&Statement> = None;
         for strand in Strand::all() {
             let i = strand.index();
             let chain = self.ledger(strand);
@@ -134,14 +126,15 @@ impl History {
         // never the ticket's distance from the local tips or the receipt.
         match best {
             None => Ok(0), // the genesis receipt covers no masters
-            Some(parent) => new_masters(parent.heights(), proof.heights()),
+            Some(parent) if proof.id() == parent.id() => Ok(0), // settled reference
+            Some(parent) => paid_coverage(parent.heights(), proof.heights()).map_err(Error),
         }
     }
 
     pub(crate) fn check_paid_master(
         &self,
         master: &SignedMaster,
-        proof: &Checkpoint,
+        proof: &Statement,
         replay: bool,
     ) -> Result<()> {
         let tips = Strand::all().map(|s| master.ticket_tip(s));
@@ -156,6 +149,17 @@ impl Node {
     /// The on-chain watermark, excluding locally preferred unpaid offers.
     pub fn settled_checkpoint(&self) -> Option<&Checkpoint> {
         self.history.watermark()
+    }
+
+    /// Combined logical advance since settlement. Pending offers leave this
+    /// count unchanged until one of them settles on its assigned strand.
+    pub fn uncheckpointed_masters(&self) -> Result<u64> {
+        self.ensure_running()?;
+        let parent = self
+            .settled_checkpoint()
+            .ok_or(Error("unsettled genesis checkpoint"))?;
+        let heights = self.checkpoint_heights(Some(parent))?;
+        new_masters(parent.heights(), &heights).map_err(Error)
     }
 
     /// New masters and one-time subsidy if the paying strand settles now.
@@ -184,7 +188,7 @@ impl History {
     pub(crate) fn check_restored_checkpoint(
         &self,
         master: &SignedMaster,
-        proof: &Checkpoint,
+        proof: &Statement,
         authenticated: bool,
     ) -> Result<()> {
         // Only a local pin or a master inside the authenticated prefix
@@ -219,23 +223,24 @@ fn paid_replay_checks_sealed_tip_time_anchor_and_settlement() -> Result<()> {
     let time = 1_800_000_000;
     *history.ledger_mut(strand) = Ledger::test_paid_parent(RETAIN, time)?;
     let tips = history.tips();
-    let mut proof = Checkpoint::verify(include_bytes!("../../tests/paid/next.packet"))?;
-    let view = &mut proof.state.last.view;
+    let mut proof = Checkpoint::verify(super::fixture::NEXT)?;
+    proof.statement.state.last.view = super::genesis().last.view;
+    let view = &mut proof.statement.state.last.view;
     view.heights[0] = RETAIN;
     view.tips[0] = tips[0];
     view.anchors[0] = tips[0];
-    proof.state.last.header[68..76].copy_from_slice(&time.to_le_bytes());
+    proof.statement.state.last.header[68..76].copy_from_slice(&time.to_le_bytes());
     assert_eq!(history.coverage_at(&tips, &proof, true)?, RETAIN);
     assert_eq!(proof.bootstrap_heights(&history)?, history.heights());
-    proof.state.last.view.anchors[0][0] ^= 1;
+    proof.statement.state.last.view.anchors[0][0] ^= 1;
     assert!(history.coverage_at(&tips, &proof, true).is_err());
     assert!(proof.bootstrap_heights(&history).is_err());
-    proof.state.last.view.anchors[0] = tips[0];
-    proof.state.last.header[4] ^= 1;
+    proof.statement.state.last.view.anchors[0] = tips[0];
+    proof.statement.state.last.header[4] ^= 1;
     assert!(history.coverage_at(&tips, &proof, true).is_err());
-    proof.state.last.header[4] ^= 1;
+    proof.statement.state.last.header[4] ^= 1;
     for wrong in [time - 1, time + crate::difficulty::MAX_FUTURE + 1] {
-        proof.state.last.header[68..76].copy_from_slice(&wrong.to_le_bytes());
+        proof.statement.state.last.header[68..76].copy_from_slice(&wrong.to_le_bytes());
         assert!(history.coverage_at(&tips, &proof, true).is_err());
     }
     Ok(())
@@ -269,11 +274,12 @@ fn paid_bootstrap_binds_the_replayed_prefix_and_requires_a_later_settlement() ->
         let first = node.assemble(test_solution_for(node.tips(), strand), 120, &miner)?;
         node.accept_with(first, &mut Work(strand), 120)?;
 
-        let mut proof = Checkpoint::verify(include_bytes!("../../tests/paid/next.packet"))?;
-        proof.state.last.view.heights[0] = floor + 1;
-        proof.state.last.view.tips[0] = node.tips()[0];
-        proof.state.last.view.anchors[0] = seal;
-        proof.state.last.header[68..76].copy_from_slice(&120u64.to_le_bytes());
+        let mut proof = Checkpoint::verify(super::fixture::NEXT)?;
+        proof.statement.state.last.view = super::genesis().last.view;
+        proof.statement.state.last.view.heights[0] = floor + 1;
+        proof.statement.state.last.view.tips[0] = node.tips()[0];
+        proof.statement.state.last.view.anchors[0] = seal;
+        proof.statement.state.last.header[68..76].copy_from_slice(&120u64.to_le_bytes());
         assert_eq!(
             proof.bootstrap_heights(&node.history)?,
             node.history.heights()
@@ -291,7 +297,7 @@ fn paid_bootstrap_binds_the_replayed_prefix_and_requires_a_later_settlement() ->
         assert_eq!(checked.tips(), node.tips());
         assert!(checked.locked_above(strand, floor));
         assert!(!checked.locked_above(payer, 0));
-        proof.state.last.view.anchors[0][0] ^= 1;
+        proof.statement.state.last.view.anchors[0][0] ^= 1;
         assert!(History::from_checkpoint(ledgers(&node), &proof).is_err());
     }
     Ok(())
@@ -306,12 +312,17 @@ fn paid_subsidy_counts_only_new_masters_across_strands() -> Result<()> {
     after[0] += 3;
     after[1] += 5;
     after[7] += 2;
-    assert_eq!(new_masters(&before, &after)?, 10);
-    assert_eq!(new_masters(&after, &after)?, 0);
+    assert_eq!(new_masters(&before, &after), Ok(10));
+    assert_eq!(new_masters(&after, &after), Ok(0));
+    assert!(paid_coverage(&before, &after).is_err());
+    after[0] += 10;
+    assert_eq!(paid_coverage(&before, &after), Ok(20));
+    after[1] += 17;
+    assert_eq!(paid_coverage(&before, &after), Ok(37));
     assert!(new_masters(&after, &before).is_err());
     assert!(new_masters(&[0; STRANDS], &[u64::MAX; STRANDS]).is_err());
-    let first = crate::block::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
-    let root = first.master().attachment.as_deref().unwrap();
+    let first = super::fixture::first()?;
+    let root = first.receipt().unwrap().as_ref();
     let genesis = *root.heights();
     assert_eq!(genesis, [0; STRANDS]);
     let payee = root.beneficiary().bytes().try_into().unwrap();
@@ -321,7 +332,7 @@ fn paid_subsidy_counts_only_new_masters_across_strands() -> Result<()> {
         (protocol::MAX_HEIGHT, 19_353_600),
     ] {
         let tips = [height; STRANDS];
-        assert_eq!(new_masters(&genesis, &tips)?, atoms);
+        assert_eq!(paid_coverage(&genesis, &tips), Ok(atoms));
         // Run the paid guest's transition checks on synthetic boundary
         // tips, starting from the real verified genesis receipt.
         let seals = Strand::all().map(|strand| [strand.index() as u8 + 1; 32]);
@@ -335,8 +346,44 @@ fn paid_subsidy_counts_only_new_masters_across_strands() -> Result<()> {
             .unwrap();
     }
     assert_eq!(
-        new_masters(&genesis, &[protocol::MAX_HEIGHT; STRANDS])?,
-        MAX_PROVER_REWARD
+        paid_coverage(&genesis, &[protocol::MAX_HEIGHT; STRANDS]),
+        Ok(MAX_PROVER_REWARD)
     );
+    Ok(())
+}
+
+#[test]
+fn paid_minimum_applies_to_the_proven_view_even_after_more_mining() -> Result<()> {
+    use super::fixture;
+    use crate::ticket::RandomX;
+
+    let mut rx = RandomX::new()?;
+    let mut node = Node::new();
+    let mut blocks = fixture::blocks()?;
+    let last = blocks.pop().unwrap();
+    for block in blocks {
+        node.accept(block, &mut rx, fixture::NOW)?;
+    }
+    let valid = Checkpoint::verify(fixture::NEXT)?;
+    let mut short = valid.clone();
+    // Exercise native validation independently of the seal. This synthetic
+    // view names an actual closed prefix, one master short of the minimum.
+    short.statement.state.last.view.heights = node.history.heights();
+    short.statement.state.last.view.tips = node.tips();
+    assert!(short.matches_history(&node.history, false));
+    let check = |node: &Node| {
+        for replay in [false, true] {
+            assert_eq!(
+                node.history.coverage_at(&node.tips(), &short, replay),
+                Err(Error(
+                    "paid checkpoint requires at least 20 new masters across all strands"
+                ))
+            );
+        }
+    };
+    check(&node);
+    node.accept(last, &mut rx, fixture::NOW)?;
+    check(&node);
+    assert_eq!(node.checkpoint_terms(&valid)?, (20, 20));
     Ok(())
 }

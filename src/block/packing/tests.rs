@@ -3,11 +3,10 @@ use super::*;
 #[cfg(feature = "paid-checkpoints")]
 #[test]
 fn paid_packing_charges_the_prover_output_only_when_due() -> Result<()> {
-    use crate::codec::Decode;
     use crate::ledger::Ledger;
-    let first = Block::from_bytes(include_bytes!("../../../tests/paid/first.block"))?;
+    let first = crate::zerosync::fixture::first()?;
     let ledger = Ledger::new(first.strand());
-    let overhead = first.master().extra_bytes();
+    let overhead = first.extra_bytes();
     assert_eq!(first.master().prover_reward(), 0);
     let unpaid = Packing::for_ticket(&ledger, overhead, false);
     assert_eq!(unpaid.weight, first.bytes().len());

@@ -3,6 +3,33 @@ use super::{Console, amount, files, mining};
 use xad::node::Node;
 use xad::{Error, Result};
 
+#[cfg(all(test, feature = "paid-checkpoints"))]
+#[test]
+fn proof_windows_are_independent_per_strand_and_node() -> Result<()> {
+    use xad::protocol::{HISTORY_LIMIT, Strand};
+    let mut console = Console::new()?;
+    console.network.add(1, Node::new())?;
+    console.command(&["window", "all", "720"])?;
+    console.command(&["window", "zerosync", "all", "0"])?;
+    console.command(&["window", "zerosync", "2", "full"])?;
+    console.command(&["storage", "2"])?;
+    assert!(
+        console
+            .command(&["window", "zerosync", "all", "691201"])
+            .is_err()
+    );
+    for s in Strand::all() {
+        let chain = console.network.node(0)?.ledger(s);
+        assert_eq!(chain.slave_window(), 720);
+        assert_eq!(
+            chain.zerosync_window(),
+            if s.index() == 2 { HISTORY_LIMIT } else { 0 }
+        );
+        assert_eq!(console.network.node(1)?.ledger(s).zerosync_window(), 4320);
+    }
+    Ok(())
+}
+
 pub(super) fn help() {
     println!(
         "  zerosync                           Show the verified eight-strand checkpoint
@@ -10,6 +37,13 @@ pub(super) fn help() {
   zerosync fetch ID                  Check a linked peer's receipt against local history
   zerosync export NAME | zerosync import NAME
                                      Save or check a .xad-expiry/zerosync/NAME.packet"
+    );
+    #[cfg(feature = "paid-checkpoints")]
+    println!(
+        "  window zerosync STRAND|all HEIGHTS|full
+                                     Keep proof slaves for {} masters by default
+                                     Live receipts and boundary proofs stay available",
+        xad::ledger::DEFAULT_ZEROSYNC_WINDOW
     );
     #[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
     println!("  zerosync prove WALLET              Prove for this public reward address");
@@ -25,6 +59,13 @@ pub(super) fn status(node: &Node) {
             mining::hex(&settled.id()),
             mining::hex(settled.chainwork()),
         );
+        match node.uncheckpointed_masters() {
+            Ok(count) => println!(
+                "Uncovered masters across all strands   {count}   minimum for next proof {}",
+                xad::zerosync::MIN_CHECKPOINT_MASTERS
+            ),
+            Err(error) => println!("Cannot count uncovered masters ({error})"),
+        }
     }
     if let Some(proof) = node.zerosync() {
         let position = if proof.is_current(node) {

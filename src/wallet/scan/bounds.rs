@@ -212,8 +212,8 @@ fn compute_bound(
             history = History::default();
         }
         require(
-            master.pool().fees().checked_add(subsidy(height)) == Some(master.reward()),
-            "reward differs from subsidy plus fees",
+            master.pool().miner_fees().checked_add(subsidy(height)) == Some(master.reward()),
+            "reward differs from subsidy plus unburned fees",
         )?;
         // Start warming up at the period boundary even for a short query.
         period.advance_with_prover(

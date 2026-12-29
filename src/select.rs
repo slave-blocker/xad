@@ -32,6 +32,54 @@ pub(crate) fn has_ring_with(
         .is_some()
 }
 
+/// Solo renewals draw from all mature ordinary outputs in the same old
+/// period, including spent decoys. Prefer other rewards for a reward and
+/// other payments for a payment. Neither category needs enough passengers.
+pub(crate) fn renewal_ring<I: Iterator<Item = OutputId>>(
+    index: impl Fn() -> I,
+    real: OutputId,
+    at: u64,
+    ages: SpendAges,
+    rng: &mut impl CryptoRngCore,
+) -> Result<References> {
+    require(
+        real.eligible_with(at, ages),
+        "expired or immature renewal receipt",
+    )?;
+    let start = previous_period(real.height);
+    let reward = |id: OutputId| id.index < crate::protocol::FIRST_PAYMENT_INDEX;
+    let mut ring = vec![real];
+    for similar in [true, false] {
+        let candidates = || {
+            index()
+                .take_while(|id| previous_period(id.height) == start)
+                .filter(|&id| {
+                    id != real
+                        && (reward(id) == reward(real)) == similar
+                        && id.eligible_with(at, ages)
+                })
+        };
+        // Sample ranks first. This avoids copying a period of receipts
+        // into the wallet or drawing random bytes for every historical slot.
+        let count = candidates().count();
+        let mut ranks =
+            rand::seq::index::sample(rng, count, count.min(RING_SIZE - ring.len())).into_vec();
+        ranks.sort_unstable();
+        let mut ids = candidates();
+        let mut next = 0;
+        for rank in ranks {
+            ring.push(ids.nth(rank - next).ok_or(Error("missing renewal decoy"))?);
+            next = rank + 1;
+        }
+        if ring.len() == RING_SIZE {
+            break;
+        }
+    }
+    ring.sort_unstable();
+    ring.try_into()
+        .map_err(|_| Error("not enough eligible renewal decoys"))
+}
+
 /// Monero v0.18.5.5 gamma_picker, with the distribution built from local
 /// output counts. Every entry is the cumulative number through that height.
 struct GammaPicker {
@@ -300,6 +348,50 @@ mod tests {
             height: start + 1,
             index: FIRST_PAYMENT_INDEX + i as u32,
         })
+    }
+
+    #[test]
+    fn public_renewal_uses_mature_old_decoys_even_on_a_quiet_strand() -> Result<()> {
+        for start in [0, RETAIN, MAX_HEIGHT - RETAIN] {
+            let at = next_height(start + RETAIN);
+            let ages = SpendAges::default();
+            let real = OutputId {
+                height: start + 1,
+                index: FIRST_PAYMENT_INDEX,
+            };
+            let mut candidates = months(start).to_vec();
+            candidates.push(real);
+            candidates.push(OutputId {
+                height: start + RETAIN,
+                ..real
+            });
+            candidates.sort_unstable();
+            candidates.extend(startup(previous_period(at)));
+            let ring = renewal_ring(|| candidates.iter().copied(), real, at, ages, &mut OsRng)?;
+            assert!(ring.contains(&real));
+            crate::protocol::validate_rings_with(
+                [&ring],
+                at,
+                ages,
+                crate::protocol::RingPolicy::Renewal,
+            )?;
+            let all = startup(start);
+            assert_eq!(
+                renewal_ring(|| all.into_iter(), real, at, ages, &mut OsRng)?,
+                all
+            );
+            assert!(
+                renewal_ring(
+                    || all.into_iter().take(RING_SIZE - 1),
+                    real,
+                    at,
+                    ages,
+                    &mut OsRng
+                )
+                .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

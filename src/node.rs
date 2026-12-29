@@ -139,8 +139,13 @@ impl Node {
         self.history.ledger_mut(strand).set_slave_window(heights)
     }
 
-    pub(crate) fn refill(&mut self, block: Block) -> Result<()> {
-        self.history.ledger_mut(block.strand()).refill(block)
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn set_zerosync_window(&mut self, strand: Strand, heights: u64) -> Result<()> {
+        self.history.ledger_mut(strand).set_zerosync_window(heights)
+    }
+
+    pub(crate) fn refill(&mut self, refill: crate::ledger::Refill) -> Result<()> {
+        self.history.ledger_mut(refill.strand).refill(refill)
     }
 
     pub fn tips(&self) -> Tips {
@@ -371,7 +376,7 @@ impl Node {
         );
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
         #[cfg(feature = "paid-checkpoints")]
-        chain.resolve_checkpoint(block.master())?;
+        chain.resolve_checkpoint(block.master(), block.checkpoint_statement())?;
         chain.check_trail_with_ages(block.transactions(), ages)?;
         let bytes = block.bytes().len();
         block.check_sender_budget(bytes, chain.weight_baseline())?;
@@ -499,6 +504,8 @@ impl Node {
                 omissions.extend(self.omission(&block));
                 Ok(block)
             },
+            #[cfg(feature = "paid-checkpoints")]
+            |_, _| Err(Error("branch requires a pruned checkpoint slave")),
             engine,
             now,
         )?;
@@ -539,7 +546,7 @@ impl Node {
             // Only transactions still locally available can be requeued.
             let pool = &mut self.pools[strand.index()];
             for tx in old
-                .blocks()
+                .payment_blocks()
                 .filter(|b| old.rank(b.height()) > old.rank(ancestor))
                 .flat_map(Block::transactions)
             {

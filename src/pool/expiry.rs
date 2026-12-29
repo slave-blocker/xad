@@ -6,10 +6,16 @@ use crate::transaction::Transaction;
 use crate::{Error, Result, require};
 use std::collections::BTreeMap;
 
-fn migration<'a>(mut transactions: impl Iterator<Item = &'a Transaction>) -> Result<u64> {
-    transactions.try_fold(0u64, |sum, tx| {
-        sum.checked_add(tx.migration())
-            .ok_or(Error("migration overflow"))
+fn transfers<'a>(mut transactions: impl Iterator<Item = &'a Transaction>) -> Result<(u64, u64)> {
+    transactions.try_fold((0u64, 0u64), |(moved, burned), tx| {
+        Ok((
+            moved
+                .checked_add(tx.migration())
+                .ok_or(Error("migration overflow"))?,
+            burned
+                .checked_add(tx.registration_burn())
+                .ok_or(Error("registration burn overflow"))?,
+        ))
     })
 }
 
@@ -21,7 +27,7 @@ impl MasterPool {
         transactions: impl Iterator<Item = &'a Transaction>,
     ) -> Result<Self> {
         let boundary = previous_period(height);
-        let moved = migration(transactions)?;
+        let (moved, burned) = transfers(transactions)?;
         let mut entries = BTreeMap::new();
         if carry > 0 {
             require(height > boundary + 1, "unexpected period carry")?;
@@ -36,10 +42,12 @@ impl MasterPool {
             prover: 0,
             entries,
             fees,
+            burned,
         };
         pool.created = pool
             .withdrawn()?
             .checked_add(subsidy(height))
+            .and_then(|n| n.checked_sub(burned))
             .ok_or(Error("pool balance overflow"))?;
         pool.check_balance(height, fees)?;
         Ok(pool)
@@ -57,9 +65,8 @@ impl MasterPool {
             .get(&previous_period(height))
             .copied()
             .unwrap_or_default();
-        require(
-            prior == migration(transactions)?,
-            "incorrect period migration",
-        )
+        let (moved, burned) = transfers(transactions)?;
+        require(prior == moved, "incorrect period migration")?;
+        require(burned == self.burned, "incorrect registration burn")
     }
 }

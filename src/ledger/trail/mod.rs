@@ -263,11 +263,21 @@ impl Trail {
             .retain(|v| previous_period(v.period_end_or_later()) == through);
     }
 
-    pub fn release_body(&mut self, stored: &Stored) {
-        if let (Some(first), Some(record)) = (self.frames.front(), stored.compact()) {
+    pub fn refresh_body(&mut self, stored: &Stored) {
+        if let Some(first) = self.frames.front() {
             let index = crate::protocol::distance(first.height, stored.master().height())
                 .expect("retained frame") as usize;
-            Arc::make_mut(&mut self.frames[index]).bodies = Bodies::Local(record.trail.clone());
+            // A payment frame must not retain an earlier block with a
+            // now-pruned ZeroSync receipt through its shared reference.
+            let frame = &mut self.frames[index];
+            // A restored compact frame uses transfer indexes, even after
+            // its payment bodies were refilled. Preserve that representation.
+            if matches!(frame.bodies, Bodies::Full(_)) {
+                Arc::make_mut(frame).bodies = match stored {
+                    Stored::Full(block) => Bodies::Full(block.clone()),
+                    Stored::Compact(record) => Bodies::Local(record.trail.clone()),
+                };
+            }
         }
     }
 }

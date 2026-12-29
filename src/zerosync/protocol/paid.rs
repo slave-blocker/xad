@@ -5,6 +5,35 @@ use super::*;
 pub const ADDRESS: usize = 152;
 pub const PAID_LEN: usize = JOURNAL_LEN + ADDRESS;
 
+/// Minimum combined advance from a settled receipt to its paid successor.
+pub const MIN_CHECKPOINT_MASTERS: u64 = 20;
+
+// Use logical heights, including across native label rollover. Check each
+// strand before summing so growth elsewhere cannot mask a decrease.
+pub fn new_masters(
+    previous: &[u64; STRANDS],
+    current: &[u64; STRANDS],
+) -> Result<u64, &'static str> {
+    current
+        .iter()
+        .zip(previous)
+        .try_fold(0u64, |sum, (&new, &old)| {
+            let delta = new.checked_sub(old).ok_or("checkpoint height decreased")?;
+            sum.checked_add(delta).ok_or("checkpoint coverage overflow")
+        })
+}
+
+pub fn paid_coverage(
+    previous: &[u64; STRANDS],
+    current: &[u64; STRANDS],
+) -> Result<u64, &'static str> {
+    let covered = new_masters(previous, current)?;
+    if covered < MIN_CHECKPOINT_MASTERS {
+        return Err("paid checkpoint requires at least 20 new masters across all strands");
+    }
+    Ok(covered)
+}
+
 impl State {
     pub fn paid_template(&self, view: &View, time: u64, payee: &[u8; ADDRESS]) -> Result<Header> {
         let mut header = if self.count == 0 {
@@ -17,6 +46,7 @@ impl State {
             first[76..80].copy_from_slice(&INITIAL_BITS.to_le_bytes());
             first
         } else {
+            paid_coverage(&self.last.view.heights, &view.heights).map_err(anyhow::Error::msg)?;
             self.template(view, time)?
         };
         let mut data = [0; 32 + ADDRESS];

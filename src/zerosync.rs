@@ -10,11 +10,22 @@ mod consensus;
 )]
 mod protocol;
 #[cfg(feature = "paid-checkpoints")]
-pub(crate) use consensus::{ReceiptRef, attachment_bytes, read_attachment, write_attachment};
+pub(crate) use consensus::{ReceiptRef, read_attachment, write_attachment};
+#[cfg(feature = "paid-checkpoints")]
+pub use protocol::paid::MIN_CHECKPOINT_MASTERS;
 #[cfg(feature = "zerosync-prover")]
 mod prover;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "paid-checkpoints"))]
+pub(crate) mod fixture {
+    use crate as xad;
+    include!("../tests/paid/fixture.rs");
+
+    pub fn first() -> Result<Block> {
+        Block::decode(&mut Reader::new(BATCH))
+    }
+}
 #[cfg(feature = "zerosync-prover")]
 pub use prover::{ProvingReport, ProvingRequest};
 
@@ -33,7 +44,7 @@ const MAGIC: &[u8; 8] = b"XADpkt02";
 const ENVELOPE: usize = 16;
 pub const MAX_PACKET_BYTES: usize = ENVELOPE + (1 << 20);
 #[cfg(feature = "paid-checkpoints")]
-const IMAGE: Digest = digest!("01b1703fe16f758d019a7bb341af83b3e28278de8ab1ff366d80561439e736cf");
+const IMAGE: Digest = digest!("a3c4af59d91c3f33f1c442e5a29dbe012924d4939f30bdd6e4c1618d995c7fbc");
 #[cfg(not(feature = "paid-checkpoints"))]
 const IMAGE: Digest = digest!("bfb835a32558307f3a1f5ac341cccee124b9a1cc10b739955beff5a9c8702360");
 const _: () =
@@ -43,38 +54,84 @@ fn genesis() -> State {
     State::genesis(GENESIS_BLOCKS.map(|g| g.id()))
 }
 
+/// Public inputs used for historical coverage and reward checks. A statement
+/// alone cannot be imported, relayed or used as a recursive proving input.
+#[derive(Clone)]
+pub struct Statement {
+    state: State,
+    #[cfg(feature = "paid-checkpoints")]
+    payee: [u8; protocol::paid::ADDRESS],
+}
+
 /// A fully verified checkpoint packet. The sender's bytes are never
 /// interpreted as a native snapshot or credited towards RandomX work.
 #[derive(Clone)]
 pub struct Checkpoint {
-    state: State,
+    statement: Statement,
     wire: std::sync::Arc<[u8]>,
     // Only the local node can mark a previously checked tip as discarded.
     discarded: [bool; STRANDS],
+}
+
+impl std::ops::Deref for Checkpoint {
+    type Target = Statement;
+
+    fn deref(&self) -> &Statement {
+        &self.statement
+    }
 }
 
 impl Checkpoint {
     /// Verify the proof independently of any node. Network admission also
     /// checks every claimed height and ID against the receiver's ledgers.
     pub fn verify(wire: &[u8]) -> Result<Self> {
-        let (state, _) = verify_packet(wire)?;
+        let (statement, _) = verify_packet(wire)?;
         Ok(Self {
-            state,
+            statement,
             wire: wire.into(),
             discarded: [false; STRANDS],
         })
     }
 
-    #[cfg(feature = "paid-checkpoints")]
-    pub fn beneficiary(&self) -> crate::output::Address {
-        crate::output::Address::from_bytes(
-            &self.wire[ENVELOPE + JOURNAL_LEN..ENVELOPE + protocol::paid::PAID_LEN],
-        )
-        .expect("verified payee")
-    }
-
     pub fn as_bytes(&self) -> &[u8] {
         &self.wire
+    }
+
+    /// Public inputs without the succinct proof.
+    pub fn statement(&self) -> &Statement {
+        &self.statement
+    }
+
+    pub fn id(&self) -> Hash {
+        self.statement.id()
+    }
+}
+
+impl Statement {
+    fn read(journal: &[u8]) -> Result<Self> {
+        #[cfg(feature = "paid-checkpoints")]
+        let payee = {
+            let bytes = &journal[JOURNAL_LEN..];
+            crate::output::Address::from_bytes(bytes)?;
+            bytes
+                .try_into()
+                .map_err(|_| Error("invalid ZeroSync payee"))?
+        };
+        let (image, state) =
+            State::read(&journal[..JOURNAL_LEN]).map_err(|_| Error("invalid ZeroSync journal"))?;
+        require(image == Hash::from(IMAGE), "wrong ZeroSync guest")?;
+        require(state.network == genesis().network, "wrong ZeroSync genesis")?;
+        require(state.count != 0, "empty ZeroSync checkpoint")?;
+        Ok(Self {
+            state,
+            #[cfg(feature = "paid-checkpoints")]
+            payee,
+        })
+    }
+
+    #[cfg(feature = "paid-checkpoints")]
+    pub fn beneficiary(&self) -> crate::output::Address {
+        crate::output::Address::from_bytes(&self.payee).expect("validated payee")
     }
 
     pub fn id(&self) -> Hash {
@@ -187,7 +244,7 @@ impl Checkpoint {
 
 /// Use one bounded, canonical succinct seal. Decoding the general Receipt
 /// enum from the wire would admit other formats and recursive containers.
-fn verify_packet(wire: &[u8]) -> Result<(State, Receipt)> {
+fn verify_packet(wire: &[u8]) -> Result<(Statement, Receipt)> {
     require(wire.len() <= MAX_PACKET_BYTES, "oversize ZeroSync packet")?;
     let mut input = Reader::new(wire);
     require(input.take(8)? == MAGIC, "wrong ZeroSync format")?;
@@ -199,15 +256,9 @@ fn verify_packet(wire: &[u8]) -> Result<(State, Receipt)> {
     )?;
     #[cfg(feature = "paid-checkpoints")]
     let journal = input.take(protocol::paid::PAID_LEN)?;
-    #[cfg(feature = "paid-checkpoints")]
-    crate::output::Address::from_bytes(&journal[JOURNAL_LEN..])?;
     #[cfg(not(feature = "paid-checkpoints"))]
     let journal = input.take(JOURNAL_LEN)?;
-    let (image, state) =
-        State::read(&journal[..JOURNAL_LEN]).map_err(|_| Error("invalid ZeroSync journal"))?;
-    require(image == Hash::from(IMAGE), "wrong ZeroSync guest")?;
-    require(state.network == genesis().network, "wrong ZeroSync genesis")?;
-    require(state.count != 0, "empty ZeroSync checkpoint")?;
+    let statement = Statement::read(journal)?;
     let seal = input.take(input.remaining())?;
     let inner: SuccinctReceipt<ReceiptClaim> = bincode::options()
         .with_limit(seal.len() as u64)
@@ -222,10 +273,22 @@ fn verify_packet(wire: &[u8]) -> Result<(State, Receipt)> {
     receipt
         .verify(IMAGE)
         .map_err(|_| Error("ZeroSync proof failed"))?;
-    Ok((state, receipt))
+    Ok((statement, receipt))
 }
 
 impl Node {
+    #[cfg(any(feature = "paid-checkpoints", feature = "zerosync-prover"))]
+    fn checkpoint_heights(&self, prior: Option<&Checkpoint>) -> Result<[u64; STRANDS]> {
+        let mut heights = self.history.heights();
+        if let Some(previous) = prior {
+            for (height, &old) in heights.iter_mut().zip(previous.heights()) {
+                *height = protocol::advance(old, *height)
+                    .ok_or(Error("invalid ZeroSync height transition"))?;
+            }
+        }
+        Ok(heights)
+    }
+
     /// One local, replaceable receipt. A matching prefix remains useful
     /// as the starting point for the next local proof while the node grows.
     pub fn zerosync(&self) -> Option<&Checkpoint> {
@@ -243,7 +306,7 @@ impl Node {
             ) {
                 // An unpaid receipt may outlive one of its native tips.
                 // Keep the settled watermark, but only offer usable successors.
-                if proof.follows(committed)
+                if proof.follows(committed.map(Checkpoint::statement))
                     && best.is_none_or(|old| proof.preferred_offer_to(old))
                     && proof.retained_by(self)
                     && self.checkpoint_terms(proof).is_ok()

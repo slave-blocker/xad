@@ -1,18 +1,21 @@
 //! Wallets initiate candidate discovery. A readiness proof circulates
 //! before any payment terms or masked submissions leave the owner.
 use super::*;
-use xad::wallet::{FerryFilter, READINESS_TTL_MS};
+use xad::wallet::READINESS_TTL_MS;
 
 struct Match {
     partition: Hash,
     directory: Hash,
     ids: [OutputId; BATCH_SIZE],
     primary: bool,
+    requested: bool,
 }
 
 impl Client {
     pub(super) fn withdraw(&self, network: &mut Network, strand: Strand, id: OutputId) {
-        network.withdraw_ferry(self.local, strand, id);
+        for &partition in self.notices.keys() {
+            network.withdraw_ferry(self.local, strand, partition, id);
+        }
     }
 
     fn matches(&self, view: &Ledger, id: OutputId) -> Result<Vec<Match>> {
@@ -24,18 +27,36 @@ impl Client {
             return Ok(matches);
         };
         for (partition, ids) in round.choices(id) {
-            if boarding::includes(ids, &self.required)
+            // Changing companions affects new notices and signatures only.
+            // A collector can still use a row already delivered to it.
+            let requested = boarding::includes(ids, &self.required);
+            if (requested || !self.sent.is_empty())
                 && let Some(directory) = view.ferry_directory(id, partition)?
+                && (requested || self.sent.contains_key(&directory))
             {
                 matches.push(Match {
                     partition,
                     directory,
                     ids: *ids,
                     primary: partition == round.id(),
+                    requested,
                 });
             }
         }
         Ok(matches)
+    }
+
+    pub(super) fn permits(
+        &self,
+        directory: Hash,
+        peer: Peer,
+        allowed: Option<&BTreeSet<Peer>>,
+    ) -> bool {
+        if let Some((holder, _)) = self.sent.get(&directory) {
+            return peer == *holder;
+        }
+        self.pinned.is_none_or(|pin| pin == peer)
+            && allowed.is_none_or(|peers| peers.contains(&peer))
     }
 
     fn announce(
@@ -49,59 +70,53 @@ impl Client {
         let (strand, id) = key;
         let now = network.elapsed_ms();
         let matches = self.matches(running(network, self.local, strand)?, id)?;
-        // A single proof is shared by all eligible collectors. Only a
-        // pinned client can opt in to sending advance payments.
-        let parts = matches
-            .iter()
-            .filter(|m| owner.is_some() && !self.sent.contains_key(&m.directory))
-            .map(|m| m.partition)
-            .collect::<Vec<_>>();
-        let mut reached = BTreeSet::new();
-        if let Some(wallet) = owner
-            && !parts.is_empty()
-        {
-            let view = running(network, self.local, strand)?;
-            let round = current_round(view)?;
-            let refresh = self.notice.as_ref().is_none_or(|old| {
-                old.tip() != view.tip()
-                    || now.saturating_sub(old.issued_ms()) >= READINESS_TTL_MS / 2
-                    || old.choice_count() as usize != parts.len()
-                    || parts.iter().any(|&p| !old.includes(round, p))
-            });
-            if refresh {
-                let signal = wallet.ferry_readiness_for(view, id, &parts, now)?;
-                self.withdraw(network, strand, id);
-                self.notice = Some(signal);
+        self.notices.retain(|&part, notice| {
+            let keep = owner.is_some()
+                && matches.iter().any(|m| {
+                    m.requested && m.partition == part && m.directory == notice.directory()
+                });
+            if !keep {
+                network.withdraw_ferry(self.local, strand, part, id);
             }
-            let signal = self.notice.as_ref().expect("signed readiness");
-            reached.extend(network.signal_ferry_where(self.local, signal, |peer| {
-                self.pinned.is_none_or(|pin| pin == peer)
-                    && allowed.is_none_or(|peers| peers.contains(&peer))
-            })?);
-        } else {
-            self.withdraw(network, strand, id);
-            self.notice = None;
-        }
+            keep
+        });
         for candidate in matches {
             let part = candidate.partition;
-            let mut saved = BTreeSet::new();
-            let collectors = if let Some(&(peer, _)) = self.sent.get(&candidate.directory) {
-                if running(network, peer, strand).is_ok_and(|view| {
+            let mut collectors = BTreeSet::new();
+            // The one collector already holding a signed contribution can
+            // still finish if this passenger closes the wallet.
+            let holder = self.sent.get(&candidate.directory).map(|(peer, _)| *peer);
+            if let Some(peer) = holder
+                && running(network, peer, strand).is_ok_and(|view| {
                     view.ferry_directory(id, part).ok().flatten() == Some(candidate.directory)
-                }) {
-                    saved.insert(peer);
+                })
+            {
+                collectors.insert(peer);
+            }
+            if let Some(wallet) = owner
+                && candidate.requested
+            {
+                let view = running(network, self.local, strand)?;
+                let refresh = self.notices.get(&part).is_none_or(|old| {
+                    old.tip() != view.tip()
+                        || now.saturating_sub(old.issued_ms()) >= READINESS_TTL_MS / 2
+                });
+                if refresh {
+                    let signal = wallet.ferry_readiness(view, id, part, now)?;
+                    self.notices.insert(part, signal);
                 }
-                &saved
-            } else {
-                &reached
-            };
+                let signal = &self.notices[&part];
+                collectors.extend(network.signal_ferry_where(self.local, signal, |peer| {
+                    self.permits(candidate.directory, peer, allowed)
+                })?);
+            }
             groups.add(
                 strand,
-                (part, candidate.directory),
+                part,
                 &candidate.ids,
                 candidate.primary,
-                !self.required.is_empty(),
-                collectors,
+                candidate.requested && !self.required.is_empty(),
+                &collectors,
             );
         }
         Ok(())
@@ -128,7 +143,7 @@ impl Console {
                 &mut groups,
             ) {
                 client.withdraw(&mut self.network, key.0, key.1);
-                client.notice = None;
+                client.notices.clear();
                 eprintln!("No readiness from {} ({error}).", client.name);
             }
         }
@@ -155,7 +170,9 @@ impl Console {
                     .filter(|&&seat| {
                         self.network
                             .ferry_signal(peer, chain.strand(), candidate.partition, seat)
-                            .is_some_and(|s| s.tip() == chain.tip())
+                            .is_some_and(|s| {
+                                s.tip() == chain.tip() && s.directory() == candidate.directory
+                            })
                     })
                     .count();
                 best = best.max(count);
@@ -176,7 +193,7 @@ impl Console {
                 .ferries
                 .signed
                 .get(&seat)
-                .is_some_and(|entry| entry.local == self.selected)
+                .is_some_and(|(local, _)| *local == self.selected)
         {
             return false;
         }
@@ -217,14 +234,7 @@ impl Console {
         true
     }
 
-    pub(super) fn show_readiness(
-        &self,
-        name: &str,
-        chain: &Ledger,
-        id: OutputId,
-        summary: bool,
-        directory: Option<Hash>,
-    ) -> Result<()> {
+    pub(super) fn show_readiness(&self, name: &str, chain: &Ledger, id: OutputId) -> Result<()> {
         let wallet = self.wallet(name)?;
         let strand = chain.strand();
         let last = chain.last_ferry_snapshot();
@@ -234,18 +244,6 @@ impl Console {
             block_number(last + 3),
             block_number(last)
         );
-        let releases = self.ferries.signed.get(&(strand, id)).filter(|s| {
-            s.local == self.selected && s.owner == name && s.anchor == chain.period_anchor()
-        });
-        if let Some(sent) = releases {
-            let count = sent.directories.len();
-            let unique = sent.directories.iter().collect::<BTreeSet<_>>().len();
-            println!(
-                "Session payment coverage {unique} distinct directories / {count} released signatures."
-            );
-        } else {
-            println!("No payment signatures released for this seat in this session.");
-        }
         if self.show_boarded(name, chain, id) {
             return Ok(());
         }
@@ -266,46 +264,20 @@ impl Console {
             .waiting
             .get(&(strand, id))
             .filter(|c| c.local == self.selected && c.name == name);
-        wallet.check_ferry(chain, id, RENEWAL_FEE)?;
-        let assigned = chain
-            .ferry_round()?
-            .map_or(0, |round| round.choices(id).count());
-        let pin = client.and_then(|c| c.pinned);
-        let required = client.map_or(&[][..], |c| c.required.as_slice());
-        let filter = FerryFilter {
-            pin,
-            companions: required,
-            directory,
-            passive: summary,
-        };
-        let candidates =
-            FerryCandidate::discover_for(&self.network, self.selected, strand, id, filter)?;
-        if directory.is_some() && candidates.is_empty() {
-            return Err(Error("directory is not a current eligible choice"));
-        }
-        let coverage = FerryCoverage::measure(&candidates);
-        if directory.is_none() {
-            println!(
-                "Assigned {assigned}   eligible {}   advertised {}   propagated {}   other 63 ready together {}   signalled by this seat {}   notice held by an advertiser for {} of {} advertised directories",
-                coverage.eligible,
-                coverage.advertised,
-                coverage.propagated,
-                coverage.ready,
-                coverage.signalled,
-                coverage.carried,
-                coverage.advertised
-            );
-        }
-        if summary {
-            for candidate in candidates.iter().filter(|c| c.advertisers() > 0) {
-                println!(
-                    "{}   {} advertisers   advertisers with this notice {:?}",
-                    mining::hex(&candidate.roster.directory()),
-                    candidate.advertisers(),
-                    candidate.carriers().collect::<Vec<_>>(),
-                );
+        let mut candidates = wallet.ferry_candidates(&self.network, self.selected, strand, id)?;
+        if let Some(c) = client {
+            if let Some(pin) = c.pinned {
+                candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.ready_at(pin)));
             }
-            return Ok(());
+            candidates.retain(|candidate| {
+                c.required.iter().all(|id| {
+                    candidate
+                        .roster
+                        .seats()
+                        .binary_search_by_key(id, FerrySeat::output)
+                        .is_ok()
+                })
+            });
         }
         if candidates.is_empty() {
             println!(
@@ -340,10 +312,8 @@ impl Console {
                 }
             }
             println!(
-                "Choice {}   {}   {} advertisers   ready {ready}/{BATCH_SIZE} at {collector}   {} distinct across {} reporting nodes   {record}",
+                "Choice {}   ready {ready}/{BATCH_SIZE} at {collector}   {} distinct across {} reporting nodes   {record}",
                 candidate.choice,
-                mining::hex(&candidate.roster.directory()),
-                candidate.advertisers(),
                 candidate.unique_ready(),
                 candidate.observers()
             );
@@ -365,16 +335,8 @@ impl Console {
     ) -> Result<()> {
         let mut count = 0;
         let round = current_round(chain)?;
-        for candidate in FerryCandidate::discover_for(
-            &self.network,
-            self.selected,
-            chain.strand(),
-            id,
-            FerryFilter {
-                companions: required,
-                ..Default::default()
-            },
-        )? {
+        for candidate in FerryCandidate::discover(&self.network, self.selected, chain.strand(), id)?
+        {
             let Some((_, ids)) = round.choices(id).find(|(p, _)| *p == candidate.partition) else {
                 continue;
             };
@@ -393,9 +355,8 @@ impl Console {
                 .best_receipts()
                 .map_or_else(|| "not requested".into(), |n| n.to_string());
             println!(
-                "Choice {}   {}   best ready {}/{BATCH_SIZE}   verified neighbor receipts {receipts}   {} reporting nodes   {pairs}",
+                "Choice {}   best ready {}/{BATCH_SIZE}   verified neighbor receipts {receipts}   {} reporting nodes   {pairs}",
                 candidate.choice,
-                mining::hex(&candidate.roster.directory()),
                 candidate.ready(),
                 candidate.observers()
             );

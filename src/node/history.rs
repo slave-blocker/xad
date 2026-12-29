@@ -290,7 +290,10 @@ impl History {
         require(self.ready(block.master()), "unknown ticket side reference")?;
         #[cfg(feature = "paid-checkpoints")]
         {
-            if let Some(proof) = self.ledger(strand).resolve_checkpoint(block.master())? {
+            if let Some(proof) = self
+                .ledger(strand)
+                .resolve_checkpoint(block.master(), block.checkpoint_statement())?
+            {
                 self.check_paid_master(block.master(), proof, false)?;
             }
         }
@@ -369,6 +372,12 @@ impl History {
         fork: &Fork,
         peer: Option<&Self>,
         mut fetch: impl FnMut(Strand, u64) -> Result<Block>,
+        #[cfg(feature = "paid-checkpoints")] mut fetch_receipt: impl FnMut(
+            &SignedMaster,
+            usize,
+        ) -> Result<
+            crate::block::Slave,
+        >,
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<Self> {
@@ -380,6 +389,9 @@ impl History {
             {
                 next.ledger_mut(s)
                     .begin_branch(fork.ancestors[i], fork.heights[i])?;
+                #[cfg(feature = "paid-checkpoints")]
+                next.ledger_mut(s)
+                    .recover_live_receipts(&mut fetch_receipt)?;
                 let kept = next.ledger(s).masters().len();
                 next.index.truncate(s, kept);
             }

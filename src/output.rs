@@ -1,18 +1,14 @@
 //! One-time destinations and encrypted Pedersen openings.
 //! Ordinary outputs have one recipient. A swap has a second delivery of the
 //! same opening to the original depositor for the timeout path.
-use crate::amount::DecimalScale;
+use crate::amount::{CAPACITY, DecimalScale};
 use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::{
     curve::{G, H, Point, Scalar, challenge, commitment, random, scalar},
     hash,
 };
 use crate::protocol::{MINER_SHARE, Strand, check_swap_window};
-use crate::transaction::fail_stop::funding::{
-    Binding,
-    compact::{Bounds, Credit},
-    serial,
-};
+use crate::transaction::fail_stop::funding::{Binding, compact::Credit, serial};
 use crate::{Error, Hash, Result, require};
 use bls12_381::{G1Projective as G1, Scalar as Fr};
 use chacha20poly1305::{
@@ -274,7 +270,7 @@ pub struct Output {
     lock: Option<Box<(Terms, Delivery)>>,
     pub(crate) invoice: Option<Hash>,
     pub(crate) binding: Option<Box<Binding>>,
-    pub(crate) bounds: Option<Bounds>,
+    pub(crate) first_split: bool,
     pub(crate) debit: Option<Box<G1>>,
 }
 
@@ -307,7 +303,8 @@ impl Encode for RingRecord {
         self.value.encode(out);
         self.destination.encode(out);
         if let Some(credit) = self.credit {
-            2u8.encode(out);
+            // Version 11 credits have a split marker and no amount interval.
+            3u8.encode(out);
             credit.encode(out);
         } else if let Some((terms, refund)) = self.lock {
             1u8.encode(out);
@@ -324,9 +321,9 @@ impl Decode for RingRecord {
         let value = Point::decode(input)?;
         let destination = Point::decode(input)?;
         let tag = u8::decode(input)?;
-        let credit = (tag == 2).then(|| Credit::decode(input)).transpose()?;
+        let credit = (tag == 3).then(|| Credit::decode(input)).transpose()?;
         let lock = match tag {
-            0 | 2 => None,
+            0 | 3 => None,
             1 => Some((Terms::decode(input)?, Point::decode(input)?)),
             _ => return Err(Error("invalid ring record")),
         };
@@ -387,8 +384,8 @@ impl Payment {
                 lock,
                 debit: None,
                 invoice: None,
-                bounds: None,
-                binding: Some(Box::new(Binding::opening(self.amount, mask))),
+                first_split: false,
+                binding: Some(Box::new(Binding::normalized(self.amount, mask))),
             },
             mask,
         ))
@@ -437,8 +434,8 @@ impl Payment {
                     *keys.offset,
                 ))),
                 invoice: None,
-                bounds: None,
-                binding: Some(Box::new(Binding::opening(self.amount, mask))),
+                first_split: false,
+                binding: Some(Box::new(Binding::normalized(self.amount, mask))),
             },
             mask,
         ))
@@ -458,6 +455,23 @@ fn reward_value(amount: u64) -> Point {
 }
 
 impl Output {
+    // Ferries keep the two positions of an ordinary split separate.
+    // Position is assigned after shuffling and is independent of ownership.
+    pub(crate) fn is_split(outputs: &[Self]) -> bool {
+        outputs.len() == 2 && outputs.iter().all(|o| o.lock.is_none())
+    }
+
+    pub(crate) fn check_split_markers(outputs: &[Self]) -> Result<()> {
+        let split = Self::is_split(outputs);
+        require(
+            outputs
+                .iter()
+                .enumerate()
+                .all(|(i, o)| o.first_split == (i == 0 && split)),
+            "wrong credit split marker",
+        )
+    }
+
     pub fn scale(&self) -> DecimalScale {
         self.scale
     }
@@ -516,15 +530,9 @@ impl Output {
         }
         match &self.binding {
             Some(binding) => {
-                let expected = if let Some(bounds) = self.bounds {
-                    if !bounds.contains(opening.amount) {
-                        return None;
-                    }
-                    Binding::normalized(opening.amount, opening.mask)
-                } else {
-                    Binding::opening(opening.amount, opening.mask)
-                };
-                if **binding != expected {
+                if opening.amount > CAPACITY
+                    || **binding != Binding::normalized(opening.amount, opening.mask)
+                {
                     return None;
                 }
             }
@@ -582,7 +590,7 @@ impl Output {
             recipient,
             lock: None,
             invoice: None,
-            bounds: None,
+            first_split: false,
             binding: None,
             debit: Some(Box::new(serial::destination(to.debit, offset))),
         })
@@ -593,6 +601,7 @@ impl Output {
             self.lock.is_none()
                 && self.invoice.is_none()
                 && self.binding.is_none()
+                && !self.first_split
                 && amount > 0
                 && self.value == reward_value(amount),
             "incorrect miner reward",
@@ -618,15 +627,22 @@ impl Output {
     }
 }
 
-// Tag 7 is reserved for public rewards. Their integer amount is
-// authenticated by the existing coinbase checks, so no extra pair is sent.
+// Keep the public coinbase encoding stable. Tags 8 through 13 belong
+// to retired payment formats. Only ordinary and invoice outputs can
+// carry the first-position bit used for ferry grouping.
+const REWARD: u8 = 7;
+const PAYMENT: u8 = 14;
+const INVOICE: u8 = 15;
+const LOCK: u8 = 16;
+const FIRST_SPLIT: u8 = 0x80;
+
 impl Encode for Output {
     fn encode(&self, out: &mut Vec<u8>) {
         self.value.encode(out);
         self.recipient.encode(out);
         self.scale.encode(out);
         if self.binding.is_none() {
-            7u8.encode(out);
+            REWARD.encode(out);
             self.debit.as_ref().expect("reward debit key").encode(out);
             return;
         }
@@ -636,32 +652,16 @@ impl Encode for Output {
 
 impl Output {
     fn write_details(&self, out: &mut Vec<u8>) {
-        if let Some(bounds) = self.bounds {
-            let tag = if self.invoice.is_some() {
-                12u8
-            } else if self.lock.is_some() {
-                13
-            } else {
-                11
-            };
-            tag.encode(out);
-            bounds.encode(out);
-            if let Some(nonce) = self.invoice {
-                nonce.encode(out);
-            }
-            if let Some(lock) = &self.lock {
-                lock.0.encode(out);
-                lock.1.encode(out);
-            }
-        } else if let Some(nonce) = self.invoice {
-            10u8.encode(out);
+        let marker = if self.first_split { FIRST_SPLIT } else { 0 };
+        if let Some(nonce) = self.invoice {
+            (INVOICE | marker).encode(out);
             nonce.encode(out);
         } else if let Some(lock) = &self.lock {
-            9u8.encode(out);
+            LOCK.encode(out);
             lock.0.encode(out);
             lock.1.encode(out);
         } else {
-            8u8.encode(out);
+            (PAYMENT | marker).encode(out);
         }
         self.binding.as_ref().expect("private payment").encode(out);
         if let Some(key) = &self.debit {
@@ -705,23 +705,27 @@ impl Output {
         recipient: Delivery,
         scale: DecimalScale,
     ) -> Result<Self> {
-        let tag = u8::decode(input)?;
-        require(matches!(tag, 7..=13), "unsupported output format")?;
+        let wire = u8::decode(input)?;
+        let first_split = wire & FIRST_SPLIT != 0;
+        let tag = wire & !FIRST_SPLIT;
         require(
-            !matches!(tag, 8 | 10..=12) || recipient.ciphertext[24..] == [0; 52],
+            matches!(tag, PAYMENT | INVOICE) || (!first_split && matches!(tag, REWARD | LOCK)),
+            "unsupported output format",
+        )?;
+        require(
+            !matches!(tag, PAYMENT | INVOICE) || recipient.ciphertext[24..] == [0; 52],
             "invalid payment padding",
         )?;
-        let bounds = (tag >= 11).then(|| Bounds::decode(input)).transpose()?;
-        let invoice = matches!(tag, 10 | 12).then(|| input.array()).transpose()?;
-        let lock = if matches!(tag, 9 | 13) {
+        let invoice = (tag == INVOICE).then(|| input.array()).transpose()?;
+        let lock = if tag == LOCK {
             Some(Box::new((Terms::decode(input)?, Delivery::decode(input)?)))
         } else {
             None
         };
-        let binding = (tag != 7)
+        let binding = (tag != REWARD)
             .then(|| Binding::decode(input).map(Box::new))
             .transpose()?;
-        let debit = (!matches!(tag, 9 | 13))
+        let debit = (tag != LOCK)
             .then(|| G1::decode(input).map(Box::new))
             .transpose()?;
         Ok(Self {
@@ -732,7 +736,7 @@ impl Output {
             lock,
             invoice,
             binding,
-            bounds,
+            first_split,
         })
     }
 }

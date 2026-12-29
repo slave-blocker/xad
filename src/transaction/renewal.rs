@@ -4,7 +4,7 @@
 //! Only a complete, registered batch can be included in a block.
 use super::work::FerryWork;
 use super::*;
-use crate::ledger::Ledger;
+use crate::ledger::{FerryCertificate, Ledger};
 use crate::output::Address;
 use crate::protocol::{FIRST_PAYMENT_INDEX, RETAIN};
 use bls12_381::Scalar as Fr;
@@ -66,7 +66,7 @@ impl Directory {
         )
     }
 
-    fn checked(view: &impl View, rings: Vec<References>) -> Result<Self> {
+    fn checked(view: &impl View, rings: Vec<References>, plan: Hash) -> Result<Self> {
         let at = view.next_height();
         let boundary = previous_period(at);
         require(
@@ -98,7 +98,7 @@ impl Directory {
             }
         }
         Ok(Self {
-            id: hash(b"renewal/paid-directory/v1", &[&statement]),
+            id: hash(b"renewal/certified-directory/v1", &[&plan, &statement]),
             rings,
             keys,
         })
@@ -107,15 +107,26 @@ impl Directory {
 
 // The collector orders all 64 independently stamped submissions.
 fn link(tip: Hash, row: Hash) -> Hash {
-    hash(b"renewal/link/v10", &[&tip, &row])
+    hash(b"renewal/link/v11", &[&tip, &row])
 }
 
-fn closing_statement(view: &impl View, directory: Hash, prefix: Hash) -> Result<Hash> {
+fn closing_statement(
+    view: &impl View,
+    directory: Hash,
+    prefix: Hash,
+    construction: FerryCertificate,
+) -> Result<Hash> {
     let difficulty = view.difficulty()?;
     require(difficulty > 0, "zero renewal difficulty")?;
     Ok(hash(
-        b"renewal/close/v2",
-        &[&directory, &prefix, &view.tip(), &difficulty.to_le_bytes()],
+        b"renewal/close/v3",
+        &[
+            &directory,
+            &prefix,
+            &construction.bytes(),
+            &view.tip(),
+            &difficulty.to_le_bytes(),
+        ],
     ))
 }
 
@@ -123,12 +134,14 @@ fn closing_statement(view: &impl View, directory: Hash, prefix: Hash) -> Result<
 pub struct RenewalSubmission {
     member: Transaction,
     share: Share,
+    construction: FerryCertificate,
 }
 
 impl Encode for RenewalSubmission {
     fn encode(&self, out: &mut Vec<u8>) {
         self.member.encode(out);
         self.share.encode(out);
+        self.construction.encode(out);
     }
 }
 
@@ -142,7 +155,12 @@ impl Decode for RenewalSubmission {
             share.commitment() == member.core.proofs[0].nonce,
             "wrong renewal contribution",
         )?;
-        Ok(Self { member, share })
+        let construction = FerryCertificate::decode(r)?;
+        Ok(Self {
+            member,
+            share,
+            construction,
+        })
     }
 }
 
@@ -155,8 +173,16 @@ impl RenewalSubmission {
         fee: u64,
         level: WorkLevel,
     ) -> Result<Self> {
-        chain.check_assignment(spend.id, roster)?;
-        Self::make(chain, &roster.checked(chain)?, spend, to, fee, level)
+        let construction = chain.check_assignment(spend.id, roster)?;
+        Self::make(
+            chain,
+            &roster.checked(chain)?,
+            spend,
+            to,
+            fee,
+            level,
+            construction,
+        )
     }
 
     fn make(
@@ -166,6 +192,7 @@ impl RenewalSubmission {
         to: Address,
         fee: u64,
         level: WorkLevel,
+        construction: FerryCertificate,
     ) -> Result<Self> {
         directory.check_registered(view)?;
         let slot = directory
@@ -196,7 +223,11 @@ impl RenewalSubmission {
             level,
             &mut OsRng,
         )?;
-        Ok(Self { member, share })
+        Ok(Self {
+            member,
+            share,
+            construction,
+        })
     }
 
     pub fn id(&self) -> Hash {
@@ -207,12 +238,23 @@ impl RenewalSubmission {
         self.member.member_directory().expect("checked member")
     }
 
+    pub fn ferry_certificate(&self) -> FerryCertificate {
+        self.construction
+    }
+
     pub fn strand(&self) -> Strand {
         self.member.strand()
     }
 }
 
 impl Transaction {
+    pub fn ferry_certificate(&self) -> Option<FerryCertificate> {
+        match &self.projection {
+            Projection::Batch(seal) => Some(seal.construction),
+            _ => None,
+        }
+    }
+
     pub fn renewal_commitment(&self) -> Option<Hash> {
         match &self.projection {
             Projection::Batch(seal) => Some(seal.tip),
@@ -258,6 +300,9 @@ impl Transaction {
 /// leaves the prior work and all counters intact.
 pub struct RenewalBatch {
     directory: Hash,
+    // The verified seed commits to the entire snapshot on this branch.
+    // Checking its ID on a new tip avoids rebuilding an older plan per row.
+    seed_id: Option<Hash>,
     closed: Option<Box<Seal>>,
     prefix: Hash,
     members: Vec<RenewalSubmission>,
@@ -269,6 +314,7 @@ impl RenewalBatch {
     pub fn new(directory: Hash) -> Self {
         Self {
             directory,
+            seed_id: None,
             closed: None,
             prefix: directory,
             members: Vec::new(),
@@ -282,13 +328,33 @@ impl RenewalBatch {
     }
 
     pub fn append(&mut self, chain: &Ledger, submission: RenewalSubmission) -> Result<()> {
-        self.push(chain, submission)
+        let seed = chain
+            .block_id(submission.construction.seed_height)
+            .ok_or(Error("missing ferry seed"))?;
+        if let Some(expected) = self.seed_id {
+            require(seed == expected, "replaced ferry seed")?;
+        } else {
+            chain.check_construction(
+                submission.construction,
+                submission.member.core.inputs[0].ids[0],
+                self.directory,
+            )?;
+        }
+        self.push(chain, submission)?;
+        self.seed_id = Some(seed);
+        Ok(())
     }
 
     fn push(&mut self, view: &impl View, submission: RenewalSubmission) -> Result<()> {
         require(
             self.count() < BATCH_SIZE && submission.directory() == self.directory,
             "wrong or completed directory",
+        )?;
+        require(
+            self.members
+                .first()
+                .is_none_or(|row| row.construction == submission.construction),
+            "mixed ferry certificates",
         )?;
         submission.member.check_sender_work()?;
         let tx = &submission.member;
@@ -316,12 +382,18 @@ impl RenewalBatch {
         self.expire(view.tip());
         require(self.closed.is_none(), "batch already closed")?;
         require(self.count() == BATCH_SIZE, "need 64 renewal submissions")?;
-        let directory = Directory::checked(view, self.counts.keys().copied().collect())?;
+        let construction = self.members[0].construction;
+        let directory = Directory::checked(
+            view,
+            self.counts.keys().copied().collect(),
+            construction.plan,
+        )?;
         require(
             directory.id == self.directory,
             "different renewal directory",
         )?;
         directory.check_registered(view)?;
+        view.check_construction(construction, directory.rings[0][0], directory.id)?;
         // A reorganization can remove a registration or invalidate an input.
         let mut effects = Effects::default();
         for row in &self.members {
@@ -339,13 +411,14 @@ impl RenewalBatch {
         compact::check_aggregate(&core.outputs, core.fee, moved, total.audit)?;
         let proof = Proof::prove_debit(&core.projection_message(moved), total.ordinary, &mut OsRng);
         core.verify_debit(moved, proof)?;
-        let statement = closing_statement(view, self.directory, self.prefix)?;
+        let statement = closing_statement(view, self.directory, self.prefix, construction)?;
         let (closing_nonce, tip) = FerryWork::Close.solve(&statement)?;
         self.closed = Some(Box::new(Seal {
             moved,
             proof,
             audit: total.audit,
             parent: view.tip(),
+            construction,
             fees,
             stamps: std::array::from_fn(|i| self.members[i].member.core.stamp),
             closing_nonce,
@@ -371,7 +444,8 @@ impl RenewalBatch {
                 .flatten()
                 .all(|&id| chain.ferry_registered(id))
             && self.members.first().is_none_or(|row| {
-                row.member.period_anchor() == chain.period_anchor()
+                chain.block_id(row.construction.seed_height) == self.seed_id
+                    && row.member.period_anchor() == chain.period_anchor()
                     && row.member.scale() == chain.next_scale()
                     && row.member.strand() == chain.strand()
             })
@@ -461,6 +535,7 @@ pub(super) struct Seal {
     proof: Proof,
     audit: Fr,
     pub(super) parent: Hash,
+    construction: FerryCertificate,
     fees: [u64; BATCH_SIZE],
     stamps: [Stamp; BATCH_SIZE],
     closing_nonce: u32,
@@ -473,6 +548,7 @@ impl Encode for Seal {
         self.proof.encode(out);
         self.audit.encode(out);
         self.parent.encode(out);
+        self.construction.encode(out);
         for fee in self.fees {
             crate::codec::write_varint(fee, out);
         }
@@ -490,6 +566,7 @@ impl Decode for Seal {
         let proof = Proof::decode(r)?;
         let audit = Fr::decode(r)?;
         let parent = r.array()?;
+        let construction = FerryCertificate::decode(r)?;
         let mut fees = [0; BATCH_SIZE];
         for fee in &mut fees {
             *fee = crate::codec::read_varint(r)?;
@@ -505,6 +582,7 @@ impl Decode for Seal {
             proof,
             audit,
             parent,
+            construction,
             fees,
             stamps,
             closing_nonce,
@@ -542,7 +620,8 @@ impl Seal {
             counts.values().all(|&n| n == RING_SIZE),
             "incomplete renewal ring",
         )?;
-        let directory = Directory::checked(view, counts.into_keys().collect())?;
+        let directory =
+            Directory::checked(view, counts.into_keys().collect(), self.construction.plan)?;
         // Reject even a bad final stamp or link before checking the
         // aggregate opening and the 64 individual payment proofs.
         let mut members = Vec::with_capacity(BATCH_SIZE);
@@ -554,9 +633,12 @@ impl Seal {
             tip = link(tip, member.id());
             members.push(member);
         }
-        let statement = closing_statement(view, directory.id, tip)?;
+        let statement = closing_statement(view, directory.id, tip, self.construction)?;
         let tip = FerryWork::Close.check(&statement, self.closing_nonce)?;
         require(tip == self.tip, "invalid renewal work chain")?;
+        // Check the cheap proof of work before reconstructing a potentially
+        // historical snapshot. A valid nonce alone cannot choose the list.
+        view.check_construction(self.construction, directory.rings[0][0], directory.id)?;
         tx.core.verify_debit(self.moved, self.proof)?;
         compact::check_aggregate(tx.outputs(), tx.fee(), self.moved, self.audit)?;
         for member in members {

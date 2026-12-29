@@ -34,7 +34,6 @@ struct Candidate {
     key: G1,
     amount: Binding,
     old: bool,
-    normalized: bool,
 }
 
 pub(super) struct RingLink<'a> {
@@ -56,7 +55,6 @@ impl<'a> RingLink<'a> {
                     key: c.key,
                     amount: c.amount,
                     old: false,
-                    normalized: true,
                 })
                 .collect(),
             serial,
@@ -82,7 +80,6 @@ impl<'a> RingLink<'a> {
                 key,
                 amount: Binding::source(chain, id)?,
                 old: previous_period(id.height) != context.boundary,
-                normalized: chain.output(id).is_some_and(|o| o.bounds.is_some()),
             });
         }
         Ok(Self {
@@ -147,10 +144,9 @@ impl<'a> RingLink<'a> {
         out: &mut Vec<u8>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<()> {
-        let mut source = Zeroizing::new(mask_of(opening.mask));
-        if self.sources[slot].normalized {
-            source[0] = source[1];
-        }
+        // All v11 payment bindings use one common mask. A public reward
+        // has a zero opening mask and therefore zero in both coordinates.
+        let source = Zeroizing::new([compact_credit::audit_mask(opening.mask); 2]);
         let delta: Zeroizing<Mask> =
             Zeroizing::new(std::array::from_fn(|i| masks.original[i] - source[i]));
         match self.debit.prior {
@@ -207,14 +203,12 @@ mod tests {
                 key: G1::generator() * nonzero(&mut OsRng),
                 amount: Binding::public(i as u64),
                 old: false,
-                normalized: true,
             })
             .collect::<Vec<_>>();
         sources[slot] = Candidate {
             key: G1::generator() * opening.debit,
-            amount: Binding::opening(opening.amount, opening.mask),
+            amount: Binding::normalized(opening.amount, opening.mask),
             old: true,
-            normalized: false,
         };
         let serial = Serial::new(opening.debit).unwrap();
         let mut ring = RingLink {
@@ -236,9 +230,9 @@ mod tests {
         ring.sources[slot].old = false;
         assert!(verify(&ring).is_err());
         ring.sources[slot].old = true;
-        ring.sources[slot].amount = Binding::opening(44, opening.mask);
+        ring.sources[slot].amount = Binding::normalized(44, opening.mask);
         assert!(verify(&ring).is_err());
-        ring.sources[slot].amount = Binding::opening(45, opening.mask);
+        ring.sources[slot].amount = Binding::normalized(45, opening.mask);
         ring.sources[slot].key = ring.sources[0].key;
         assert!(verify(&ring).is_err());
         assert!(

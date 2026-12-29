@@ -108,6 +108,8 @@ impl Slave {
             height,
             coinbase: Some(coinbase),
             transactions: Vec::new(),
+            #[cfg(feature = "paid-checkpoints")]
+            evidence: None,
         })
     }
 
@@ -187,7 +189,7 @@ impl Coinbase {
     fn prover_output(
         &self,
         ticket: &crate::ticket::Ticket,
-        proof: &crate::zerosync::Checkpoint,
+        proof: &crate::zerosync::Statement,
         scale: DecimalScale,
         amount: u64,
     ) -> Result<Output> {
@@ -231,7 +233,7 @@ impl Slave {
     pub(crate) fn check_prover(
         &self,
         ticket: &crate::ticket::Ticket,
-        proof: &crate::zerosync::Checkpoint,
+        proof: &crate::zerosync::Statement,
         scale: DecimalScale,
         amount: u64,
     ) -> Result<()> {
@@ -252,15 +254,18 @@ impl Slave {
 #[cfg(all(test, feature = "paid-checkpoints"))]
 #[test]
 fn paid_prover_output_cannot_be_redirected_to_the_miner() -> Result<()> {
-    let block = super::Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
+    use crate::zerosync::{Checkpoint, MIN_CHECKPOINT_MASTERS, fixture};
+    let block = fixture::first()?;
     let mut ticket = block.master().paid_ticket().clone();
-    let proof =
-        crate::zerosync::Checkpoint::verify(include_bytes!("../../tests/paid/next.packet"))?;
+    let proof = Checkpoint::verify(fixture::NEXT)?;
     ticket.checkpoint = proof.id();
     // Isolate coinbase construction from proof validation. The synthetic
     // large ticket exercises the first post-cut payment in one output.
     let cut = crate::protocol::HISTORY_LIMIT;
-    for (height, covered) in [(1, 1), (cut + 1, cut * crate::protocol::STRANDS as u64)] {
+    for (height, covered) in [
+        (1, MIN_CHECKPOINT_MASTERS),
+        (cut + 1, cut * crate::protocol::STRANDS as u64),
+    ] {
         ticket.covered = covered;
         let scale = DecimalScale::at_height(height);
         let mut slave = Slave::rewards(

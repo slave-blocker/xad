@@ -1,7 +1,7 @@
 # Sender work and block expansion
 
-A payment inside the baseline needs no transaction PoW. This includes
-renewals. To qualify for expansion, its sender solves a work stamp
+A payment inside the baseline needs no expansion stamp. Ferry seat
+and closing work still apply. To qualify for expansion, a sender solves a work stamp
 before signing. The fee and stamp are part of the CLSAG message. Changing
 either requires a fresh signature. The recipient can be offline. A valid
 stamp proves a qualifying result was signed, without identifying which
@@ -9,17 +9,20 @@ computer performed the search.
 
 The sender bids a total fee in atoms. The wallet defaults to the consensus
 minimum of one atom (0.0001 XAD) per ordinary payment or registered seat.
-Swap funding, claims and refunds each carry a bid. A [renewal batch](RENEWALS.md)
+Swap funding, claims and refunds each carry a bid. A public renewal
+costs at least two atoms. A [renewal batch](RENEWALS.md)
 combines 64 signed bids of at least two atoms each, for a minimum of
 128 atoms. The [local relay minimum](../node/RELAY.md) can be higher. All
 bids are public, so an unusual fee can make a payment easier to recognize.
-The miner receives the scheduled subsidy plus the verified fees. Expansion
+The miner receives the scheduled subsidy plus verified fees less the
+one-atom burn per registered seat. Expansion
 does not reduce the subsidy or change the RandomX ticket.
 
 ## Local selection
 
 When building a block, the node orders public candidates by descending
-fee per byte of the complete serialized transaction. For a batch, it uses
+miner fee per byte of the complete serialized transaction. Registration
+with k seats and bid B pays the miner B − k. For a batch, the node uses
 the sum of member fees divided by the encoded batch size. To compare A
 and B, it compares `fee_A × bytes_B` and `fee_B × bytes_A` as 128-bit
 integers. For instance, 8 atoms for 8,000 bytes wins against 10 atoms for
@@ -70,6 +73,10 @@ can take one try. No level guarantees inclusion.
 
 ### Ferry work
 
+A [public solo renewal](RENEWALS.md#public-solo-renewal) uses ordinary
+sender work. Level zero requires none. Higher levels cover the signed
+amount disclosure as part of the payment statement.
+
 At level 0 the [ferry](RENEWALS.md#temporary-ferries) requires work at
 registration and closing. Only the optional payment work counts toward
 expansion.
@@ -80,9 +87,9 @@ expansion.
 | Collector proposing a roster | 12 | Current tip, partition, roster and collector key. Checked off-chain. |
 | Neighbor acknowledging delivery | 12 | Both session keys and the exact signed proposal. Checked off-chain. |
 | Sender choosing level 1–10 | 12 + level | The payment, fee and projection, including any registrations or signed renewal share digest and directory. |
-| Mining node closing the ferry | 23 | All 64 signed payment IDs in order, the directory, parent and next RandomX difficulty. |
+| Collector closing the ferry | 23 | All 64 signed payment IDs in order, the directory, construction certificate, parent and next RandomX difficulty. |
 
-The mining node searches once per closed batch on that parent, before
+The collector searches once per closed batch on that parent, before
 ticket mining. The fixed target costs 8,388,608 expected hashes. The
 [closing proof](RENEWALS.md#closing-a-batch) grants no expansion, extra
 fees or strand work. Nodes check it even when the batch fits the baseline.
@@ -125,7 +132,21 @@ Mixed blocks and larger blocks use the normal inequalities, with the
 lowest signed member level applied to the entire batch. The 64 KiB slave
 packing rule and its single oversized transaction exception still apply.
 
-## Version 10 wire format
+## Version 11 wire format
+
+Ordinary outputs carry the amount commitment, encrypted delivery, independent
+binding and debit key. The verifier derives the range from the protocol's
+strand capacity. Every ordinary credit proves that its amount minus one is
+between zero and `CAPACITY - 1`, inclusive. The proof is mandatory for
+single-output payments as well as splits. A renewal that converts units
+also proves the remainder against the public conversion divisor.
+
+Output tag 7 remains the public reward. Tags 14, 15 and 16 identify address,
+invoice and swap-lock outputs respectively. On address and invoice tags,
+bit 7 marks the first shuffled position of a two-output payment with no
+lock. This keeps both sides of a split in separate ferry categories. Tags
+8 through 13 are retired. Boundary ring records use credit tag 3 and
+store the marker as a canonical 0 or 1 after the debit key and binding.
 
 The low 32 bits of the period word carry the boundary. Its upper 32 bits
 carry the stamp. The stamp is `(level << 28) | nonce`. Levels 11 through
@@ -133,15 +154,16 @@ carry the stamp. The stamp is `(level << 28) | nonce`. Levels 11 through
 including for renewal members. At higher levels the wallet tries counters
 from 0 through 2²⁸ − 1 and reports failure on exhaustion. This adds zero
 bytes to a current-period payment. A combined renewal has a zero header
-stamp. Its seal carries
-64 public fees encoded as canonical unsigned LEB128, then 64 stamps, both
+stamp. Its seal carries a [57-byte certificate](RENEWALS.md#how-wallets-agree-on-a-group)
+immediately after the parent, followed by 64 public fees encoded as
+canonical unsigned LEB128, then 64 stamps, both
 in member order, followed by a little-endian u32 closing nonce and a
 32-byte commitment. Verification checks the sum against the header fee and
 reconstructs every signed member with its own fee and stamp. Bids from
 2 through 127 atoms occupy one byte each, adding 64 bytes to a batch
 if every bid is in that range. The collector hashes all 64 signed
 IDs in order starting at the directory digest. The [closing proof](RENEWALS.md#closing-a-batch)
-covers this chain, the directory, parent and next difficulty. The ticket
+covers this chain, the directory, certificate, parent and next difficulty. The ticket
 commits to the result. A new parent requires new closing work.
 
 Use [XAD's hash function](../crypto/mod.rs), which takes 32 output bytes
@@ -150,8 +172,8 @@ each prefixed by its own little-endian 64-bit byte length.
 
 ```text
 statement = encode(core with zero stamp) || encode(projection)
-seed      = hash("sender/statement/v10", statement)
-digest    = hash("sender/work/v10", seed, little_endian_u32(stamp))
+seed      = hash("sender/statement/v11", statement)
+digest    = hash("sender/work/v11", seed, little_endian_u32(stamp))
 ```
 
 All nonzero payment levels require at least
@@ -163,8 +185,8 @@ bound by its digest. The CLSAG message uses the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
 Ordinary payments retain tag 0. Independent members use tag 4.
-Paid registrations and completed ferries use tags 6 and 7 respectively.
-Tags 1–3 and 5 are rejected. Start
+Paid registrations and certified ferries use tags 6 and 8 respectively.
+Tags 1–3, 5 and 7 are rejected. Start
 with a fresh development chain. Locally pruned records rely on pins
 created after full validation. Only full bodies permit independent
 verification. This mechanism prices block admission in expected work.

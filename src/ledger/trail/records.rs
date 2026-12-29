@@ -5,7 +5,8 @@ use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
 use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, coinbase_outputs, reward_share};
 use crate::transaction::{
-    BATCH_SIZE, MIN_BATCH_FEE, PAYMENT_LIMIT, Transaction, check_fee_bounds, check_payment_fee,
+    BATCH_SIZE, MIN_BATCH_FEE, PAYMENT_LIMIT, RENEWAL_FEE, Transaction, check_fee_bounds,
+    check_payment_fee,
 };
 use crate::{Error, RING_SIZE, Result, require};
 use std::sync::Arc;
@@ -21,6 +22,10 @@ pub(in crate::ledger) struct Transfer {
 impl Transfer {
     pub(in crate::ledger) fn output_count(&self) -> usize {
         usize::from(self.outputs)
+    }
+
+    pub(in crate::ledger) fn solo_ring(&self) -> Option<&[OutputId]> {
+        (self.moved > 0 && self.rows.len() == 1).then(|| self.rows[0].as_slice())
     }
 
     pub(in crate::ledger) fn project(tx: &Transaction) -> Self {
@@ -56,6 +61,11 @@ impl Decode for Transfer {
         require(
             match (moved, usize::from(count), usize::from(outputs)) {
                 (0, 1..=PAYMENT_LIMIT, 1..=PAYMENT_LIMIT) => check_payment_fee(fee, 1).is_ok(),
+                (1.., 1, 1) => {
+                    check_fee_bounds(fee, RENEWAL_FEE).is_ok()
+                        && moved > fee
+                        && moved <= crate::amount::CAPACITY
+                }
                 (1.., BATCH_SIZE, BATCH_SIZE) => {
                     check_fee_bounds(fee, MIN_BATCH_FEE).is_ok() && moved > fee
                 }
@@ -67,7 +77,8 @@ impl Decode for Transfer {
         for _ in 0..count {
             let ids: Vec<OutputId> = input.list(RING_SIZE)?;
             require(
-                matches!(ids.len(), 1 | RING_SIZE) && ids.windows(2).all(|p| p[0] < p[1]),
+                (ids.len() == RING_SIZE || (moved == 0 && ids.len() == 1))
+                    && ids.windows(2).all(|p| p[0] < p[1]),
                 "invalid payment trail references",
             )?;
             rows.push(ids);
@@ -166,7 +177,7 @@ impl Frame {
                 .checked_add(tx.outputs().len() as u32)
                 .ok_or(Error("payment slot overflow"))?;
             reward = reward
-                .checked_add(tx.fee())
+                .checked_add(tx.miner_fee())
                 .ok_or(Error("miner fee overflow"))?;
             groups.push(Group {
                 end,
@@ -239,6 +250,8 @@ impl Frame {
         let mut fees = 0u64;
         let mut migrated = 0u64;
         let mut count = 0usize;
+        let mut solos = 0;
+        let mut batches = 0;
         for ordinal in 0..self.groups.len() {
             let tx = self.payment(ordinal);
             fees = fees
@@ -248,6 +261,13 @@ impl Frame {
                 .checked_add(tx.moved())
                 .ok_or(Error("migration overflow"))?;
             count += tx.count();
+            if tx.moved() > 0 {
+                if tx.count() == 1 {
+                    solos += 1;
+                } else {
+                    batches += 1;
+                }
+            }
         }
         let boundary = crate::protocol::previous_period(self.height);
         let previous = master
@@ -256,7 +276,9 @@ impl Frame {
             .find(|&(source, _)| source == boundary)
             .map_or(0, |(_, amount)| amount);
         require(
-            previous == migrated,
+            previous == migrated
+                && solos == master.public_renewals()
+                && batches == master.renewal_batches(),
             "payment trail differs from master migration",
         )?;
         require(
@@ -265,7 +287,8 @@ impl Frame {
         )?;
         master.check_output_count(self.payment_outputs() as usize)?;
         require(
-            crate::protocol::subsidy(self.height).checked_add(fees) == Some(self.reward),
+            crate::protocol::subsidy(self.height).checked_add(master.pool().miner_fees())
+                == Some(self.reward),
             "payment trail differs from miner allocation",
         )?;
         master.pool().check_balance(self.height, fees)

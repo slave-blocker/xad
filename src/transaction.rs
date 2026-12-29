@@ -20,6 +20,10 @@ use zeroize::Zeroizing;
 
 /// Default and minimum fee in atoms per ordinary payment or registered seat.
 pub const PAYMENT_FEE: u64 = 1;
+/// This part of each seat's existing registration fee permanently leaves
+/// the current pool, including when the payer mines the registration.
+pub const REGISTRATION_BURN: u64 = 1;
+const _: () = assert!(REGISTRATION_BURN <= PAYMENT_FEE);
 /// Default and minimum fee in atoms per signed renewal, paid on settlement.
 pub const RENEWAL_FEE: u64 = 2;
 pub const MIN_BATCH_FEE: u64 = BATCH_SIZE as u64 * RENEWAL_FEE;
@@ -51,7 +55,7 @@ pub(crate) use work::{FerryWork, MAX_LEVEL};
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 
 pub(crate) fn check_payment_fee(fee: u64, signed: usize) -> Result<()> {
     check_fee_bounds(fee, PAYMENT_FEE * signed as u64)
@@ -79,7 +83,7 @@ impl Projection {
     ) -> Result<()> {
         let policy = match self {
             Self::Current | Self::Registration(_) => RingPolicy::Payment,
-            Self::Member(_) | Self::Batch(_) => RingPolicy::Renewal,
+            Self::Member(_) | Self::Batch(_) | Self::Solo(_) => RingPolicy::Renewal,
         };
         crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages(), policy)
     }
@@ -87,6 +91,12 @@ impl Projection {
 
 pub(crate) trait View {
     fn ferry_state(&self, id: OutputId) -> Option<FerryState>;
+    fn check_construction(
+        &self,
+        proof: crate::ledger::FerryCertificate,
+        seat: OutputId,
+        directory: Hash,
+    ) -> Result<()>;
     fn strand(&self) -> Strand;
     fn next_height(&self) -> u64;
     fn spend_ages(&self) -> crate::protocol::SpendAges {
@@ -463,10 +473,7 @@ impl Transaction {
             }
         }
         for output in &self.core.outputs {
-            require(
-                output.binding.is_some() && output.bounds.is_some(),
-                "missing checked amount binding",
-            )?;
+            require(output.binding.is_some(), "missing checked amount binding")?;
             changes.add_output(view, output)?;
         }
         Ok(changes)
@@ -474,18 +481,16 @@ impl Transaction {
 
     pub(crate) fn verify(&self, view: &impl View) -> Result<Effects> {
         let effects = self.effects(view)?;
-        if let Projection::Batch(seal) = &self.projection {
-            seal.verify(self, view)?;
-        } else {
-            require(
-                matches!(
-                    self.projection,
-                    Projection::Current | Projection::Registration(_)
-                ),
-                "incomplete renewal",
-            )?;
-            self.check_sender_work()?;
-            self.verify_payment(view)?;
+        match &self.projection {
+            Projection::Batch(seal) => seal.verify(self, view)?,
+            Projection::Member(_) => return Err(Error("incomplete renewal")),
+            Projection::Current | Projection::Registration(_) | Projection::Solo(_) => {
+                self.check_sender_work()?;
+                if let Projection::Solo(solo) = &self.projection {
+                    solo.verify(&self.core)?;
+                }
+                self.verify_payment(view)?;
+            }
         }
         Ok(effects)
     }
@@ -674,7 +679,7 @@ pub(crate) fn build_payment(
         spends
             .iter()
             .all(|s| previous_period(s.id.height) == boundary),
-        "older inputs require a renewal batch",
+        "older inputs require a renewal",
     )?;
     let mut total_in = 0u128;
     for spend in spends {
@@ -717,10 +722,47 @@ pub(crate) fn build_payment(
     )
 }
 
+/// Spend one old receipt directly. The remaining ring members are passive
+/// decoys, with no registration or cooperation required from their owners.
+pub(crate) fn renew_public(
+    view: &impl View,
+    spend: Spend,
+    ring: References,
+    recipient: crate::output::Address,
+    fee: u64,
+    level: WorkLevel,
+    rng: &mut impl CryptoRngCore,
+) -> Result<Transaction> {
+    check_fee_bounds(fee, RENEWAL_FEE)?;
+    let moved = spend.units(view.next_scale())?;
+    require(moved > fee, "renewal does not cover fee")?;
+    require(
+        matches!(spend.action, Action::Ordinary),
+        "invalid renewal input",
+    )?;
+    let amount = moved - fee;
+    let (output, mask) =
+        Payment::ordinary(recipient, amount).seal(view.strand(), view.next_scale(), rng)?;
+    let mut nonce = [0; 32];
+    rng.fill_bytes(&mut nonce);
+    finish(
+        view,
+        &[spend],
+        &[ring],
+        vec![output],
+        Zeroizing::new(vec![(amount, mask)]),
+        Mode::Solo { nonce, moved },
+        fee,
+        level,
+        rng,
+    )
+}
+
 enum Mode {
     Payment(Hash),
     Registration(Hash, Vec<FerryReservation>),
     Member { directory: Hash, commitment: Hash },
+    Solo { nonce: Hash, moved: u64 },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,21 +777,17 @@ fn finish(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    let (nonce, projection) = match mode {
-        Mode::Payment(nonce) => (nonce, Projection::Current),
-        Mode::Registration(nonce, seats) => (nonce, Projection::Registration(seats)),
-        Mode::Member {
-            directory,
-            commitment,
-        } => (commitment, Projection::Member(directory)),
+    let (nonce, policy) = match &mode {
+        Mode::Payment(nonce) | Mode::Registration(nonce, _) => (*nonce, RingPolicy::Payment),
+        Mode::Member { commitment, .. } => (*commitment, RingPolicy::Renewal),
+        Mode::Solo { nonce, .. } => (*nonce, RingPolicy::Renewal),
     };
-    projection.check_fee(fee)?;
     require(spends.len() == rings.len(), "wrong ring count")?;
-    projection.check_rings(view, rings)?;
+    crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages(), policy)?;
     let scale = view.next_scale();
     let funding = if spends.iter().any(|s| s.action.lock().is_some()) {
         require(spends.len() == 1, "single swap settlement required")?;
-        compact::settle_swap(&spends[0], &mut outputs, &openings, rng)?
+        compact::settle_swap(&spends[0], &outputs, &openings, rng)?
     } else {
         compact::prove(view, spends, rings, &mut outputs, &openings, fee, rng)?
     };
@@ -789,6 +827,13 @@ fn finish(
             funding,
         }],
     };
+    let projection = match mode {
+        Mode::Payment(_) => Projection::Current,
+        Mode::Registration(_, seats) => Projection::Registration(seats),
+        Mode::Member { directory, .. } => Projection::Member(directory),
+        Mode::Solo { moved, .. } => Projection::solo(&core, moved, openings[0].1, rng),
+    };
+    projection.check_fee(fee)?;
     core.stamp = Stamp::solve(&core, &projection, level)?;
     let mut tx = Transaction {
         core,

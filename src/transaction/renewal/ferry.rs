@@ -117,7 +117,11 @@ impl FerryRoster {
         Self::assemble_with(chain, seats, Self::round_id(chain)?)
     }
 
-    fn assemble_with(view: &impl View, mut seats: Vec<FerrySeat>, round: Hash) -> Result<Self> {
+    pub(crate) fn assemble_with(
+        view: &impl View,
+        mut seats: Vec<FerrySeat>,
+        round: Hash,
+    ) -> Result<Self> {
         require(seats.len() == BATCH_SIZE, "expected 64 ferry seats")?;
         seats.sort_unstable_by_key(FerrySeat::output);
         let directory = Self::derive(view, &seats, round)?.id;
@@ -165,7 +169,7 @@ impl FerryRoster {
             rings.push(ring);
         }
         rings.sort_unstable();
-        let directory = Directory::checked(view, rings)?;
+        let directory = Directory::checked(view, rings, round)?;
         directory.check_registered(view)?;
         Ok(directory)
     }

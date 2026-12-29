@@ -7,8 +7,9 @@ An estimate does not reserve space, contact peers or change a signed bid.
 
 | Example on an empty strand | Relay minimum | Minimum signed total |
 |---|---:|---:|
-| `relay 2 15000` | 1 atom | 1 atom for a payment |
+| `relay 2 15000` | 1 atom | 1 atom for an ordinary payment or 2 for a public renewal |
 | `relay 2 16385` | 2 atoms | 2 atoms for a payment |
+| `relay 2 20185` | 2 atoms | 2 atoms for the [v11 2 → 2 sample](../../BENCHMARKS.md#wallet-to-block) |
 | `relay 2 409804 2` | 26 atoms | 128 atoms for a 64-member renewal batch |
 
 One atom is 0.0001 XAD. The relay floor is one atom for every started
@@ -17,6 +18,11 @@ full encoded length, the sum of its signed bids and the **lowest** member
 work level. Each member still pays at least two atoms. The estimate checks
 size and price only. The node checks the actual payment type, weight,
 signed work, proofs and spend conflicts before admission.
+
+Relay compares the full signed fee, including the one atom burned per
+registered seat. The [block builder](templates.rs) ranks by the part
+payable to the miner. A minimum-bid registration can enter an empty
+block even though its miner fee is zero.
 
 ## Space on each strand
 

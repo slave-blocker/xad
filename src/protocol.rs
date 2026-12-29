@@ -151,6 +151,16 @@ pub const MAX_PROVER_REWARD: u64 = if cfg!(feature = "paid-checkpoints") {
     0
 };
 
+/// One atom per master gives ticket coverage and public issuance the same
+/// range. Zero represents an omitted, unpaid or already settled claim.
+pub(crate) fn valid_checkpoint_amount(amount: u64) -> bool {
+    #[cfg(feature = "paid-checkpoints")]
+    if amount != 0 {
+        return (crate::zerosync::MIN_CHECKPOINT_MASTERS..=MAX_PROVER_REWARD).contains(&amount);
+    }
+    amount == 0
+}
+
 pub const PROVER_INDEX: u32 = MIN_BLOCK_OUTPUTS as u32;
 // Before the first subsidy matures, the coinbase supplies all outputs.
 pub const BOOTSTRAP_HEIGHTS: u64 = REWARD_AGE;
@@ -310,7 +320,7 @@ pub fn expiry(height: u64) -> Result<u64> {
 }
 
 /// A conditional output must settle in its funding period. It cannot
-/// enter a renewal batch, even though its record survives the rollover.
+/// renew, even though its record survives the rollover.
 pub(crate) fn check_swap_window(funded_at: u64, refund_at: u64) -> Result<()> {
     require(
         funded_at > 0
@@ -384,7 +394,7 @@ pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
 }
 
 /// Ordinary payments and registration funding follow the monthly rule.
-/// A renewal ring comes from the registered outputs of the older period.
+/// Renewal rings use the older period. Only ferry participants register.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RingPolicy {
     Payment,

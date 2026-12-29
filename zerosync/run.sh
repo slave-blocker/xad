@@ -99,7 +99,10 @@ case "$command" in
     demo|v2-demo) exec cargo run "${release[@]}" --example zerosync ;;
     timings|v2-timings) exec cargo run "${release[@]}" --features zerosync-prover --example zerosync -- --timings ;;
     test)
-        cargo test "${release[@]}" --lib -- paid_ zerosync::tests reward_split_covers node::templates:: relay::peer_observations \
+        # Exercise the request threshold without running a CPU prover.
+        release+=(--features zerosync-prover)
+        cargo test "${release[@]}" --lib -- paid_ zerosync::tests ledger::checkpoints::tests \
+            reward_split_covers node::templates:: relay::peer_observations \
             ledger::live::tests immature_reward_slots_round wallet::scan::tests:: \
             lid_wallet_checks_real_ticket_against_its_own_node
         exec cargo test "${release[@]}" --test paid_checkpoint
@@ -121,7 +124,7 @@ case "$command" in
             run="$jobs/$2"
             [[ -s "$run/genesis.packet" && ! -e "$run/next.packet" ]] || { echo "Expected only the first receipt" >&2; exit 2; }
         fi
-        exec cargo run "${release[@]}" --features zerosync-prover --example paid_checkpoint -- "$run/next.packet" "$run/genesis.packet" "$run/first.block"
+        exec cargo run "${release[@]}" --features zerosync-prover --example paid_checkpoint -- "$run/next.packet" "$run/genesis.packet" "$run/batch.blocks"
         ;;
     v2-prove-demo|v2-resume)
         build_guest

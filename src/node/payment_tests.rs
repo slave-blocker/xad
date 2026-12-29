@@ -8,12 +8,12 @@ use crate::protocol::{INITIAL_SUBSIDY, MINER_SHARE, Strand};
 use crate::ticket::{Candidate, RandomX, Solution};
 use crate::transaction::{Transaction, WorkLevel};
 use crate::wallet::Wallet;
+use crate::zerosync::{MIN_CHECKPOINT_MASTERS, fixture};
 use crate::{Error, Result};
 use rand_core::OsRng;
 use std::time::Instant;
 
 const START: u64 = 1_800_000_000;
-const FEE: u64 = 1;
 
 fn ticket(node: &Node, engine: &mut RandomX, strand: Strand, pay: bool) -> Result<Solution> {
     let difficulties = node.difficulties()?;
@@ -37,8 +37,7 @@ fn wallet_to_block() -> Result<()> {
     let mut engine = RandomX::new()?;
     let strand = Strand::new(1)?;
     let mut base = Node::new();
-    let first = Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
-    base.accept(first, &mut engine, START)?;
+    fixture::replay(&mut base, &mut engine)?;
     let mut sender = Wallet::new();
     let other = Wallet::new();
     for height in 1..=60 {
@@ -53,24 +52,30 @@ fn wallet_to_block() -> Result<()> {
         sender.balance(chain)?.spendable,
         u128::from(INITIAL_SUBSIDY)
     );
-    for (inputs, outputs, amount) in [
-        (1, 1, MINER_SHARE - FEE),
-        (2, 1, 2 * MINER_SHARE - FEE),
-        (1, 2, MINER_SHARE / 2),
-        (2, 2, MINER_SHARE + FEE),
+    // The full 2 -> 2 wire crosses the first 16 KiB relay band.
+    for (inputs, outputs, amount, fee) in [
+        (1, 1, MINER_SHARE - 1, 1),
+        (2, 1, 2 * MINER_SHARE - 1, 1),
+        (1, 2, MINER_SHARE / 2, 1),
+        (2, 2, MINER_SHARE + 1, 2),
     ] {
         let recipient = Wallet::new();
         let pay = inputs == 2 && outputs == 2;
         // A new receipt and the largest payment cross the base weight.
         sender.set_work_level(WorkLevel::new(u8::from(pay))?);
         let start = Instant::now();
-        let tx = sender.send(chain, recipient.address(), amount, FEE)?;
+        let tx = sender.send(chain, recipient.address(), amount, fee)?;
         let create = start.elapsed();
         let wire = tx.bytes();
         let copy = Transaction::from_bytes(&wire)?;
         assert_eq!(copy.bytes(), wire);
         assert_eq!(copy.images().count(), inputs);
         assert_eq!(copy.outputs().len(), outputs);
+        assert_eq!(
+            base.relay_quote(strand, wire.len(), copy.work_level())?
+                .minimum_fee,
+            fee
+        );
         let start = Instant::now();
         chain.validate_transaction(&copy)?;
         let verify = start.elapsed();
@@ -91,16 +96,17 @@ fn wallet_to_block() -> Result<()> {
         let node = net.node_mut(1)?;
         assert_eq!(node.public_transaction(strand, &id).unwrap().bytes(), wire);
         if pay {
-            assert!(node.import_zerosync(include_bytes!("../../tests/paid/next.packet"))?);
+            assert!(node.import_zerosync(fixture::NEXT)?);
         }
         let solution = ticket(node, &mut engine, strand, pay)?;
         let now = START + 61 * 120;
         let block = node.assemble(solution, now, &miner)?;
-        assert_eq!(block.slave_count(), 2);
+        assert_eq!(block.slave_count(), 2 + usize::from(pay));
         assert_eq!(block.slave(0).unwrap().transactions()[0].bytes(), wire);
-        assert_eq!(block.fees()?, FEE);
-        assert_eq!(block.reward(), INITIAL_SUBSIDY + FEE);
-        assert_eq!(block.master().prover_reward(), u64::from(pay));
+        assert_eq!(block.fees()?, fee);
+        assert_eq!(block.reward(), INITIAL_SUBSIDY + fee);
+        let bonus = if pay { MIN_CHECKPOINT_MASTERS } else { 0 };
+        assert_eq!(block.master().prover_reward(), bonus);
         assert_eq!(block.coinbase().outputs().len(), 16 + usize::from(pay));
         assert_eq!(block.bytes().len() > chain.weight_baseline(), pay);
         node.accept(Block::from_bytes(&block.bytes())?, &mut engine, now)?;
@@ -110,7 +116,7 @@ fn wallet_to_block() -> Result<()> {
             let node = net.node(peer)?;
             assert!(node.public_transaction(strand, &id).is_none());
             let ledger = node.ledger(strand);
-            assert_eq!(ledger.audit_supply()?.prover_issued, u64::from(pay));
+            assert_eq!(ledger.audit_supply()?.prover_issued, bonus);
             assert!(
                 tx.images()
                     .all(|image| ledger.spend_height(&image) == Some(61))
@@ -119,11 +125,11 @@ fn wallet_to_block() -> Result<()> {
             assert_eq!(recipient.balance(ledger)?.total, u128::from(amount));
             assert_eq!(
                 miner.balance(ledger)?.total,
-                u128::from(INITIAL_SUBSIDY + FEE)
+                u128::from(INITIAL_SUBSIDY + fee)
             );
             assert_eq!(
                 sender.balance(ledger)?.total,
-                u128::from(INITIAL_SUBSIDY - amount - FEE)
+                u128::from(INITIAL_SUBSIDY - amount - fee)
             );
         }
     }

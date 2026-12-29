@@ -1,4 +1,4 @@
-//! Canonical v10 statements, embedded conservation evidence and authorizations.
+//! Canonical v11 statements, embedded conservation evidence and authorizations.
 //! Amount balance uniquely determines the last pseudo-output. Reconstruct
 //! it before checking any signature, including for a completed batch.
 use super::*;
@@ -157,6 +157,7 @@ impl Decode for Transaction {
         let outputs = (0..count)
             .map(|_| Output::read_payment(input, scale))
             .collect::<Result<Vec<_>>>()?;
+        Output::check_split_markers(&outputs)?;
         // Conservation determines the final pseudo-output exactly.
         let (last, prefix) = inputs.split_last_mut().ok_or(Error("missing input"))?;
         last.pseudo = outputs

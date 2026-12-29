@@ -1,5 +1,5 @@
-//! Mandatory four-place credit proof. Read every candidate from the
-//! parent ledger. Verify each selector and split equation independently.
+//! Mandatory credit proof. Every payment output proves the same interval
+//! independently of the input rings. Check all selectors and ranges.
 //! This does not establish joint privacy or prove theft detection.
 use super::*;
 use crate::amount::{CAPACITY, Ratio};
@@ -10,42 +10,9 @@ static KEYS: LazyLock<digits::Keys> = LazyLock::new(|| {
         .expect("checked compact split parameters")
 });
 
-// Tick bounds are computed from every possible source, including spent
-// decoys. The sender cannot use a private balance to shorten the proof.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bounds {
-    low: u64,
-    high: u64,
-    pub(crate) first_split: bool,
-}
-
-impl Bounds {
-    pub(crate) fn contains(self, amount: u64) -> bool {
-        (self.low..=self.high).contains(&amount)
-    }
-}
-
-impl Encode for Bounds {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.low.encode(out);
-        (self.high | (u64::from(self.first_split) << 63)).encode(out);
-    }
-}
-
-impl Decode for Bounds {
-    fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        let low = u64::decode(input)?;
-        let tag = u64::decode(input)?;
-        let first_split = tag >> 63 != 0;
-        let high = tag & !(1 << 63);
-        require(low <= high && high <= CAPACITY, "invalid credit bounds")?;
-        Ok(Self {
-            low,
-            high,
-            first_split,
-        })
-    }
-}
+// Prove value - 1 so that even a single output must be positive. The
+// verifier supplies the exact same limit for both columns and all rings.
+const CREDIT_MAX_OFFSET: u64 = CAPACITY - 1;
 
 // Store just the extra statement needed to verify a receipt after the
 // history cut. This is included in the authenticated boundary record.
@@ -53,14 +20,14 @@ impl Decode for Bounds {
 pub(crate) struct Credit {
     pub(super) key: G1,
     pub(super) amount: Binding,
-    bounds: Bounds,
+    first_split: bool,
 }
 
 impl Encode for Credit {
     fn encode(&self, out: &mut Vec<u8>) {
         self.key.encode(out);
         self.amount.encode(out);
-        self.bounds.encode(out);
+        u8::from(self.first_split).encode(out);
     }
 }
 
@@ -71,7 +38,11 @@ impl Decode for Credit {
         Ok(Self {
             key,
             amount: Binding::decode(input)?,
-            bounds: Bounds::decode(input)?,
+            first_split: match u8::decode(input)? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error("invalid credit split marker")),
+            },
         })
     }
 }
@@ -79,7 +50,7 @@ impl Decode for Credit {
 impl Credit {
     pub(crate) fn from_output(o: &Output) -> Option<Self> {
         Some(Self {
-            bounds: o.bounds?,
+            first_split: o.first_split,
             key: *o.debit.as_deref()?,
             amount: *o.binding.as_deref()?,
         })
@@ -92,12 +63,12 @@ impl Credit {
         Some(Self {
             key: *output.debit.as_deref()?,
             amount: Binding::public(value),
-            bounds: Bounds {
-                low: value,
-                high: value,
-                first_split: false,
-            },
+            first_split: false,
         })
+    }
+
+    pub(crate) fn first_split(self) -> bool {
+        self.first_split
     }
 }
 
@@ -113,79 +84,34 @@ impl Binding {
 
 struct Plan {
     rows: Vec<Vec<Credit>>,
-    bounds: Bounds,
-    prove_range: bool,
     reduction: Option<Ratio>,
 }
 
 impl Plan {
-    // Both finish and verify check the projection's ring policy before
-    // computing the funding bounds shared by payments and renewals.
-    fn new(view: &impl View, rings: &[References], count: usize, fee: u64) -> Result<Self> {
+    // Both callers check ring eligibility first. Converted rewards and
+    // private receipts use the same proof of exact quotient and remainder.
+    fn new(view: &impl View, rings: &[References], count: usize) -> Result<Self> {
         require(
             (1..=2).contains(&rings.len()) && (1..=2).contains(&count),
             "unsupported compact dimensions",
         )?;
         let mut rows = Vec::new();
-        let mut low = 0;
-        let mut high = 0;
         let mut reduction = None;
         for ring in rings {
-            let mut candidates = ring
+            let candidates = ring
                 .iter()
                 .map(|&id| view.credit(id).ok_or(Error("missing checked credit")))
                 .collect::<Result<Vec<_>>>()?;
             if Conversion::required(ring[0], view.next_scale())? {
                 require(
                     rings.len() == 1 && count == 1,
-                    "conversion requires one renewal member",
+                    "conversion requires one renewal input and output",
                 )?;
-                let ratio = view.next_scale().ratio();
-                if ring.iter().all(|id| id.index < FIRST_PAYMENT_INDEX) {
-                    // The ledger already knows the original miner allocation.
-                    for credit in &mut candidates {
-                        let amount = credit.bounds.low;
-                        require(
-                            credit.bounds.high == amount
-                                && credit.amount == Binding::public(amount),
-                            "invalid reward credit",
-                        )?;
-                        let value = ratio.divide(amount).0;
-                        credit.bounds.low = value;
-                        credit.bounds.high = value;
-                        credit.amount = Binding::public(value);
-                    }
-                } else {
-                    reduction = Some(ratio);
-                }
+                reduction = Some(view.next_scale().ratio());
             }
-            // Two validated per-strand ceilings fit in u64.
-            low += candidates.iter().map(|c| c.bounds.low).min().unwrap();
-            high += candidates.iter().map(|c| c.bounds.high).max().unwrap();
             rows.push(candidates);
         }
-        let net = high
-            .checked_sub(fee)
-            .ok_or(Error("fee exceeds public limit"))?;
-        // A single credit inherits its interval only if all possible
-        // sources cover the fee and fit the maximum. Otherwise prove it.
-        let inherit = reduction.is_none() && count == 1 && low >= fee && net <= CAPACITY;
-        let (low, high) = if inherit {
-            (low - fee, net)
-        } else {
-            require(net >= count as u64, "insufficient payment budget")?;
-            (1, (net - (count as u64 - 1)).min(CAPACITY))
-        };
-        Ok(Self {
-            rows,
-            bounds: Bounds {
-                low,
-                high,
-                first_split: false,
-            },
-            prove_range: !inherit,
-            reduction,
-        })
+        Ok(Self { rows, reduction })
     }
 
     fn links<'a>(
@@ -204,15 +130,10 @@ impl Plan {
             .collect())
     }
 
-    fn targets(&self, outputs: &[Output], fee: u64) -> Result<[Debit; 2]> {
+    fn targets(outputs: &[Output], fee: u64) -> Result<[Debit; 2]> {
+        Output::check_split_markers(outputs)?;
         let mut sum = Binding::public(fee);
-        let split = outputs.len() == 2 && outputs.iter().all(|o| o.terms().is_none());
-        for (i, output) in outputs.iter().enumerate() {
-            let expected = Bounds {
-                first_split: i == 0 && split,
-                ..self.bounds
-            };
-            require(output.bounds == Some(expected), "wrong compact credit")?;
+        for output in outputs {
             sum = sum + *output.binding.as_deref().ok_or(Error("unbound credit"))?;
         }
         // The two-ring equations use only the sum of these two rows.
@@ -233,29 +154,25 @@ pub(in crate::transaction) fn prove(
     fee: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<FundingProof> {
-    let plan = Plan::new(view, rings, outputs.len(), fee)?;
+    let plan = Plan::new(view, rings, outputs.len())?;
     require(
         openings.len() == outputs.len() && spends.len() == rings.len(),
         "wrong compact openings",
     )?;
     let mut blind = Zeroizing::new(Fr::zero());
     let mut values = Zeroizing::new(Vec::new());
-    let split = outputs.len() == 2 && outputs.iter().all(|o| o.terms().is_none());
+    let split = Output::is_split(outputs);
     for (i, (out, &(value, mask))) in outputs.iter_mut().zip(openings).enumerate() {
         require(
-            plan.bounds.contains(value),
-            "compact payment outside tick interval",
+            (1..=CAPACITY).contains(&value),
+            "payment outside credit range",
         )?;
-        out.bounds = Some(Bounds {
-            first_split: i == 0 && split,
-            ..plan.bounds
-        });
-        out.binding = Some(Box::new(Binding::normalized(value, mask)));
+        out.first_split = i == 0 && split;
         let b = audit_mask(mask);
         *blind += b;
-        values.push((value - plan.bounds.low, b));
+        values.push((value - 1, b));
     }
-    let mut targets = plan.targets(outputs, fee)?;
+    let mut targets = Plan::targets(outputs, fee)?;
     let mut out = Vec::new();
     if let Some(ratio) = plan.reduction {
         // Prove the selector against the old amount. The new amount has
@@ -297,9 +214,7 @@ pub(in crate::transaction) fn prove(
             rng,
         )?;
     }
-    if plan.prove_range {
-        KEYS.prove(&mut out, &values, digits::cover(plan.bounds.high - 1)?, rng)?;
-    }
+    KEYS.prove(&mut out, &values, CREDIT_MAX_OFFSET, rng)?;
     FundingProof::from_bytes(&out)
 }
 
@@ -318,22 +233,25 @@ pub(in crate::transaction) fn verify(
     require(
         matches!(
             tx.projection,
-            Projection::Current | Projection::Registration(_) | Projection::Member(_)
+            Projection::Current
+                | Projection::Registration(_)
+                | Projection::Member(_)
+                | Projection::Solo(_)
         ) && tx.actions().all(|a| matches!(a, Action::Ordinary)),
         "wrong compact transfer mode",
     )?;
     let rings = tx.rings().copied().collect::<Vec<_>>();
     tx.projection.check_rings(view, &rings)?;
-    if matches!(tx.projection, Projection::Member(_)) {
+    if matches!(tx.projection, Projection::Member(_) | Projection::Solo(_)) {
         require(
             tx.outputs()
                 .iter()
                 .all(|o| o.terms().is_none() && o.invoice.is_none()),
-            "invalid batch destination",
+            "invalid renewal destination",
         )?;
     }
-    let plan = Plan::new(view, &rings, tx.outputs().len(), tx.fee())?;
-    let mut targets = plan.targets(tx.outputs(), tx.fee())?;
+    let plan = Plan::new(view, &rings, tx.outputs().len())?;
+    let mut targets = Plan::targets(tx.outputs(), tx.fee())?;
     let mut r = Reader::new(proof.as_bytes());
     if let Some(ratio) = plan.reduction {
         let prior = Binding::decode(&mut r)?;
@@ -347,17 +265,15 @@ pub(in crate::transaction) fn verify(
     } else {
         links[0].read_total(&links[1], &mut r)?;
     }
-    if plan.prove_range {
-        let credits = tx
-            .outputs()
-            .iter()
-            .map(|o| {
-                let raw = *o.binding.as_deref().ok_or(Error("unbound split"))?;
-                Ok(raw - Binding::public(1))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        KEYS.verify(&mut r, &credits, digits::cover(plan.bounds.high - 1)?)?;
-    }
+    let credits = tx
+        .outputs()
+        .iter()
+        .map(|o| {
+            let raw = *o.binding.as_deref().ok_or(Error("unbound credit"))?;
+            Ok(raw - Binding::public(1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    KEYS.verify(&mut r, &credits, CREDIT_MAX_OFFSET)?;
     require(r.remaining() == 0, "trailing compact proof")
 }
 
@@ -380,23 +296,11 @@ pub(in crate::transaction) fn check_aggregate(
     )
 }
 
-impl Credit {
-    pub(crate) fn first_split(self) -> bool {
-        self.bounds.first_split
-    }
-}
-
-const SWAP_BOUNDS: Bounds = Bounds {
-    low: 0,
-    high: CAPACITY,
-    first_split: false,
-};
-
 // Both parties can open the same lock. Send only the difference of the
 // normalized masks multiplied by the range proof's fresh public point.
 pub(in crate::transaction) fn settle_swap(
     spend: &Spend,
-    outputs: &mut [Output],
+    outputs: &[Output],
     openings: &[(u64, Scalar)],
     rng: &mut impl CryptoRngCore,
 ) -> Result<FundingProof> {
@@ -404,11 +308,12 @@ pub(in crate::transaction) fn settle_swap(
         return Err(Error("one swap credit required"));
     };
     require(
-        SWAP_BOUNDS.contains(value) && output.terms().is_none() && output.invoice.is_none(),
+        value <= CAPACITY
+            && !output.first_split
+            && output.terms().is_none()
+            && output.invoice.is_none(),
         "invalid swap credit",
     )?;
-    output.binding = Some(Box::new(Binding::normalized(value, mask)));
-    output.bounds = Some(SWAP_BOUNDS);
     let mut wire = Vec::new();
     let blind = audit_mask(mask);
     let multiplier = KEYS.prove(&mut wire, &[(value, blind)], CAPACITY, rng)?;
@@ -424,7 +329,7 @@ fn verify_swap(
 ) -> Result<()> {
     let locked = view
         .retained_output(lock)
-        .filter(|o| o.terms().is_some() && o.bounds.is_some())
+        .filter(|o| o.terms().is_some() && !o.first_split)
         .and_then(|o| o.binding.as_deref())
         .ok_or(Error("missing swap lock binding"))?;
     let output = swap_credit(tx)?;
@@ -450,7 +355,7 @@ fn swap_credit(tx: &Transaction) -> Result<Binding> {
         return Err(Error("one swap credit required"));
     };
     require(
-        output.bounds == Some(SWAP_BOUNDS) && output.terms().is_none() && output.invoice.is_none(),
+        !output.first_split && output.terms().is_none() && output.invoice.is_none(),
         "invalid swap credit",
     )?;
     output
@@ -458,4 +363,21 @@ fn swap_credit(tx: &Transaction) -> Result<Binding> {
         .as_deref()
         .copied()
         .ok_or(Error("missing swap credit binding"))
+}
+
+#[test]
+fn ordinary_range_includes_one_atom_and_the_strand_ceiling() -> Result<()> {
+    // Test the endpoints of the independent range check, without assuming
+    // that a single transaction could fund both credits together.
+    let mut rng = rand_core::OsRng;
+    let values = [1, CAPACITY].map(|v| (v, super::scalar(&mut rng)));
+    let offsets = values.map(|(v, mask)| (v - 1, mask));
+    let credits = values
+        .map(|(v, mask)| Binding::public(v) + Binding::hidden([mask; 2]) - Binding::public(1));
+    let mut proof = Vec::new();
+    KEYS.prove(&mut proof, &offsets, CREDIT_MAX_OFFSET, &mut rng)?;
+    let mut reader = Reader::new(&proof);
+    KEYS.verify(&mut reader, &credits, CREDIT_MAX_OFFSET)?;
+    assert_eq!(reader.remaining(), 0);
+    Ok(())
 }

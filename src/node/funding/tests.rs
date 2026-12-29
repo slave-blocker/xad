@@ -79,7 +79,8 @@ fn full_history_optional_attachment_and_respend() {
         .send_funded(node, s, invoice, MINER_SHARE - 101, 1)
         .unwrap();
     let id = tx.id();
-    assert!(tx.outputs().iter().all(|o| o.bounds.is_some()));
+    assert!(tx.outputs().iter().all(|o| o.binding.is_some()));
+    assert_eq!(tx.conservation_bytes(), 13_200);
     let mut bad = proof.as_bytes().to_vec();
     bad[0] ^= 1;
     let bad = FundingProof::from_bytes(&bad).unwrap();
@@ -186,7 +187,8 @@ fn full_history_optional_attachment_and_respend() {
     let (tx, extra) = alice
         .send_with_proof(node.ledger(s), owner.address(), 499, 1)
         .unwrap();
-    assert!(tx.outputs()[0].bounds.is_some());
+    assert!(tx.outputs()[0].binding.is_some());
+    assert_eq!(tx.conservation_bytes(), 8_784);
     crate::transaction::fail_stop::funding::check_exact_transfer(node.ledger(s), &tx, &extra);
     node.set_funding_mode(FundingMode::Relay);
     assert!(alice.funded_coins(node, s).unwrap().is_empty());
@@ -294,11 +296,11 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     assert!(owner.send(chain, buyer.address(), 0, FEE).is_err());
     owner.set_work_level(crate::transaction::WorkLevel::new(1)?);
     let mut first = None;
-    for (n, m, amount) in [
-        (1, 1, MINER_SHARE - FEE),
-        (2, 1, 2 * MINER_SHARE - FEE),
-        (1, 2, MINER_SHARE / 2),
-        (2, 2, MINER_SHARE + FEE),
+    for (n, m, amount, proof_bytes, wire_bytes) in [
+        (1, 1, MINER_SHARE - FEE, 8_784, 11_275),
+        (2, 1, 2 * MINER_SHARE - FEE, 11_664, 15_340),
+        (1, 2, MINER_SHARE / 2, 13_200, 16_120),
+        (2, 2, MINER_SHARE + FEE, 16_080, 20_185),
     ] {
         let tx = owner.send(chain, buyer.address(), amount, FEE)?;
         let bytes = tx.bytes();
@@ -307,8 +309,30 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         assert_eq!(copy.images().count(), n);
         assert_eq!(copy.outputs().len(), m);
         assert_eq!(copy.migration(), 0);
-        assert!(copy.outputs().iter().all(|o| o.bounds.is_some()));
+        assert_eq!(bytes[0], 11);
+        assert_eq!(bytes.len(), wire_bytes);
+        assert_eq!(copy.conservation_bytes(), proof_bytes);
+        assert!(copy.outputs().iter().all(|o| o.binding.is_some()));
+        for (i, output) in copy.outputs().iter().enumerate() {
+            assert_eq!(output.first_split, m == 2 && i == 0);
+        }
         chain.validate_transaction(&copy)?;
+        if (n, m) == (2, 2) {
+            // A one-atom bid remains valid in a block. Relay charges for
+            // the complete transaction, which now exceeds 16 KiB.
+            let mut peer = Node::with_history(node.history.clone());
+            assert_eq!(
+                peer.relay_quote(s, bytes.len(), copy.work_level())?
+                    .minimum_fee,
+                2
+            );
+            assert_eq!(
+                peer.submit(copy.clone(), 0).err(),
+                Some(crate::Error(
+                    "insufficient relay fee per byte for this work level"
+                ))
+            );
+        }
         if (n, m) == (1, 2) {
             first = Some(copy);
         }
@@ -406,7 +430,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         (block.bytes().len() - 1, false),
     ] {
         let mut packing =
-            crate::block::Packing::for_chain(node.ledger(s), limit - block.master().extra_bytes());
+            crate::block::Packing::for_chain(node.ledger(s), limit - block.extra_bytes());
         assert_eq!(
             block
                 .transactions()

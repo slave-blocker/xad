@@ -65,7 +65,7 @@ fn sample(chain: &Ledger, inputs: &[Spend], split: bool) -> Result<Sample> {
     }
 
     let start = Instant::now();
-    let proof = prove(chain, inputs, &rings, &openings, fee, &mut rng)?;
+    let proof = prove(chain, inputs, &rings, &openings, &mut rng)?;
     let nonce = proof.nonce();
     let create = start.elapsed();
 
@@ -96,8 +96,9 @@ fn sample(chain: &Ledger, inputs: &[Spend], split: bool) -> Result<Sample> {
     })
 }
 
-fn measure(chain: &Ledger, sources: &[Spend]) -> Result<()> {
-    for (count, split) in [(1, false), (1, true), (2, true)] {
+fn measure(chain: &Ledger, sources: &[Spend]) -> Result<Vec<usize>> {
+    let mut proof_lengths = Vec::new();
+    for (count, split) in [(1, false), (1, true), (2, false), (2, true)] {
         let inputs = &sources[..count];
         let label = format!(
             "height={} {}in/{}out",
@@ -106,6 +107,7 @@ fn measure(chain: &Ledger, sources: &[Spend]) -> Result<()> {
             1 + usize::from(split)
         );
         let warm = sample(chain, inputs, split)?;
+        proof_lengths.push(warm.proof);
         let mut creation = [Duration::ZERO; SAMPLES];
         let mut verification = [Duration::ZERO; SAMPLES];
         let mut sizes = [0; SAMPLES];
@@ -136,7 +138,7 @@ fn measure(chain: &Ledger, sources: &[Spend]) -> Result<()> {
             warm.proof
         );
     }
-    Ok(())
+    Ok(proof_lengths)
 }
 
 #[test]
@@ -146,6 +148,7 @@ fn benchmark_optional_funding() -> Result<()> {
     let strand = Strand::new(0)?;
     let owner = Account::generate(&mut OsRng);
     let miner = Wallet::new();
+    let mut reward_lengths = Vec::new();
     for height in 1..=REWARD_AGE + SPEND_AGE {
         let ticket = test_solution(node.tips());
         let block = if height == 1 {
@@ -159,7 +162,7 @@ fn benchmark_optional_funding() -> Result<()> {
             let rewards = (0..BOOTSTRAP_OUTPUTS)
                 .map(|i| spend(chain, &owner, 1, i as u32))
                 .collect::<Vec<_>>();
-            measure(chain, &rewards)?;
+            reward_lengths = measure(chain, &rewards)?;
             // Confirm real ordinary transfers without any previous proofs.
             let index = chain.decoys();
             for source in rewards {
@@ -190,5 +193,7 @@ fn benchmark_optional_funding() -> Result<()> {
         }
     }
     let receipts = [0, 1].map(|i| spend(chain, &owner, REWARD_AGE + 1, FIRST_PAYMENT_INDEX + i));
-    measure(chain, &receipts)
+    // The detached proof has the same layout for rewards and receipts.
+    assert_eq!(measure(chain, &receipts)?, reward_lengths);
+    Ok(())
 }

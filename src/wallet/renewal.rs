@@ -1,5 +1,5 @@
-//! Private renewal instructions. The payer signs only the registration.
-//! Reuse that exact payment on retry, even after a branch replacement.
+//! The caller explicitly chooses either a ferry plan or a signed public
+//! transfer. A ferry retry reuses its exact registration payment.
 use super::*;
 use crate::transaction::{FerryRoster, FerrySeat, RenewalSubmission};
 
@@ -11,6 +11,38 @@ pub struct RenewalPlan {
 }
 
 impl Wallet {
+    /// Renew one receipt without a ferry. Relaying this transaction reveals
+    /// the converted receipt value, fee and net payment to anyone who sees it.
+    pub fn renew_public(
+        &self,
+        chain: &Ledger,
+        id: OutputId,
+        recipient: Address,
+        fee: u64,
+    ) -> Result<Transaction> {
+        let spend = self.renewal_spend(chain, id, fee)?;
+        require(
+            spend.units(chain.next_scale())? > fee,
+            "renewal does not cover fee",
+        )?;
+        let ring = crate::select::renewal_ring(
+            || chain.ordinary_outputs(),
+            id,
+            chain.next_height(),
+            chain.next_spend_ages(),
+            &mut OsRng,
+        )?;
+        transaction::renew_public(
+            chain,
+            spend,
+            ring,
+            recipient,
+            fee,
+            self.work_level,
+            &mut OsRng,
+        )
+    }
+
     /// Start a self-funded or sponsored renewal. A confirmed registration
     /// can be reused without authorizing another payment.
     pub fn renew(

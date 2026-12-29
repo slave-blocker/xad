@@ -9,18 +9,9 @@ use crate::transaction::{BATCH_SIZE, FerryRoster, RENEWAL_FEE};
 use crate::wallet::FerryReadiness;
 use crate::{Hash, Result};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const _: () = assert!(BATCH_SIZE == u64::BITS as usize);
-
-#[derive(Default)]
-pub struct FerryFilter<'a> {
-    pub pin: Option<Peer>,
-    pub companions: &'a [OutputId],
-    pub directory: Option<Hash>,
-    /// Only count invitations that collectors have already published.
-    pub passive: bool,
-}
 
 /// A snapshot for one exact roster. Each bit identifies a distinct output,
 /// never a wallet identity. A receipt can appear in many miners' views.
@@ -55,45 +46,17 @@ impl FerryCandidate {
         strand: Strand,
         id: OutputId,
     ) -> Result<Vec<Self>> {
-        Self::discover_for(network, local, strand, id, FerryFilter::default())
-    }
-
-    pub fn discover_for(
-        network: &Network,
-        local: Peer,
-        strand: Strand,
-        id: OutputId,
-        filter: FerryFilter<'_>,
-    ) -> Result<Vec<Self>> {
         let observer = network.node(local)?;
         observer.ensure_running()?;
         let chain = observer.ledger(strand);
         let Some(round) = chain.ferry_round()? else {
             return Ok(Vec::new());
         };
-        let peers = std::iter::once(local)
-            .chain(network.peers(local))
-            .filter(|&p| filter.pin.is_none_or(|selected| selected == p))
-            .collect::<Vec<_>>();
         let mut candidates = Vec::new();
-        let mut verified = BTreeSet::new();
-        let mut directories = BTreeSet::new();
         for (index, (partition, ids)) in round.choices(id).enumerate() {
-            if !filter
-                .companions
-                .iter()
-                .all(|other| ids.binary_search(other).is_ok())
-            {
-                continue;
-            }
             let Some(roster) = chain.ferry_candidate(id, partition)? else {
                 continue;
             };
-            if filter.directory.is_some_and(|d| d != roster.directory())
-                || !directories.insert(roster.directory())
-            {
-                continue;
-            }
             let mut reports = BTreeMap::new();
             let mut own = 0;
             for (position, &seat) in ids.iter().enumerate() {
@@ -101,38 +64,44 @@ impl FerryCandidate {
                 if seat == id {
                     own = bit;
                 }
-                for &peer in &peers {
+                let mut verified = None;
+                for peer in std::iter::once(local).chain(network.peers(local)) {
                     let Some(signal) = network.ferry_signal(peer, strand, partition, seat) else {
                         continue;
                     };
-                    if signal.tip() != chain.tip() || !signal.includes(round, partition) {
+                    if signal.directory() != roster.directory() || signal.tip() != chain.tip() {
                         continue;
                     }
-                    // Verify each signed bitmap once across peers AND directories.
+                    if !reports.contains_key(&peer) {
+                        let Some(offer) = network.ferry_proposal(peer, strand, partition, seat)
+                        else {
+                            continue;
+                        };
+                        if offer.roster().directory() != roster.directory()
+                            || offer.round() != partition
+                            || network.node(peer)?.verify_ferry_proposal(offer).is_err()
+                            || offer.check_view(chain).is_err()
+                        {
+                            continue;
+                        }
+                    }
                     let bytes = signal.bytes();
-                    if !verified.contains(&bytes) {
+                    if verified.as_ref() != Some(&bytes) {
                         let decoded = FerryReadiness::from_bytes(&bytes)?;
                         if decoded.verify(chain, network.elapsed_ms()).is_err() {
                             continue;
                         }
-                        verified.insert(bytes);
+                        verified = Some(bytes);
                     }
-                    *reports.entry(peer).or_insert(0u64) |= bit;
+                    *reports.entry(peer).or_insert(0) |= bit;
                 }
             }
+            // Only request neighbor work when this collector could board.
+            // A receipt attests delivery of a public roster, never a seat.
             let mut receipts = BTreeMap::new();
-            for &peer in &peers {
-                if let Some(count) =
-                    network.ferry_advertisement(local, peer, strand, roster.directory())
-                {
-                    receipts.insert(peer, count);
-                } else if !filter.passive
-                    && reports
-                        .get(&peer)
-                        .is_some_and(|mask| mask.count_ones() as usize >= BATCH_SIZE - 1)
-                {
-                    // Solicit an invitation only for a near-complete roster.
-                    let invitation = network.invite_ferry(peer, partition, &roster)?;
+            for (&peer, &mask) in &reports {
+                if mask.count_ones() as usize >= BATCH_SIZE - 1 {
+                    let invitation = network.confirm_ferry(peer, partition, &roster)?;
                     let count = network.verify_ferry_invitation(local, peer, &invitation)?;
                     receipts.insert(peer, count);
                 }
@@ -146,30 +115,17 @@ impl FerryCandidate {
                 receipts,
             });
         }
-        // Never pool disjoint sets of notices to manufacture a ready ferry.
+        // A wallet looking to board cares first about the other 63 seats
+        // sharing one collector. A split set of reports cannot close a ferry.
         candidates.sort_by_key(|c| {
-            (
-                Reverse((
-                    c.other_ready(),
-                    c.ready(),
-                    c.best_receipts(),
-                    c.unique_ready(),
-                )),
-                c.roster.directory(),
-            )
+            Reverse((
+                c.other_ready(),
+                c.ready(),
+                c.best_receipts(),
+                c.unique_ready(),
+            ))
         });
         Ok(candidates)
-    }
-
-    pub fn advertisers(&self) -> usize {
-        self.receipts.len()
-    }
-
-    /// Advertisers of this directory holding this seat's current readiness.
-    pub fn carriers(&self) -> impl Iterator<Item = Peer> + '_ {
-        self.reports.iter().filter_map(|(&peer, mask)| {
-            (mask & self.own != 0 && self.receipts.contains_key(&peer)).then_some(peer)
-        })
     }
 
     /// None means no invitation requested. A verified solo proposal has zero receipts.
@@ -207,11 +163,8 @@ impl FerryCandidate {
 
     pub fn best_collector(&self) -> Option<Peer> {
         self.reports
-            .keys()
-            .chain(self.receipts.keys())
-            .copied()
-            .max_by_key(|&peer| {
-                let mask = self.reports.get(&peer).copied().unwrap_or_default();
+            .iter()
+            .max_by_key(|&(&peer, &mask)| {
                 (
                     (mask & !self.own).count_ones(),
                     mask.count_ones(),
@@ -219,6 +172,7 @@ impl FerryCandidate {
                     Reverse(peer),
                 )
             })
+            .map(|(&peer, _)| peer)
     }
 
     pub fn ready(&self) -> usize {
@@ -235,33 +189,5 @@ impl FerryCandidate {
 
     pub fn missing_only_me(&self) -> bool {
         self.other_ready() == BATCH_SIZE - 1 && self.ready() == BATCH_SIZE - 1
-    }
-}
-
-/// Count unique directories in a single wallet snapshot. Advertisers
-/// and propagation receipts never add seats or spending authorizations.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct FerryCoverage {
-    pub eligible: usize,
-    pub advertised: usize,
-    /// An advertiser of this exact directory also has the owner's notice.
-    pub carried: usize,
-    pub ready: usize,
-    pub signalled: usize,
-    pub propagated: usize,
-}
-
-impl FerryCoverage {
-    pub fn measure(candidates: &[FerryCandidate]) -> Self {
-        let mut coverage = Self::default();
-        for c in candidates {
-            coverage.eligible += 1;
-            coverage.advertised += usize::from(c.advertisers() > 0);
-            coverage.carried += usize::from(c.carriers().next().is_some());
-            coverage.ready += usize::from(c.other_ready() == BATCH_SIZE - 1);
-            coverage.signalled += usize::from(c.reports.values().any(|mask| mask & c.own != 0));
-            coverage.propagated += usize::from(c.receipts.values().any(|&count| count > 0));
-        }
-        coverage
     }
 }

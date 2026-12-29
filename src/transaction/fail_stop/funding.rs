@@ -1,6 +1,7 @@
 //! Shared amount bindings, mandatory compact credit proofs and the
 //! independent detached check for an individual payment.
 use super::*;
+use crate::amount::CAPACITY;
 use crate::ledger::Ledger;
 use crate::output::{Account, Address};
 use crate::protocol::{FIRST_PAYMENT_INDEX, previous_period};
@@ -82,10 +83,6 @@ impl Binding {
             row[0] * mask[0] + row[1] * mask[1]
         }))
     }
-    pub(crate) fn opening(value: u64, mask: Scalar) -> Self {
-        Self::public(value) + Self::hidden(mask_of(mask))
-    }
-
     fn source(chain: &Ledger, id: OutputId) -> Result<Self> {
         let output = chain
             .output(id)
@@ -152,7 +149,7 @@ impl FundingProof {
         &self.0
     }
     fn nonce(&self) -> Hash {
-        hash(b"funding/attachment/v3", &[&self.0])
+        hash(b"funding/attachment/v4", &[&self.0])
     }
 }
 
@@ -190,11 +187,7 @@ impl Debit {
     }
 
     fn read(input: &mut Reader<'_>, ids: &References, context: &Context) -> Result<Self> {
-        let original = if public_ring(ids) {
-            Binding::decode(input)?
-        } else {
-            read_range(input, u64::MAX)?
-        };
+        let original = read_range(input, CAPACITY)?;
         if previous_period(ids[0].height) == context.boundary {
             return Ok(Self {
                 original,
@@ -207,7 +200,7 @@ impl Debit {
             prior
         } else {
             let ratio = context.scale.ratio();
-            let rounded = read_range(input, u64::MAX)?;
+            let rounded = read_range(input, CAPACITY)?;
             let remainder = read_range(input, ratio.before - 1)?;
             require(
                 prior * Fr::from(ratio.kept) - rounded * Fr::from(ratio.before) == remainder,
@@ -230,10 +223,6 @@ struct DebitMasks {
     moved: Mask,
 }
 
-fn public_ring(ids: &References) -> bool {
-    ids.iter().all(|id| id.index < FIRST_PAYMENT_INDEX)
-}
-
 struct Context {
     scale: DecimalScale,
     boundary: u64,
@@ -253,13 +242,8 @@ impl Context {
             prior: [Fr::zero(); 2],
             moved: [Fr::zero(); 2],
         };
-        let original = if public_ring(ids) {
-            let binding = Binding::public(value) + Binding::hidden(masks.original);
-            binding.encode(out);
-            binding
-        } else {
-            prove_range(value, u64::MAX, masks.original, out, rng)?
-        };
+        // Even a reward-only ring gets the same detached range proof.
+        let original = prove_range(value, CAPACITY, masks.original, out, rng)?;
         if previous_period(ids[0].height) == self.boundary {
             return Ok((
                 Debit {
@@ -285,7 +269,7 @@ impl Context {
             let ratio = self.scale.ratio();
             let (rounded, remainder) = ratio.divide(previous);
             masks.moved = fresh(rng);
-            let rounded = prove_range(rounded, u64::MAX, masks.moved, out, rng)?;
+            let rounded = prove_range(rounded, CAPACITY, masks.moved, out, rng)?;
             let rem_mask = std::array::from_fn(|i| {
                 masks.prior[i] * Fr::from(ratio.kept) - masks.moved[i] * Fr::from(ratio.before)
             });
@@ -303,26 +287,6 @@ impl Context {
     }
 }
 
-// Equal bootstrap rewards fix the amount left for change. A private
-// input still needs a bound on the output after deducting the fee.
-fn limits(rings: &[References], count: usize, fee: u64) -> Result<[Option<u64>; 2]> {
-    require(
-        (1..=2).contains(&count),
-        "expected one or two funded outputs",
-    )?;
-    if rings.len() == 1
-        && rings[0].iter().all(|id| {
-            id.height <= crate::protocol::BOOTSTRAP_HEIGHTS && id.index < FIRST_PAYMENT_INDEX
-        })
-    {
-        let budget = MINER_SHARE
-            .checked_sub(fee)
-            .ok_or(Error("fee exceeds reward"))?;
-        return Ok([(count == 2).then_some(budget), None]);
-    }
-    Ok([Some(u64::MAX); 2])
-}
-
 impl FundingProof {
     // This checks the extra. Callers must also require base validation
     // before recording any result or forwarding the payment.
@@ -336,8 +300,10 @@ impl FundingProof {
                 && tx.outputs().iter().all(|o| o.terms().is_none()),
             "unsupported funding action",
         )?;
-        let rings: Vec<_> = tx.rings().copied().collect();
-        let layout = limits(&rings, tx.outputs().len(), tx.fee())?;
+        require(
+            (1..=PAYMENT_LIMIT).contains(&tx.outputs().len()),
+            "expected one or two funded outputs",
+        )?;
         let context = Context {
             scale: tx.scale(),
             boundary: tx.expiry_boundary(),
@@ -353,18 +319,16 @@ impl FundingProof {
             balance = balance + debit.effective();
             prior = prior + debit.moved;
         }
-        for (output, limit) in tx.outputs().iter().zip(layout) {
+        for output in tx.outputs() {
             let credit = output
                 .binding
                 .as_deref()
                 .copied()
                 .ok_or(Error("unbound credit"))?;
-            if let Some(limit) = limit {
-                require(
-                    read_range(&mut reader, limit)? == credit,
-                    "wrong bound output",
-                )?;
-            }
+            require(
+                read_range(&mut reader, CAPACITY)? == credit,
+                "wrong bound output",
+            )?;
             balance = balance - credit;
         }
         require(
@@ -390,9 +354,12 @@ fn prove(
     spends: &[Spend],
     rings: &[References],
     openings: &[(u64, Scalar)],
-    fee: u64,
     rng: &mut impl CryptoRngCore,
 ) -> Result<FundingProof> {
+    require(
+        (1..=PAYMENT_LIMIT).contains(&openings.len()),
+        "expected one or two funded outputs",
+    )?;
     let context = Context {
         scale: chain.next_scale(),
         boundary: previous_period(chain.next_height()),
@@ -413,12 +380,9 @@ fn prove(
             prior[j] += masks.moved[j];
         }
     }
-    let layout = limits(rings, openings.len(), fee)?;
-    for (&(value, mask), limit) in openings.iter().zip(layout) {
+    for &(value, mask) in openings {
         let masks = [compact::audit_mask(mask); 2];
-        if let Some(limit) = limit {
-            prove_range(value, limit, masks, &mut wire, rng)?;
-        }
+        prove_range(value, CAPACITY, masks, &mut wire, rng)?;
         for j in 0..2 {
             total[j] -= masks[j];
         }
@@ -490,7 +454,7 @@ pub(crate) fn pay(
         outputs.push(output);
         openings.push((value, mask));
     }
-    let extra = prove(chain, spends, &rings, &openings, fee, rng)?;
+    let extra = prove(chain, spends, &rings, &openings, rng)?;
     let tx = finish(
         chain,
         spends,
@@ -553,13 +517,16 @@ mod tests {
         copy.debit = Some(Box::new(*key + G1::generator()));
         assert!(copy.open(&owner, strand, Role::Ordinary).is_none());
         copy.debit = Some(key);
-        copy.binding = Some(Box::new(Binding::opening(43, mask)));
+        copy.binding = Some(Box::new(Binding::normalized(43, mask)));
         assert!(copy.open(&owner, strand, Role::Ordinary).is_none());
         let mut bad = bytes.clone();
-        bad[180] = 0;
-        assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
-        bad[180] = 8;
-        bad[181..].fill(0xff);
+        let tag = 3 * WIDTH + 24;
+        for retired in 8..=13 {
+            bad[tag] = retired;
+            assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
+        }
+        bad[tag] = bytes[tag];
+        bad[tag + 1..].fill(0xff);
         assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
         assert!(Output::read_payment(&mut Reader::new(&bytes[..bytes.len() - 1]), scale).is_err());
     }

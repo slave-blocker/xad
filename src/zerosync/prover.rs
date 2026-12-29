@@ -41,19 +41,8 @@ impl Node {
         let prior = self.zerosync();
         #[cfg(feature = "paid-checkpoints")]
         let prior = self.history.watermark();
-        let mut view = View {
-            heights: self.history.heights(),
-            tips: self.tips(),
-            anchors: Strand::all().map(|s| self.ledger(s).period_anchor()),
-        };
-        if let Some(previous) = prior {
-            for (height, &old) in view.heights.iter_mut().zip(previous.heights()) {
-                *height = super::protocol::advance(old, *height)
-                    .ok_or(crate::Error("invalid ZeroSync height transition"))?;
-            }
-        }
         #[cfg(feature = "paid-checkpoints")]
-        if prior.is_none() {
+        let Some(previous) = prior else {
             // The first recursive statement always roots at native genesis,
             // even if the native network has already produced masters.
             return Ok(ProvingRequest {
@@ -64,11 +53,20 @@ impl Node {
                 timestamp: 0,
                 previous: None,
             });
-        }
+        };
+        let heights = self.checkpoint_heights(prior)?;
+        #[cfg(feature = "paid-checkpoints")]
+        super::protocol::paid::paid_coverage(previous.heights(), &heights).map_err(crate::Error)?;
+        #[cfg(not(feature = "paid-checkpoints"))]
         crate::require(
-            prior.map_or([0; 8], |p| *p.heights()) != view.heights,
+            prior.map_or([0; 8], |p| *p.heights()) != heights,
             "no new masters to checkpoint",
         )?;
+        let view = View {
+            heights,
+            tips: self.tips(),
+            anchors: Strand::all().map(|s| self.ledger(s).period_anchor()),
+        };
         let mut timestamp = prior.map_or(0, |p| p.state.last.timestamp());
         for strand in Strand::all() {
             let chain = self.ledger(strand);
@@ -130,7 +128,7 @@ impl ProvingRequest {
             let (state, receipt) = verify_packet(&bytes)?;
             previous_journal = receipt.journal.bytes.clone();
             builder.add_assumption(receipt);
-            state
+            state.state
         } else {
             genesis()
         };
@@ -178,7 +176,7 @@ impl ProvingRequest {
         wire[8..12].copy_from_slice(&length.to_le_bytes());
         let (verified, _) = verify_packet(&wire)?;
         ensure!(
-            verified == state,
+            verified.state == state,
             "ZeroSync guest disagreed with native replay"
         );
         Ok((wire, report))

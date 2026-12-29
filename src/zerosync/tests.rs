@@ -1,5 +1,5 @@
 use super::protocol::{MAX_HEIGHT, PERIOD, Record, State, advance, label, meets_target, sha256d};
-use super::{Checkpoint, genesis};
+use super::{Statement, genesis};
 use crate::protocol::{LOOP_START, STANDARD_MONTH, next_height};
 
 // One synthetic strand advances one month per record. These tests run
@@ -131,14 +131,14 @@ fn exact_target_and_checked_work() {
 
 #[test]
 fn work_outranks_count() {
-    fn candidate(count: u64, work: u8) -> Checkpoint {
+    fn candidate(count: u64, work: u8) -> Statement {
         let mut state = initial();
         state.count = count;
         state.work[39] = work;
-        Checkpoint {
+        Statement {
             state,
-            wire: Default::default(),
-            discarded: [false; 8],
+            #[cfg(feature = "paid-checkpoints")]
+            payee: [0; super::protocol::paid::ADDRESS],
         }
     }
     let short = candidate(2, 64);
@@ -152,10 +152,10 @@ fn work_outranks_count() {
 fn paid_siblings_rank_by_total_coverage_before_id() {
     // Use synthetic statements to make the ID tie-break disagree with
     // coverage and to exercise sums beyond u64. No receipt is imported.
-    let mut a = Checkpoint {
+    let mut a = Statement {
         state: initial(),
-        wire: Default::default(),
-        discarded: [false; 8],
+        #[cfg(feature = "paid-checkpoints")]
+        payee: [0; super::protocol::paid::ADDRESS],
     };
     a.state.count = 2;
     let mut b = a.clone();
@@ -184,22 +184,53 @@ fn paid_siblings_rank_by_total_coverage_before_id() {
 #[cfg(feature = "paid-checkpoints")]
 #[test]
 fn paid_cut_drops_pending_offer_without_forgetting_settlement() -> crate::Result<()> {
-    use crate::{
-        block::Block, codec::Decode, ledger::Ledger, node::Node, protocol::Strand, ticket::RandomX,
-    };
+    use super::fixture;
+    use crate::{ledger::Ledger, node::Node, protocol::Strand, ticket::RandomX};
     let mut node = Node::new();
-    let first = Block::from_bytes(include_bytes!("../../tests/paid/first.block"))?;
-    let root = first.master().checkpoint_id();
-    node.accept(first, &mut RandomX::new()?, 1_800_000_000)?;
-    assert!(node.import_zerosync(include_bytes!("../../tests/paid/next.packet"))?);
-    assert_eq!(node.paid_terms()?, (1, 1));
+    fixture::replay(&mut node, &mut RandomX::new()?)?;
+    let root = node.settled_checkpoint().unwrap().id();
+    assert!(node.import_zerosync(fixture::NEXT)?);
+    assert_eq!(node.paid_terms()?, (20, 20));
     // Advance a side strand to a synthetic cut. The pending proof names
     // its original genesis tip, which is now outside the retained view.
-    let side = Strand::new(2)?;
+    let side = Strand::new(1)?;
     *node.history.ledger_mut(side) =
         Ledger::test_parent_at_cut(side, crate::protocol::HISTORY_LIMIT, 0, Default::default())?;
     node.retain_zerosync();
     assert!(node.checkpoint.is_some());
     assert_eq!(node.zerosync().unwrap().id(), root);
     Ok(())
+}
+
+#[cfg(feature = "paid-checkpoints")]
+#[test]
+fn paid_guest_requires_twenty_combined_masters_on_every_successor() {
+    let mut prior = initial();
+    let payee = [0; super::protocol::paid::ADDRESS];
+    let root = genesis();
+    assert!(root.paid_template(&root.last.view, 0, &payee).is_ok());
+    for count in [1, 2, 17] {
+        prior.count = count;
+        // A nonzero baseline and a logical rollover on one strand.
+        prior.last.view.heights = [100; 8];
+        prior.last.view.heights[0] = MAX_HEIGHT;
+        for (deltas, eligible) in [
+            ([0, 0, 0], false),
+            ([1, 0, 0], false),
+            ([9, 6, 4], false),
+            ([9, 6, 5], true),
+            ([20, 0, 0], true),
+            ([0, 20, 0], true),
+            ([9, 7, 5], true),
+        ] {
+            let mut view = prior.last.view.clone();
+            for (i, delta) in deltas.into_iter().enumerate() {
+                if delta > 0 {
+                    view.heights[i] += delta;
+                    view.tips[i] = [i as u8 + 1; 32];
+                }
+            }
+            assert_eq!(prior.paid_template(&view, 100, &payee).is_ok(), eligible);
+        }
+    }
 }

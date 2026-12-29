@@ -4,6 +4,8 @@ use crate::protocol::{BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, HISTORY_LIMIT, RETA
 use rand_core::OsRng;
 use std::collections::BTreeMap;
 
+mod privacy;
+
 pub(super) struct Chain {
     pub(super) ages: crate::protocol::SpendAges,
     pub(super) height: u64,
@@ -13,9 +15,24 @@ pub(super) struct Chain {
     pub(super) scale: DecimalScale,
     pub(super) outputs: BTreeMap<OutputId, Output>,
     pub(super) seats: BTreeMap<OutputId, FerryState>,
+    // A sparse test parent has no historical masters. Pin the exact
+    // construction and directory instead of accepting arbitrary groups.
+    pub(super) construction: Option<(crate::ledger::FerryCertificate, Hash)>,
 }
 
 impl View for Chain {
+    fn check_construction(
+        &self,
+        proof: crate::ledger::FerryCertificate,
+        _: OutputId,
+        directory: Hash,
+    ) -> Result<()> {
+        require(
+            self.construction == Some((proof, directory)),
+            "incorrect test construction",
+        )
+    }
+
     fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
         self.seats.get(&id).copied()
     }
@@ -74,6 +91,7 @@ impl Chain {
             scale,
             outputs: BTreeMap::new(),
             seats: BTreeMap::new(),
+            construction: None,
         };
         for i in 0..RING_SIZE {
             let at = if height <= RETAIN {
@@ -154,7 +172,7 @@ fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
     tx.verify(&chain)?;
 
     let mut legacy = tx.bytes();
-    legacy[0] = 9;
+    legacy[0] = 10;
     assert!(Transaction::from_bytes(&legacy).is_err());
     for fee in [0, crate::amount::CAPACITY, u64::MAX] {
         let mut wrong = tx.clone();
@@ -320,13 +338,13 @@ fn swaps_cannot_move_a_lock_across_the_horizon() {
         let mut payments = [Payment::ordinary(account.address(), 399)];
         assert_eq!(
             build(&chain, &[], &[spend], &mut payments, 1, &mut OsRng).err(),
-            Some(Error("older inputs require a renewal batch"))
+            Some(Error("older inputs require a renewal"))
         );
     }
 }
 
 #[test]
-fn only_renewal_members_can_use_a_registered_ring_from_one_month() -> Result<()> {
+fn payment_rules_stay_separate_from_one_month_renewal_rings() -> Result<()> {
     let owner = Account::generate(&mut OsRng);
     let mut chain = Chain::new(61, 0, &owner);
     let ring: References = std::array::from_fn(|i| OutputId {
@@ -380,7 +398,7 @@ fn only_renewal_members_can_use_a_registered_ring_from_one_month() -> Result<()>
 }
 
 #[test]
-fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
+fn old_reward_requires_an_explicit_renewal_even_after_a_reduction() -> Result<()> {
     let owner = Account::generate(&mut OsRng);
     let mut chain = Chain::new(HISTORY_LIMIT + 1, 100, &owner);
     let id = *chain.outputs.keys().next().unwrap();
@@ -404,7 +422,7 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
             &mut OsRng
         )
         .err(),
-        Some(Error("older inputs require a renewal batch"))
+        Some(Error("older inputs require a renewal"))
     );
     assert_eq!(old.units(chain.scale)?, 999);
     // A confirmed ring still cannot be settled as an individual member.
@@ -441,13 +459,11 @@ fn old_reward_requires_a_signed_batch_even_after_a_reduction() -> Result<()> {
     let index = chain.outputs.keys().copied().collect::<Vec<_>>();
     assert!(select::rings(&index, &[current_id], chain.height, &mut OsRng).is_err());
     for i in 1..RING_SIZE {
-        let (mut decoy, mask) = Payment::ordinary(owner.address(), net).seal(
+        let (decoy, _) = Payment::ordinary(owner.address(), net).seal(
             chain.strand(),
             chain.scale,
             &mut OsRng,
         )?;
-        decoy.bounds = tx.outputs()[0].bounds;
-        decoy.binding = Some(Box::new(fail_stop::funding::Binding::normalized(net, mask)));
         chain.outputs.insert(
             OutputId {
                 index: FIRST_PAYMENT_INDEX + i as u32,
@@ -495,7 +511,21 @@ fn multi_input_payment_and_change() {
             Payment::ordinary(owner.address(), 1299),
         ],
     );
-    assert!(tx.outputs().iter().all(|o| o.bounds.is_some()));
+    assert!(tx.outputs().iter().all(|o| o.binding.is_some()));
+    assert!(tx.outputs()[0].first_split);
+    assert!(!tx.outputs()[1].first_split);
+    for i in 0..2 {
+        let mut bad = tx.clone();
+        bad.core.outputs[i].first_split = !bad.core.outputs[i].first_split;
+        assert_eq!(
+            Transaction::from_bytes(&bad.bytes()).err(),
+            Some(Error("wrong credit split marker"))
+        );
+        assert_eq!(
+            compact::verify(&chain, &bad, &tx.core.proofs[0].funding),
+            Err(Error("wrong credit split marker"))
+        );
+    }
     let mut broken = tx.clone();
     broken.core.proofs[0].funding = FundingProof::from_bytes(&[1]).unwrap();
     assert!(broken.verify(&chain).is_err());

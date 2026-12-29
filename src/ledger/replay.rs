@@ -159,7 +159,9 @@ impl Replay {
         for block in &self.blocks {
             #[cfg(feature = "paid-checkpoints")]
             {
-                if let Some(proof) = ledger.resolve_checkpoint(block.master())? {
+                if let Some(proof) =
+                    ledger.resolve_checkpoint(block.master(), block.checkpoint_statement())?
+                {
                     let history =
                         history.ok_or(Error("paid replay requires verified side history"))?;
                     history.check_paid_master(block.master(), proof, true)?;
@@ -187,6 +189,7 @@ impl Ledger {
     pub(crate) fn stage_retained(
         &self,
         window: u64,
+        zerosync_window: u64,
         mut fetch: impl FnMut(&SignedMaster) -> Result<Block>,
         engine: &mut impl VerifyWork,
         now: u64,
@@ -202,6 +205,7 @@ impl Ledger {
             .map_or_else(|| Self::genesis(self.strand), SignedMaster::parent);
         let mut staged = Self::start_replay(self.strand, boundary, parent, self.entries.len())?;
         staged.set_slave_window(window)?;
+        staged.set_zerosync_window(zerosync_window)?;
         for master in self.masters() {
             staged.append_confirmed(fetch(master)?, engine, now)?;
         }
@@ -272,16 +276,32 @@ impl Ledger {
             self.entries.len(),
         )?;
         check.window = 0;
+        #[cfg(feature = "paid-checkpoints")]
+        check.set_zerosync_window(0)?;
         let parent_height = check.height;
         let mut verified_transactions = 0;
         for entry in &self.entries {
-            let block = match &entry.block {
-                Stored::Full(b) => b.clone(),
-                Stored::Compact(record) => {
-                    let recovered = fetch(entry.block.master())?;
+            let block = if let Some(full) = entry.block.full() {
+                full.clone()
+            } else {
+                let recovered = fetch(entry.block.master())?;
+                if let Some(record) = entry.block.compact() {
                     record.check_recovered(&recovered)?;
-                    Arc::new(recovered)
                 }
+                #[cfg(feature = "paid-checkpoints")]
+                if entry.block.missing_proof_bytes() != 0 {
+                    let slot = entry
+                        .block
+                        .master()
+                        .checkpoint_slave_index()
+                        .expect("pruned proof slot");
+                    entry.block.check_recovered_proof(
+                        recovered
+                            .slave(slot)
+                            .ok_or(Error("missing recovered checkpoint"))?,
+                    )?;
+                }
+                Arc::new(recovered)
             };
             verified_transactions += block.transaction_count();
             check.append_stored(Stored::Full(block), engine, now)?;

@@ -81,12 +81,10 @@ fn timings() -> Result<()> {
     };
     #[cfg(feature = "paid-checkpoints")]
     let (now, packet, payee) = {
-        use xad::block::Block;
-        use xad::codec::Decode;
-        let now = 1_800_000_120;
-        let first = Block::from_bytes(include_bytes!("../tests/paid/first.block"))?;
-        node.accept(first, &mut engine, now)?;
-        let packet = include_bytes!("../tests/paid/next.packet");
+        use paid_demo::fixture;
+        let now = fixture::NOW + 120;
+        fixture::replay(&mut node, &mut engine)?;
+        let packet = fixture::NEXT;
         let payee = xad::zerosync::Checkpoint::verify(packet)?.beneficiary();
         (now, packet, payee)
     };
@@ -144,37 +142,32 @@ fn timings() -> Result<()> {
 fn time_bootstrap(mut source: Node, engine: &mut RandomX, now: u64) -> Result<()> {
     use std::time::Duration;
     use xad::network::Network;
-    use xad::protocol::{STRANDS, Strand};
+    use xad::protocol::Strand;
     use xad::ticket::Candidate;
     use xad::wallet::Wallet;
+    use xad::zerosync::MIN_CHECKPOINT_MASTERS;
 
-    // Settle the saved successor, then mine one ordinary master on each
-    // remaining strand. Exclude all setup and mining from the measurement.
+    // The batch already spans seven strands. Settle on the remaining
+    // strand before starting the timer.
     let miner = Wallet::new();
     let payer = source.mining_checkpoint()?.paying_strand();
-    for count in 1..STRANDS {
-        let settle = count == 1;
-        let difficulties = source.difficulties()?;
-        let solution = loop {
-            let mut candidate = Candidate::new(source.tips(), &mut rand_core::OsRng);
-            if settle {
-                candidate.bind_checkpoint(&source)?;
-            }
-            if let Ok(solution) = candidate.attempt(0, &difficulties, engine)
-                && (!settle || solution.strand() == payer)
-                && source.ledger(solution.strand()).height() == 0
-            {
-                break solution;
-            }
-        };
-        let block = source.assemble(solution, now, &miner)?;
-        source.accept(block, engine, now)?;
-    }
-    ensure!(source.ledger(payer).audit_supply()?.prover_issued == 1);
+    let difficulties = source.difficulties()?;
+    let solution = loop {
+        let mut candidate = Candidate::new(source.tips(), &mut rand_core::OsRng);
+        candidate.bind_checkpoint(&source)?;
+        if let Ok(solution) = candidate.attempt(0, &difficulties, engine)
+            && solution.strand() == payer
+        {
+            break solution;
+        }
+    };
+    let block = source.assemble(solution, now, &miner)?;
+    source.accept(block, engine, now)?;
+    ensure!(source.ledger(payer).audit_supply()?.prover_issued == MIN_CHECKPOINT_MASTERS);
     ensure!(
         Strand::all()
             .into_iter()
-            .all(|s| source.ledger(s).height() == 1)
+            .all(|s| source.ledger(s).height() > 0)
     );
     let mut network = Network::default();
     network.add(0, source)?;
@@ -193,12 +186,13 @@ fn time_bootstrap(mut source: Node, engine: &mut RandomX, now: u64) -> Result<()
                 .ledger(payer)
                 .audit_supply()?
                 .prover_issued
-                == 1
+                == MIN_CHECKPOINT_MASTERS
         );
     }
     samples.sort_unstable();
     println!(
-        "5 fresh nodes, one peer, 8 masters, warm RandomX, median ZeroSync bootstrap {:?}",
+        "5 fresh nodes, one peer, {} masters, warm RandomX, median ZeroSync bootstrap {:?}",
+        MIN_CHECKPOINT_MASTERS + 1,
         samples[2]
     );
     Ok(())

@@ -10,6 +10,8 @@ pub struct FerryReservation {
 }
 
 impl FerryReservation {
+    pub(crate) const WIRE_BYTES: usize = 12 + 4 + 104;
+
     pub fn output(&self) -> OutputId {
         self.output
     }
@@ -71,6 +73,15 @@ impl Decode for FerryReservation {
 }
 
 impl Transaction {
+    pub fn registration_burn(&self) -> u64 {
+        self.ferry_registrations().len() as u64 * REGISTRATION_BURN
+    }
+
+    /// Only the fee above the burn is available to the block miner.
+    pub fn miner_fee(&self) -> u64 {
+        self.fee().saturating_sub(self.registration_burn())
+    }
+
     pub fn ferry_registrations(&self) -> &[FerryReservation] {
         match &self.projection {
             Projection::Registration(seats) => seats,
@@ -117,7 +128,7 @@ impl Transaction {
                     "unconfirmed or redeemed ferry seat",
                 );
             }
-            Projection::Current => return Ok(()),
+            Projection::Current | Projection::Solo(_) => return Ok(()),
         }
         effects.seats = self.ferry_changes();
         effects.check_seats(view)?;
@@ -142,7 +153,7 @@ fn ferry_work_and_ownership_bind_one_sealed_receipt() -> Result<()> {
     view.seats.remove(&id);
     let pass = FerryReservation::new(&view, &spend)?;
     let bytes = pass.bytes();
-    assert_eq!(bytes.len(), 120);
+    assert_eq!(bytes.len(), FerryReservation::WIRE_BYTES);
     assert!(FerryReservation::from_bytes(&bytes[..119]).is_err());
     let pass = FerryReservation::from_bytes(&bytes)?;
     pass.verify(&view)?;
@@ -174,7 +185,16 @@ fn ferry_work_and_ownership_bind_one_sealed_receipt() -> Result<()> {
     view.seats.insert(id, FerryState::Registered);
     view.seats.remove(&people[0].0.id);
     assert_eq!(
-        RenewalSubmission::make(&view, &dir, spend, to, RENEWAL_FEE, WorkLevel::default()).err(),
+        RenewalSubmission::make(
+            &view,
+            &dir,
+            spend,
+            to,
+            RENEWAL_FEE,
+            WorkLevel::default(),
+            super::tests::SPARSE_PLAN
+        )
+        .err(),
         Some(Error("unconfirmed or redeemed ferry seat"))
     );
     assert!(

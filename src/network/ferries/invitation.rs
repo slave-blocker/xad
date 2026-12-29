@@ -3,7 +3,6 @@
 use super::{Network, Peer};
 use crate::codec::{Decode, Encode, Reader};
 use crate::node::{FerryProposal, FerryReceipt};
-use crate::protocol::Strand;
 use crate::relay::MAX_PEERS;
 use crate::transaction::FerryRoster;
 use crate::{Hash, Result, require};
@@ -52,39 +51,6 @@ impl Decode for FerryInvitation {
 }
 
 impl Network {
-    /// Retain explicit advertisements for wallet discovery, including
-    /// sparse rosters. Repeated work by one collector replaces one record.
-    pub fn advertise_ferry(&mut self, collector: Peer, invitation: FerryInvitation) -> Result<()> {
-        self.verify_ferry_invitation(collector, collector, &invitation)?;
-        let proposal = invitation.proposal();
-        let key = (proposal.strand(), proposal.roster().directory());
-        let node = &self.nodes[&collector];
-        let ads = self.invitations.entry(collector).or_default();
-        ads.retain(|(strand, _), old| node.ledger(*strand).tip() == old.proposal.tip());
-        require(
-            ads.contains_key(&key) || ads.len() < 512,
-            "ferry advertisement limit",
-        )?;
-        ads.insert(key, invitation);
-        Ok(())
-    }
-
-    /// The links, session keys and tip may have changed since publication.
-    pub(crate) fn ferry_advertisement(
-        &self,
-        local: Peer,
-        collector: Peer,
-        strand: Strand,
-        directory: Hash,
-    ) -> Option<usize> {
-        let advertisement = self
-            .invitations
-            .get(&collector)?
-            .get(&(strand, directory))?;
-        self.verify_ferry_invitation(local, collector, advertisement)
-            .ok()
-    }
-
     pub fn invite_ferry(
         &self,
         collector: Peer,
@@ -93,6 +59,33 @@ impl Network {
     ) -> Result<FerryInvitation> {
         let source = self.node(collector)?;
         let proposal = source.propose_ferry(partition, roster)?;
+        self.gather_receipts(collector, proposal)
+    }
+
+    /// Ask neighbors to acknowledge the very proposal that was sent back
+    /// to the first interested wallet. Each receipt set uses current links.
+    pub fn confirm_ferry(
+        &self,
+        collector: Peer,
+        partition: Hash,
+        roster: &FerryRoster,
+    ) -> Result<FerryInvitation> {
+        let proposal = roster
+            .seats()
+            .iter()
+            .find_map(|seat| {
+                self.ferry_proposal(collector, seat.strand(), partition, seat.output())
+            })
+            .ok_or(crate::Error("missing worked ferry proposal"))?;
+        require(
+            proposal.roster().directory() == roster.directory(),
+            "wrong worked ferry proposal",
+        )?;
+        self.gather_receipts(collector, proposal.clone())
+    }
+
+    fn gather_receipts(&self, collector: Peer, proposal: FerryProposal) -> Result<FerryInvitation> {
+        let source = self.node(collector)?;
         let wire = proposal.bytes();
         let mut receipts = BTreeMap::new();
         let mut seen = BTreeSet::from([source.template_key().compress()]);

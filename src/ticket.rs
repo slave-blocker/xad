@@ -133,7 +133,8 @@ impl Ticket {
         require(self.parent(strand) == parent, "wrong ticket parent")?;
         #[cfg(feature = "paid-checkpoints")]
         require(
-            self.checkpoint != [0; 32] || self.covered == 0,
+            (self.checkpoint != [0; 32] || self.covered == 0)
+                && crate::protocol::valid_checkpoint_amount(self.covered),
             "invalid checkpoint ticket",
         )?;
         let digest = match merged {
@@ -248,7 +249,7 @@ impl Solution {
     }
     pub(crate) fn extra_bytes(&self) -> usize {
         #[cfg(feature = "paid-checkpoints")]
-        let extra = crate::zerosync::attachment_bytes(self.attachment().map(AsRef::as_ref));
+        let extra = crate::block::checkpoint_bytes(self.attachment().map(AsRef::as_ref));
         #[cfg(not(feature = "paid-checkpoints"))]
         let extra = 0;
         extra

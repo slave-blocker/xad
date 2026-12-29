@@ -399,6 +399,157 @@ fn reward_release_requires_sixty_and_tracks_the_spending_ticket() -> Result<()> 
 }
 
 #[test]
+fn public_renewal_needs_only_one_wallet_and_an_ordinary_block_after_wrap() -> Result<()> {
+    use crate::protocol::{MAX_HEIGHT, OutputId, REWARD_AGE, subsidy};
+    use crate::transaction::{RENEWAL_FEE, Transaction, WorkLevel};
+
+    let mut node = Node::new();
+    let local = Strand::new(0)?;
+    let side = Strand::new(1)?;
+    let mut owner = Wallet::new();
+    let receiver = Wallet::new();
+    let miner = Wallet::new();
+    let last = Block::assemble(
+        test_solution_for(node.tips(), local),
+        120,
+        owner.address(),
+        Packing::for_test(
+            MAX_HEIGHT,
+            crate::amount::DecimalScale::at_height(MAX_HEIGHT),
+            600_000,
+        ),
+        &mut OsRng,
+    )?;
+    let id = OutputId {
+        height: MAX_HEIGHT,
+        index: 0,
+    };
+    let gross = last.master().reward_amount(id.index).unwrap();
+    *node.history.ledger_mut(local) = Ledger::test_retained_close(last)?;
+    node.history.index = super::ConfirmationIndex::build(&node.history)?;
+    assert!(
+        owner
+            .renew_public(node.ledger(local), id, owner.address(), RENEWAL_FEE)
+            .is_err()
+    );
+    // Mature the last retained coinbase while the new period is still empty.
+    for i in 1..REWARD_AGE {
+        let tips = node.tips();
+        mine(&mut node, side, tips, 120 * i, &miner)?;
+    }
+    let view = node.ledger(local);
+    let first = view.next_height();
+    let before = view.supply();
+    let previous = view.pool_balance(MAX_HEIGHT).unwrap();
+    assert_eq!(owner.balance(view)?.spendable, 0);
+    assert!(!view.ferry_registered(id));
+    assert!(
+        owner
+            .renew(view, id, receiver.address(), RENEWAL_FEE, &owner, 1)
+            .is_err()
+    );
+    assert!(
+        receiver
+            .renew_public(view, id, receiver.address(), RENEWAL_FEE)
+            .is_err()
+    );
+    assert!(owner.renew_public(view, id, receiver.address(), 1).is_err());
+    assert!(
+        owner
+            .renew_public(view, id, receiver.address(), gross)
+            .is_err()
+    );
+    owner.set_work_level(WorkLevel::new(1)?);
+    let tx = owner.renew_public(view, id, receiver.address(), RENEWAL_FEE)?;
+    let bytes = tx.bytes();
+    let tx = Transaction::from_bytes(&bytes)?;
+    assert_eq!(tx.bytes(), bytes);
+    assert_eq!(tx.public_renewal_amount(), Some(gross));
+    assert_eq!(tx.work_level().level(), 1);
+    assert_eq!(tx.migration(), gross);
+    assert_eq!(tx.miner_fee(), RENEWAL_FEE);
+    assert_eq!(tx.registration_burn(), 0);
+    assert!(tx.renewal_commitment().is_none() && tx.ferry_certificate().is_none());
+    assert_eq!(tx.references().count(), crate::RING_SIZE);
+    assert_eq!(tx.images().count(), 1);
+    assert_eq!(tx.outputs().len(), 1);
+    view.validate_transaction(&tx)?;
+    let other = owner.renew_public(view, id, owner.address(), RENEWAL_FEE + 1)?;
+    node.submit(tx.clone(), 0)?;
+    assert!(node.submit(other, 0).is_err());
+    node.tick(600_000);
+    assert!(node.public_transaction(local, &tx.id()).is_some());
+    assert_eq!(node.public_ferries(local).count(), 0);
+    let parent = node.ledger(local).clone();
+    let tips = node.tips();
+    let paid = mine(&mut node, local, tips, 240, &miner)?;
+    crate::ledger::check_pruned_solo(&paid, &parent, &mut Work)?;
+    assert_eq!(paid.transactions().next().unwrap().id(), tx.id());
+    assert_eq!(paid.master().public_renewals(), 1);
+    assert_eq!(paid.master().renewal_batches(), 0);
+    assert!(paid.master().renewals().is_empty());
+    assert_eq!(paid.reward(), subsidy(first) + RENEWAL_FEE);
+    assert_eq!(paid.master().pool().burned(), 0);
+    let chain = node.ledger(local);
+    assert_eq!(chain.pool_balance(MAX_HEIGHT), Some(previous - gross));
+    assert_eq!(chain.pool_balance(first), Some(subsidy(first) + gross));
+    assert_eq!(chain.supply().remaining, before.remaining + subsidy(first));
+    assert_eq!(chain.supply().burned, before.burned);
+    assert!(
+        owner
+            .renew_public(chain, id, owner.address(), RENEWAL_FEE)
+            .is_err()
+    );
+    assert!(chain.validate_transaction(&tx).is_err());
+    assert_eq!(
+        receiver.balance(chain)?.total,
+        u128::from(gross - RENEWAL_FEE)
+    );
+    assert_eq!(receiver.balance(chain)?.spendable, 0);
+    node.set_slave_window(local, 0)?;
+    let chain = node.ledger(local);
+    assert!(chain.block(first).is_none());
+    assert!(!chain.ferry_confirmed_at(first, &tx.id()));
+    assert!(chain.ferry_certificates_at(first)?.is_empty());
+    assert_eq!(
+        receiver.balance(chain)?.total,
+        u128::from(gross - RENEWAL_FEE)
+    );
+    assert!(
+        owner
+            .renew_public(chain, id, owner.address(), RENEWAL_FEE)
+            .is_err()
+    );
+    // Let the new receipt and the current decoys mature. Spend the net
+    // payment from the pruned master through the ordinary wallet path.
+    for i in 1..REWARD_AGE {
+        let tips = node.tips();
+        mine(&mut node, local, tips, 240 + 120 * i, &miner)?;
+    }
+    let chain = node.ledger(local);
+    let net = gross - RENEWAL_FEE;
+    assert_eq!(receiver.balance(chain)?.spendable, u128::from(net));
+    let renewed = receiver.coins(chain)?[0].id;
+    assert!(
+        receiver
+            .renew_public(chain, renewed, receiver.address(), RENEWAL_FEE)
+            .is_err()
+    );
+    let beneficiary = Wallet::new();
+    let payment = receiver.send(chain, beneficiary.address(), net - 1, 1)?;
+    assert_eq!(payment.migration(), 0);
+    assert_eq!(payment.public_renewal_amount(), None);
+    node.submit(payment, 600_000)?;
+    let tips = node.tips();
+    mine(&mut node, local, tips, 240 + 120 * REWARD_AGE, &miner)?;
+    assert_eq!(
+        beneficiary.balance(node.ledger(local))?.total,
+        u128::from(net - 1)
+    );
+    Ok(())
+}
+
+#[test]
 fn last_payment_and_reward_mature_before_ferry_registration_after_wrap() -> Result<()> {
     use crate::protocol::{FIRST_PAYMENT_INDEX, MAX_HEIGHT, OutputId, REWARD_AGE};
 
@@ -494,6 +645,22 @@ fn last_payment_and_reward_mature_before_ferry_registration_after_wrap() -> Resu
     let resume = miner.renew(view, reward, receiver.address(), 5, &miner, 2)?;
     assert!(resume.registration().is_none());
     assert_eq!(plan.seat(), resume.seat());
+
+    // A confirmed seat never commits the owner to boarding. The same
+    // input can still be spent independently, with its own signed fee.
+    let burned = view.supply().burned;
+    let public = miner.renew_public(view, reward, receiver.address(), 5)?;
+    let gross = public.migration();
+    node.submit(public, 0)?;
+    let tips = node.tips();
+    let settled = mine(&mut node, local, tips, 480, &miner)?;
+    assert_eq!(settled.master().public_renewals(), 1);
+    assert_eq!(settled.master().pool().miner_fees(), 5);
+    let view = node.ledger(local);
+    assert_eq!(view.supply().burned, burned);
+    assert_eq!(receiver.balance(view)?.total, u128::from(gross - 5));
+    assert!(view.ferry_registered(reward));
+    assert!(miner.check_ferry(view, reward, 2).is_err());
     Ok(())
 }
 

@@ -9,34 +9,37 @@ currently spendable by wallets.
 
 Let a period contain 345,600 masters. Let `L` be the [retained limit](../amount.rs).
 Use integer atoms throughout. Let `A` be the previous period's balance at
-its close, `M` the gross amount transferred out of that balance by renewal
-batches during the next period, and `R` the sum of miner subsidies and
+its close, `M` the gross amount transferred out of that balance by solo
+renewals and ferries during the next period, and `R` the sum of miner subsidies and
 [settled prover payments](../../zerosync/PAID.md) in the next period.
+Let `B` count atoms burned by registrations in that period, one per seat.
 The default reserve includes the next period of tail subsidies plus
 room for one maximum-span prover payment.
 
 At genesis both pools are zero. Within each period, after any prefix with
-gross transfers `m` and subsidies `r`, the pools contain
+gross transfers `m`, subsidies `r` and registration burns `b`, the pools contain
 
 ```text
 previous = A - m
-current  = r + m
+current  = r + m - b
 ```
 
 Each master consumes the entire current carry and deducts its migration
-from the previous pool. It credits the sum plus exactly its subsidy. The
-coinbase includes fees that the payments already funded. Adding fees a
-second time would create value. These operations preserve the two equations
-by induction on the masters. Neither pool may become negative.
+from the previous pool. It credits the sum plus issuance less the burn.
+The signed [master pool](../pool/mod.rs) commits to the burn in bits 2–30
+of its layout word. Validators count seats in the registration transactions
+and check that the burn matches. The miner gets the subsidy plus signed
+fees less this burn. Settlement bids come from the old receipts and appear
+exactly once in the miner's reward. Neither pool may become negative.
 
-At the last master of the period, include its transfers and subsidy first.
+At the last master of the period, include its transfers, subsidy and burn first.
 The previous pool expires. The public reduction and closing stock are
 
 ```text
 expired   = A - M
-reduction = max(0, R + M - L)
-closing   = A + R - expired - reduction
-          = min(L, R + M)
+reduction = max(0, R + M - B - L)
+closing   = A + R - expired - reduction - B
+          = min(L, R + M - B)
 ```
 
 The opening balance cancels. The closing stock becomes the next previous
@@ -51,15 +54,17 @@ successor. Only the completed period can import from discarded history.
 Thus, at any tip, the sum of the two live pools equals
 
 ```text
-retained subsidies + gross imports from outside the window - retained cut reduction
+retained subsidies + gross imports from outside the window
+    - retained registration burns - retained cut reduction
 ```
 
 Before the first cut both imports and reduction are zero. The identity
 uses no count of previous cuts, cumulative issuance or historical losses.
 `Supply.issued` counts subsidies in retained masters, including
-`Supply.prover_issued` for the prover portion.
-`expired` and `reduced` describe the latest cut. These three quantities
-cover different intervals. Use the equation above to check live backing.
+`Supply.prover_issued` for the prover portion. `Supply.burned` counts
+registrations in the same window. The boundary stores the burn totals
+of the two periods involved in its cut so replay can check the opening
+and closing balances. `expired` and `reduced` describe the latest cut.
 
 ## Bounded positions in version 8
 
@@ -112,20 +117,28 @@ payments, including their expiry period.
 
 The first opening at height 345,600 includes all initial miner subsidies
 through that height and any prover payments. Later openings are capped
-at `L` and must cover at least the preceding period’s miner subsidies.
+at `L` and must cover at least the preceding period’s miner subsidies
+less that period’s registration burns. `LiveSupply.opening_floor` shows
+the gross subsidy floor before this adjustment.
 A quiet period can have zero imports, since its coinbases supply all 16
 outputs. At offset `t` with minimum local
 ages `p` for payments and `r` for rewards, if `t ≤ min(p, r)` then
-the integer pool model admits fees only from complete
-[batches](../transaction/renewal.rs). Full validation further requires
-earlier paid registrations funded from current-period receipts. A new
-period starts with zero such registrations. Each batch pays at least
-128 atoms. Full validation checks that each of its 64 signed fees is at
-least two atoms. Its gross transfer must exceed their sum. The public
-verifier releases payment and reward holds separately, once per newly
+all fees must come from the older pool. A [public renewal](../transaction/expiry.rs)
+can pay its fee directly in the first master. A [ferry](../transaction/renewal.rs)
+also needs earlier paid registrations funded from current-period receipts.
+
+Each signed payment slave summary uses its allocation byte to count solo
+renewals. It remains zero for slaves without one. A batch still occupies
+a slave with one transaction and 64 key images. With `s` solos and `f`
+ferries, the miner must receive at least `2s + 128f` atoms in fees and
+gross migration must leave at least `s + f` atoms after those minimums.
+Before current outputs can mature, even the actual fees must leave that
+remainder. Full validation checks each signed renewal fee, the positive
+remainder of each disclosure and the exact sum against the old pool.
+The public verifier releases payment and reward holds separately, once per newly
 eligible height.
-Use `PoolLedger::apply_amounts_with_ages`
-to replay both ages.
+Use `PoolLedger::apply_master` to replay the master pool with both ages,
+burns and prover rewards.
 [Confirmation counting](../node/MATURITY.md) separately checks that the
 ticket commits to 10 distinct confirmations for payments and 60 for
 rewards. Local and side confirmations count equally.

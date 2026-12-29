@@ -11,6 +11,28 @@ impl Console {
     pub(super) fn renew(&mut self, words: &[&str]) -> Result<()> {
         let node = self.network.node(self.selected)?;
         match words {
+            ["renew-public", name, s, height, index, args @ ..] => {
+                let chain = node.ledger(strand(s)?);
+                let id = ferries::source(chain, height, index)?;
+                let wallet = self.wallet(name)?;
+                let (recipient, fee) = self.renewal_terms(wallet, args)?;
+                let tx = wallet.renew_public(chain, id, recipient, fee)?;
+                let s = chain.strand();
+                let gross = tx.migration();
+                let net = gross - fee;
+                let txid = tx.id();
+                self.network.submit(self.selected, tx)?;
+                self.stop_ferry_after_public(name, s, id);
+                println!(
+                    "Submitted public renewal {}. Anyone who sees it can read {gross} atoms before fees, a {fee}-atom fee and {net} atoms delivered on confirmation.",
+                    mining::hex(&txid)
+                );
+            }
+            ["renew-public", ..] => {
+                return Err(Error(
+                    "expected renew-public NAME STRAND HEIGHT INDEX [TO] [fee FEE] (reveals the amount)",
+                ));
+            }
             ["renew-share", name, s, height, index, args @ ..] => {
                 let chain = node.ledger(strand(s)?);
                 let id = ferries::source(chain, height, index)?;
@@ -24,13 +46,7 @@ impl Console {
                     let (recipient, fee) = self.renewal_terms(wallet, args)?;
                     wallet.renewal_submission_to_with_fee(chain, id, recipient, fee)?
                 };
-                self.record_signed(
-                    name,
-                    self.selected,
-                    (chain.strand(), id),
-                    chain.period_anchor(),
-                    submission.directory(),
-                );
+                self.record_signed(self.selected, chain.strand(), id, chain.period_anchor());
                 println!("{}", mining::hex(&submission.bytes()));
             }
             ["renew-add", hex] => {
@@ -109,6 +125,9 @@ fn renewal_console_rejects_missing_state_and_malformed_messages() -> Result<()> 
     let id = "11".repeat(32);
     for command in [
         &["renew-add", "00"][..],
+        &["renew-public", "missing", "0", "1"],
+        &["renew-public", "missing", "0", "1", "0"],
+        &["renew-public", "missing", "8", "1", "0", "fee", "2"],
         &["renew-close", "0", "00"],
         &["renew-close", "0", &id],
         &["renew-submit", "0", &id],

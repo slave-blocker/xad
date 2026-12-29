@@ -218,7 +218,7 @@ impl Node {
         self.funding_records(strand)?;
         let chain = self.history.ledger(strand);
         let block = chain
-            .block(height)
+            .payment_block(height)
             .ok_or(Error("need full payment block"))?;
         let mut first = FIRST_PAYMENT_INDEX;
         for tx in block.transactions() {
@@ -299,7 +299,7 @@ impl Node {
             let Some(height) = chain.spend_height(&image) else {
                 continue;
             };
-            let Some(block) = chain.block(height) else {
+            let Some(block) = chain.payment_block(height) else {
                 continue;
             };
             let mut first = FIRST_PAYMENT_INDEX;

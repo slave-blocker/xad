@@ -15,6 +15,15 @@ use crate::{Hash, Result, require};
 pub const SLAVE_TARGET_BYTES: usize = 64 * 1024;
 const SLAVE_HEADER: usize = 8 + 2 + 2; // height, transaction count, reserved
 const SUMMARY_HEADER: usize = size_of::<Hash>() + 2 + 4; // hash, payment and reward counts, image count
+// Every paid ticket carries ID and coverage. First use adds the signed
+// summary, a dedicated slave header, a length and the entire verified packet.
+#[cfg(feature = "paid-checkpoints")]
+pub(crate) fn checkpoint_bytes(receipt: Option<&crate::zerosync::Checkpoint>) -> usize {
+    32 + 8
+        + receipt.map_or(0, |p| {
+            SUMMARY_HEADER + SLAVE_HEADER + 4 + p.as_bytes().len()
+        })
+}
 const TICKET: usize = STRANDS * size_of::<Hash>() + WIDTH + 8;
 const REWARD_OUTPUT: usize = 3 * WIDTH + 76 + 8 + 1 + 48; // commitment, delivery, epoch, tag and debit key
 // Coinbase total and the mandatory final slave summary are on the master.
@@ -89,7 +98,7 @@ pub(crate) struct Packing {
     pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
     fee_budget: u64,
-    has_batch: bool,
+    has_migration: bool,
     payment_outputs: usize,
     remaining: usize,
     weight: usize,
@@ -147,7 +156,7 @@ impl Packing {
             scale,
             ages: SpendAges::default(),
             bodies: Vec::new(),
-            has_batch: false,
+            has_migration: false,
             payment_outputs: 0,
             carry,
             fee_budget: u64::MAX - subsidy(height),
@@ -198,11 +207,13 @@ impl Packing {
             return false;
         }
         let batch = tx.signed_payments() == BATCH_SIZE;
-        let additional = usize::from(!self.has_batch && batch);
+        let additional = usize::from(!self.has_migration && tx.migration() > 0);
         let start = self.bodies.is_empty() || self.current_bytes + bytes > self.target;
         let mut cost = bytes + WIDTH * tx.images().count() + additional * SLOT_BYTES;
         if start {
-            if self.bodies.len() + 1 == MAX_SLAVES {
+            // Reserve the coinbase and room for one optional proof slave.
+            if self.bodies.len() + 1 + usize::from(cfg!(feature = "paid-checkpoints")) >= MAX_SLAVES
+            {
                 return false;
             }
             cost += SLAVE_HEADER + SUMMARY_HEADER;
@@ -230,11 +241,13 @@ impl Packing {
                 height: self.height,
                 transactions: Vec::new(),
                 coinbase: None,
+                #[cfg(feature = "paid-checkpoints")]
+                evidence: None,
             });
             self.current_bytes = SLAVE_HEADER;
         }
         let last = self.bodies.last_mut().expect("started a slave");
-        self.has_batch |= batch;
+        self.has_migration |= tx.migration() > 0;
         self.payment_outputs = outputs;
         last.transactions.push(tx.clone());
         self.current_bytes += bytes;

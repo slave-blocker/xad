@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Hash, SafetyProof,
-    codec::{Decode, Encode, Reader},
+    codec::{Decode, Encode},
     network::Network,
     node::Node,
     protocol::{INITIAL_SUBSIDY, Strand, coinbase_outputs},
@@ -229,16 +229,11 @@ fn payment_frame(height: u64, payments: Vec<Transfer>) -> Frame {
 #[test]
 fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
     use crate::amount::RETAINED_LIMIT;
-    use crate::protocol::{LOOP_START, MAX_HEIGHT, RETAIN, TAIL_SUBSIDY};
+    use crate::protocol::{LOOP_START, MAX_HEIGHT, TAIL_SUBSIDY};
 
     // At a one-atom shortfall every positive share here loses one atom.
-    let mut bytes = 0u64.bytes();
-    1u64.encode(&mut bytes);
-    #[cfg(feature = "paid-checkpoints")]
-    1u64.encode(&mut bytes);
-    bytes.resize(bytes.len() + (RETAIN as usize - 1) * 8, 0);
-    RETAINED_LIMIT.encode(&mut bytes);
-    let pools = crate::ledger::PoolLedger::read(MAX_HEIGHT, &mut Reader::new(&bytes))?;
+    let prover = u64::from(cfg!(feature = "paid-checkpoints"));
+    let pools = crate::ledger::PoolLedger::test_snapshot(MAX_HEIGHT, RETAINED_LIMIT, 0, 1, prover)?;
     let payments = [1, 2, 2].map(|outputs| Transfer {
         fee: 1,
         moved: 0,
@@ -432,7 +427,23 @@ fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
     invalid.rows[0] = invalid.rows[BATCH_SIZE - 1].clone();
     assert!(check(&invalid).is_err());
     invalid.rows.truncate(1);
+    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
+    // A one-input, one-output record now has the shape of a solo renewal.
+    // Its single source still cannot fund the original 64-receipt debit.
     invalid.outputs = 1;
+    assert!(check(&invalid).is_err());
+    invalid.fee = crate::transaction::RENEWAL_FEE;
+    invalid.moved = 100;
+    check(&invalid)?;
+    invalid.moved += 1;
+    assert!(check(&invalid).is_err());
+    invalid.moved -= 1;
+    invalid.fee -= 1;
+    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
+    invalid.fee = invalid.moved;
+    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
+    invalid.fee = crate::transaction::RENEWAL_FEE;
+    invalid.rows[0].truncate(1);
     assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
     Ok(())
 }

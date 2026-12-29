@@ -2,13 +2,13 @@
 //! payment is never used to displace an existing mempool entry.
 use super::*;
 use std::cmp::Reverse;
+mod schedule;
 
 type RosterIds = [OutputId; BATCH_SIZE];
 
 pub(super) struct Group {
     strand: Strand,
     partition: Hash,
-    directory: Hash,
     ids: RosterIds,
     present: usize,
     reports: BTreeMap<Peer, usize>,
@@ -17,7 +17,7 @@ pub(super) struct Group {
 }
 
 #[derive(Default)]
-pub(super) struct Candidates(BTreeMap<(Strand, Hash, Hash), Group>);
+pub(super) struct Candidates(BTreeMap<(Strand, Hash, OutputId), Group>);
 
 impl Candidates {
     // Each passenger contributes at most one vote at each collector.
@@ -25,7 +25,7 @@ impl Candidates {
     pub(super) fn add(
         &mut self,
         strand: Strand,
-        (partition, directory): (Hash, Hash),
+        partition: Hash,
         ids: &RosterIds,
         primary: bool,
         constrained: bool,
@@ -36,11 +36,10 @@ impl Candidates {
         }
         let group = self
             .0
-            .entry((strand, partition, directory))
+            .entry((strand, partition, ids[0]))
             .or_insert_with(|| Group {
                 strand,
                 partition,
-                directory,
                 ids: *ids,
                 present: 0,
                 signals: 0,
@@ -63,7 +62,7 @@ impl Candidates {
             .collect::<Vec<_>>();
         // Finish a ready backup before waiting for a missing passenger.
         // Among equally full rosters prefer the oldest-first partition.
-        groups.sort_by_key(|g| (Reverse((g.present, g.primary, g.signals)), g.directory));
+        groups.sort_by_key(|g| Reverse((g.present, g.primary, g.signals)));
         groups
     }
 }
@@ -74,12 +73,8 @@ pub(super) fn includes(ids: &RosterIds, required: &[OutputId]) -> bool {
 
 // Reserve one signature for a complete group. All previous releases count
 // across peers and shuffles, even if a newer round has replaced the old one.
-fn may_sign(sent: usize, limit: usize, complete: bool, advance: bool) -> bool {
-    if advance {
-        sent + usize::from(!complete) < limit
-    } else {
-        complete && sent == 0 && limit > 0
-    }
+fn may_sign(sent: usize, limit: usize, complete: bool) -> bool {
+    sent + usize::from(!complete) < limit
 }
 
 // Derived ordering compares these criteria in declaration order.
@@ -135,30 +130,33 @@ impl Console {
             .chain(self.network.peers(c.local))
             .filter(|&peer| {
                 c.pinned.is_none_or(|pin| pin == peer)
-                    && may_sign(
-                        c.sent.len(),
-                        self.rating(c, peer, strand).limit,
-                        true,
-                        c.advance,
-                    )
+                    && may_sign(c.sent.len(), self.rating(c, peer, strand).limit, true)
             })
             .collect()
     }
 
-    fn offer(&self, group: &Group, peer: Peer) -> Option<(Offer, usize)> {
+    // Eligibility is evaluated before selecting a disjoint schedule. No new
+    // work or payment signature is needed to compare possible completions.
+    fn eligible(&self, group: &Group, peer: Peer) -> Option<(FerryRoster, Vec<OutputId>, bool)> {
         let strand = group.strand;
         let chain = running(&self.network, peer, strand).ok()?;
         let roster = candidate(chain, group.ids[0], group.partition).ok()?;
         let key = (peer, strand, roster.directory());
-        if roster.directory() != group.directory || self.renewals.contains_key(&key) {
+        if self.renewals.contains_key(&key) {
             return None;
         }
-        // Avoid asking miners for work when no wallet can sign.
-        let (signers, complete) = self.willing(group, key);
+        let plan = current_round(chain).ok()?.id();
+        let (signers, complete) = self.willing(group, key, plan)?;
+        Some((roster, signers, complete))
+    }
+
+    fn offer(&self, group: &Group, peer: Peer) -> Option<(Offer, usize)> {
+        let strand = group.strand;
+        let (roster, signers, complete) = self.eligible(group, peer)?;
         let local = self.ferries.waiting[&(strand, *signers.first()?)].local;
         let invitation = self
             .network
-            .invite_ferry(peer, group.partition, &roster)
+            .confirm_ferry(peer, group.partition, &roster)
             .ok()?;
         let receipts = self
             .network
@@ -177,29 +175,9 @@ impl Console {
 
     fn coordinators(&self, group: &Group) -> Vec<Offer> {
         let strand = group.strand;
-        let mut observers = BTreeMap::new();
-        for &id in &group.ids {
-            let Some(client) = self.ferries.waiting.get(&(strand, id)) else {
-                // An earlier complete group in this pass has priority.
-                if self.ferries.signed.contains_key(&(strand, id)) {
-                    return Vec::new();
-                }
-                continue;
-            };
-            if !includes(&group.ids, &client.required) {
-                return Vec::new();
-            }
-            observers.insert((&client.name, client.local, client.pinned), client);
-        }
         let mut peers = Vec::new();
         for (&peer, &count) in &group.reports {
             if count < BATCH_SIZE - 1 {
-                continue;
-            }
-            if !observers
-                .values()
-                .all(|c| c.pinned.is_none_or(|p| p == peer) && linked(&self.network, c.local, peer))
-            {
                 continue;
             }
             let Some((offer, receipts)) = self.offer(group, peer) else {
@@ -208,7 +186,12 @@ impl Console {
             // Give each wallet one vote, regardless of its seat count.
             // A previously delivered row is tied to its collector in willing().
             let mut ratings = BTreeMap::new();
-            for client in observers.values() {
+            let mut observed = BTreeSet::new();
+            for &id in &offer.signers {
+                let client = &self.ferries.waiting[&(strand, id)];
+                if !observed.insert((&client.name, client.local)) {
+                    continue;
+                }
                 let rank = self.rating(client, peer, strand);
                 ratings
                     .entry(&client.name)
@@ -225,26 +208,35 @@ impl Console {
 
     // Only the owner can issue new rows. Cached rows cannot change the
     // recipient, fee, roster or collector. A signed row is never sent twice.
-    fn willing(&self, group: &Group, key: BatchKey) -> (Vec<OutputId>, bool) {
+    fn willing(&self, group: &Group, key: BatchKey, plan: Hash) -> Option<(Vec<OutputId>, bool)> {
         let (peer, strand, directory) = key;
         let mut saved = 0;
         let mut ready = Vec::new();
         for &id in &group.ids {
             let Some(c) = self.ferries.waiting.get(&(strand, id)) else {
+                if self.ferries.signed.contains_key(&(strand, id)) {
+                    return None;
+                }
                 continue;
             };
             if let Some((owner, _)) = c.sent.get(&directory) {
                 if *owner != peer {
-                    return (Vec::new(), false);
+                    return None;
                 }
                 saved += 1;
                 continue;
+            }
+            if !includes(&group.ids, &c.required)
+                || c.pinned.is_some_and(|p| p != peer)
+                || !linked(&self.network, c.local, peer)
+            {
+                return None;
             }
             if self.wallets.contains_key(&c.name)
                 && self
                     .network
                     .ferry_signal(peer, strand, group.partition, id)
-                    .is_some()
+                    .is_some_and(|signal| signal.directory() == directory)
                 && let Ok(chain) = running(&self.network, c.local, strand)
                 && current_round(chain).is_ok_and(|r| r.contains_partition(group.partition))
                 && group.ids.iter().all(|&seat| chain.ferry_registered(seat))
@@ -254,21 +246,27 @@ impl Console {
         }
         let complete = ready.len() + saved == BATCH_SIZE;
         if !complete && ready.len() + saved < BATCH_SIZE - 1 {
-            return (Vec::new(), false);
+            return None;
         }
         let mut limits = BTreeMap::new();
         let count = ready.len();
         ready.retain(|&id| {
             let c = &self.ferries.waiting[&(strand, id)];
+            // Count signed rows even if a companion preference changed or
+            // an old readiness notice expired. Reserve the final signature.
+            if !complete
+                && c.sent
+                    .values()
+                    .any(|(_, row)| row.ferry_certificate().plan == plan)
+            {
+                return false;
+            }
             let limit = *limits
                 .entry((&c.name, c.local))
                 .or_insert_with(|| self.rating(c, peer, strand).limit);
-            may_sign(c.sent.len(), limit, complete, c.advance)
+            may_sign(c.sent.len(), limit, complete)
         });
-        if complete && ready.len() != count {
-            return (Vec::new(), false);
-        }
-        (ready, complete)
+        (!ready.is_empty() && (!complete || ready.len() == count)).then_some((ready, complete))
     }
 
     pub(super) fn board(&mut self, group: Group) -> Result<()> {
@@ -312,19 +310,25 @@ impl Console {
                     .get_mut(&(strand, id))
                     .expect("queued signer");
                 client.sent.insert(key.2, (peer, row));
-                let local = client.local;
-                let owner = client.name.clone();
-                self.record_signed(&owner, local, (strand, id), anchor, key.2);
+                self.ferries
+                    .signed
+                    .insert((strand, id), (client.local, anchor));
             }
             if !complete {
-                // Withdraw the old mask immediately. The next refresh
-                // can offer the remaining choices within the reduced budget.
+                // Prune invitations now that the wallet's remaining signing
+                // budget has changed. Always keep the collector's own row.
                 for &id in &group.ids {
-                    if let Some(c) = self.ferries.waiting.get_mut(&(strand, id))
-                        && c.sent.contains_key(&key.2)
-                    {
-                        c.withdraw(&mut self.network, strand, id);
-                        c.notice = None;
+                    let Some(c) = self.ferries.waiting.get(&(strand, id)) else {
+                        continue;
+                    };
+                    if !c.sent.contains_key(&key.2) {
+                        continue;
+                    }
+                    let allowed = self.remaining_collectors(c, strand);
+                    for notice in c.notices.values() {
+                        self.network.signal_ferry_where(c.local, notice, |p| {
+                            c.permits(notice.directory(), p, Some(&allowed))
+                        })?;
                     }
                 }
                 println!("Held signatures for a ferry one passenger short at node {peer}.");
@@ -396,21 +400,16 @@ mod tests {
 
     #[test]
     fn ferry_budget_reserves_a_final_signature_across_all_peers() {
-        for limit in 1..=3 {
-            assert!(!may_sign(0, limit, false, false));
-            assert!(may_sign(0, limit, true, false));
-            assert!(!may_sign(1, limit, true, false));
-        }
-        assert!(!may_sign(0, 1, false, true));
-        assert!(may_sign(0, 1, true, true));
-        assert!(may_sign(0, 2, false, true));
-        assert!(!may_sign(1, 1, true, true));
-        assert!(!may_sign(1, 2, false, true));
-        assert!(may_sign(1, 2, true, true));
-        assert!(may_sign(1, 3, false, true));
-        assert!(!may_sign(2, 3, false, true));
-        assert!(may_sign(2, 3, true, true));
-        assert!(!may_sign(3, 3, true, true));
+        assert!(!may_sign(0, 1, false));
+        assert!(may_sign(0, 1, true));
+        assert!(may_sign(0, 2, false));
+        assert!(!may_sign(1, 1, true));
+        assert!(!may_sign(1, 2, false));
+        assert!(may_sign(1, 2, true));
+        assert!(may_sign(1, 3, false));
+        assert!(!may_sign(2, 3, false));
+        assert!(may_sign(2, 3, true));
+        assert!(!may_sign(3, 3, true));
     }
 
     #[test]
@@ -424,25 +423,11 @@ mod tests {
         for i in 0..BATCH_SIZE {
             // Sixty-four reachable people split across two collectors.
             let peers = BTreeSet::from([(i % 2) as Peer]);
-            candidates.add(strand, ([0; 32], [9; 32]), &ids, true, false, &peers);
+            candidates.add(strand, [0; 32], &ids, true, false, &peers);
             if i < 63 {
-                candidates.add(
-                    strand,
-                    ([1; 32], [8; 32]),
-                    &ids,
-                    false,
-                    false,
-                    &BTreeSet::from([1, 2]),
-                );
+                candidates.add(strand, [1; 32], &ids, false, false, &BTreeSet::from([1, 2]));
             }
-            candidates.add(
-                strand,
-                ([2; 32], [7; 32]),
-                &ids,
-                false,
-                false,
-                &BTreeSet::from([1]),
-            );
+            candidates.add(strand, [2; 32], &ids, false, false, &BTreeSet::from([1]));
         }
         let eligible = candidates.ready_first();
         assert_eq!(eligible.len(), 2);
@@ -460,20 +445,18 @@ mod tests {
         assert!(companion_terms(&["with"]).is_err());
         let strand = Strand::new(0)?;
         let mut candidates = Candidates::default();
-        for (i, present, signals) in [(0, 63, 8), (1, 64, 0), (2, 64, 1), (3, 62, 12), (4, 64, 1)] {
+        for (i, present, signals) in [(0, 63, 8), (1, 64, 0), (2, 64, 1), (3, 62, 12)] {
             let ids = std::array::from_fn(|n| OutputId {
                 height: 1,
                 index: n as u32 + i as u32,
             });
             let key = [i; 32];
-            let directory = [10 - i; 32];
             candidates.0.insert(
-                (strand, key, directory),
+                (strand, key, ids[0]),
                 Group {
                     ids,
                     strand,
                     partition: key,
-                    directory,
                     present,
                     reports: BTreeMap::new(),
                     signals,
@@ -482,10 +465,9 @@ mod tests {
             );
         }
         let groups = candidates.ready_first();
-        assert_eq!(groups.len(), 4);
+        assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].partition, [1; 32]);
-        assert_eq!(groups[1].partition, [4; 32]);
-        assert_eq!(groups[2].partition, [2; 32]);
+        assert_eq!(groups[1].partition, [2; 32]);
         let requested = [groups[0].ids[0], groups[0].ids[63]];
         assert!(includes(&groups[0].ids, &requested));
         assert!(!includes(&groups[1].ids, &requested));

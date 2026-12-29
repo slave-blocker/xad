@@ -47,9 +47,11 @@ payments made from renewal receipts, change and swap settlements. Only
 the first 60 heights after genesis prohibit payments during bootstrap.
 Prior-period sources are eligible only for renewal. For example, a payment
 from the final master reaches maturity with nine dependent side
-confirmations. Registration also requires a current-period fee payment.
-Only a later master can redeem that seat. All four rings must qualify. The
-new receipts start their own counts in the batch's master. Swap deadlines
+confirmations. It can renew publicly in the first master of the next
+period if the other 15 ring references also qualify. Ferry registration
+requires a current-period fee payment. Only a later master can redeem
+that seat. All four ferry rings must qualify. The new receipts start
+their own counts in the master that confirms the renewal. Swap deadlines
 and expiry remain unchanged.
 
 The wallet and relay use the local tips as a preview. The command
