@@ -1,4 +1,4 @@
-# 🧵 XAD — yacc (yet another crypto currency)
+# XAD — yacc (yet another crypto currency)
 
 **XAD is a Monero-inspired node and wallet written in Rust.** Every node
 follows eight parallel blockchains, called *strands*, in one isolated
