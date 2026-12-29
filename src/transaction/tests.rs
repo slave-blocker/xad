@@ -150,6 +150,15 @@ pub(crate) fn closing_payment() -> Transaction {
     chain.pay(&[spend], vec![Payment::ordinary(owner.address(), 999)])
 }
 
+fn check_unpadded(tx: &Transaction) {
+    let mut statement = Vec::new();
+    tx.encode_statement(&mut statement);
+    assert_eq!(
+        statement.len(),
+        tx.core.bytes().len() + tx.projection.bytes().len()
+    );
+}
+
 #[test]
 fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
     let owner = Account::generate(&mut OsRng);
@@ -172,7 +181,7 @@ fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
     tx.verify(&chain)?;
 
     let mut legacy = tx.bytes();
-    legacy[0] = 10;
+    legacy[0] = 11;
     assert!(Transaction::from_bytes(&legacy).is_err());
     for fee in [0, crate::amount::CAPACITY, u64::MAX] {
         let mut wrong = tx.clone();
@@ -225,6 +234,7 @@ fn payment_and_swap_settlement() {
     );
     assert_eq!(tx.migration(), 0);
     assert_eq!(tx.core.stamp.bits(), 0);
+    check_unpadded(&tx);
     let mut rebid = tx.clone();
     rebid.core.fee = 10;
     assert!(rebid.verify(&chain).is_err());
@@ -255,6 +265,7 @@ fn payment_and_swap_settlement() {
         let spend = chain.spend(account, lock, action, role);
         let mask = spend.opening.mask;
         let tx = chain.pay(&[spend], vec![Payment::ordinary(account.address(), 399)]);
+        check_unpadded(&tx);
         let received = tx.outputs()[0]
             .open(account, chain.strand(), Role::Ordinary)
             .unwrap();
@@ -393,6 +404,7 @@ fn payment_rules_stay_separate_from_one_month_renewal_rings() -> Result<()> {
     )?;
     let tx = Transaction::from_bytes(&tx.bytes())?;
     tx.verify_payment(&chain)?;
+    check_unpadded(&tx);
     assert_eq!(tx.verify(&chain).err(), Some(Error("incomplete renewal")));
     Ok(())
 }

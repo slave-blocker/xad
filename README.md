@@ -25,6 +25,7 @@ Can a blockchain run forever if it keeps throwing away half its history?
 ## 🥷 Payments and privacy
 
 - 💍 **Rings of 16.** Each ordinary input puts one real source among 15 decoys. The wallet signs with CLSAG on Curve41417.
+- 📏 **Four exact payment sizes.** [Signed zero padding](#transaction-sizes) gives every plain address payment with the same input and output counts the same length.
 - 📨 **Pay someone in their sleep.** Bob shares his address and goes to bed. Alice can [send XAD](#paying-an-offline-recipient) without waking him up.
 - 🌱 **Dandelion++ relay.** A payment can pass privately from node to node before the network broadcasts it.
 - ⚡ **Want more room? Do some work.** One [sender stamp](#sender-work-and-fees) can open up extra space in both the relay queue and the block.
@@ -54,8 +55,8 @@ Can a blockchain run forever if it keeps throwing away half its history?
 > **Experimental and unaudited.** The Rust console runs an isolated
 > network in one process, with no network sockets. Use disposable data.
 > Upgrade all development nodes together and start a fresh chain for
-> v11 payments. Earlier payment bodies, boundary seals, snapshots and
-> local validation pins are incompatible. Keep old data separate.
+> v12 payments. Keep earlier payment bodies, snapshots and local
+> validation pins separate. A v11 node cannot validate v12 payments.
 > Dedicated ZeroSync slaves change the paid master and snapshot formats.
 > Start a fresh paid development chain. Old inline masters, their snapshots
 > and receipts from the guest predating the 20-master minimum cannot be reused.
@@ -164,26 +165,37 @@ in fees. With both wallets open, `pay alice bob 2 1.0000XAD 5` does the same thi
 | [ZeroSync slave](src/block/checkpoint.rs) | One verified packet of up to 1 MiB plus its 16-byte envelope, a 12-byte slave header and a 4-byte length. The dynamic block limit still applies. |
 | Entire block | 32 MiB absolute cap, usually lower under the dynamic limit |
 
-**A plain 2 → 2 address payment has a conservative upper bound of
-20,417 bytes in v11.** Its embedded conservation proof is always
-16,080 bytes. The [four ordinary payment sizes](BENCHMARKS.md#wallet-to-block)
-depend on the input and output counts. Invoices, swaps and renewal batches
-have their own layouts.
+**Version 12 fixes the signed length of each plain address payment.**
+Count change as an output. The [wallet-to-block test](BENCHMARKS.md#wallet-to-block)
+checks these sizes from creation through relay and mining.
+
+| Inputs → outputs | Conservation proof | Maximum padding | Signed payment |
+|---|---:|---:|---:|
+| 1 → 1 | 8,784 bytes | 120 bytes | **11,395 bytes** |
+| 1 → 2 | 13,200 bytes | 120 bytes | **16,240 bytes** |
+| 2 → 1 | 11,664 bytes | 232 bytes | **15,572 bytes** |
+| 2 → 2 | 16,080 bytes | 232 bytes | **20,417 bytes** |
+
+The wallet fills the remaining space with zeros before computing sender
+work and signing. Nodes check the zeros and charge for the full length
+in relay queues and blocks. Invoices, swap locks, claims, refunds, ferry
+registrations and renewals keep separate layouts.
 
 <details>
 <summary>📐 Where the 20,417 bytes come from</summary>
 
-Start with 4,041 fixed bytes. Add 32 [ring references](src/transaction/references.rs),
-the optional [scale reduction](src/amount.rs) and the conservation proof.
-Each reference can take four bytes for the height difference and five
-for the output index.
+Start with 4,041 fixed bytes. Reserve nine bytes for each of the 32
+[ring references](src/transaction/references.rs) and eight for the optional
+[scale reduction](src/amount.rs). Each reference can take four bytes for
+the height difference and five for the output index. Add the conservation proof.
 
 ```text
 4,041 + 32 × (4 + 5) + 8 + 16,080 = 20,417 bytes
 ```
 
-Shorter references save space. The [compact proof](src/transaction/fail_stop/funding/compact.rs)
-uses the same range for every ordinary output, including change.
+Shorter fields leave more room for [padding](src/transaction/WORK.md#version-12-wire-format).
+For example, the height-61 payment uses 232 zero bytes and the month-eight
+payment uses 196. Both serialize to exactly 20,417 bytes.
 
 </details>
 
@@ -749,7 +761,7 @@ still apply if someone learns `h` in Curve41417's `H = hG`. With valid
 parameters, correct arithmetic and bounded amounts, a one-atom mismatch
 fails the equality. **A guarantee against hidden inflation under total
 cryptographic failure remains unproved.** The [older detached proof argument](src/transaction/fail_stop/FUNDING.md#exact-scope-and-privacy)
-does not establish every property of the v11 compact proof.
+does not establish every property of the current compact proof.
 
 <details>
 <summary>🔎 Optional detached proofs</summary>
@@ -779,12 +791,13 @@ outputs from the previous period.
 Each passenger signs once. A ring drawn from one month reveals the
 source month of every payment in it.
 
-V11 omits per-output amount intervals from payments and retained ring
+XAD omits per-output amount intervals from payments and retained ring
 records. The proof for each ordinary output covers one atom through
 the [strand capacity](src/amount.rs). For the same input and output
 counts, the conservation proof has the same length across amounts,
 fees and choices of decoys. The [month-eight examples](BENCHMARKS.md#same-size-payments-in-month-eight)
-show how the size of the ring references affects the whole transaction.
+show how padding absorbs differences in ring reference lengths. Anyone
+parsing a payment can still see the references and count the padding.
 
 Public rewards, fees and overlapping rings can still constrain amounts
 and sources. If every possible input has the same public value, an

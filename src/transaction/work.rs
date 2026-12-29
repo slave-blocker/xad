@@ -1,7 +1,6 @@
 //! The signed payment stamp pays for expansion. Ferry registration and
 //! closing work are independent of the payment's expansion level.
 use super::{Core, Projection, Transaction};
-use crate::codec::Encode;
 use crate::crypto::hash;
 use crate::{Error, Hash, Result, require};
 
@@ -109,7 +108,7 @@ impl Stamp {
     }
 
     fn valid(self, seed: &Hash) -> bool {
-        let digest = hash(b"sender/work/v11", &[seed, &self.0.to_le_bytes()]);
+        let digest = hash(b"sender/work/v12", &[seed, &self.0.to_le_bytes()]);
         self.level().accepts(digest)
     }
 
@@ -133,9 +132,8 @@ impl Stamp {
 // This preserves the full attachment digest or masked-share commitment.
 fn challenge(core: &Core, projection: &Projection) -> Hash {
     let mut statement = Vec::new();
-    core.write_with_stamp(&mut statement, Stamp::default());
-    projection.encode(&mut statement);
-    hash(b"sender/statement/v11", &[&statement])
+    core.write_statement(&mut statement, projection, Stamp::default());
+    hash(b"sender/statement/v12", &[&statement])
 }
 
 impl Transaction {
@@ -159,6 +157,19 @@ impl Transaction {
         let seed = challenge(&self.core, &self.projection);
         require(self.core.stamp.valid(&seed), "invalid sender work")
     }
+}
+
+#[test]
+fn sender_work_hashes_the_padded_statement_with_a_zero_stamp() {
+    use crate::codec::Encode;
+
+    let mut tx = super::tests::closing_payment();
+    assert_eq!(tx.core.stamp.bits(), 0);
+    let wire = tx.bytes();
+    assert_eq!(wire.len(), 11_395);
+    let expected = hash(b"sender/statement/v12", &[&wire[..10_395]]);
+    tx.core.stamp = Stamp(1 << COUNTER_BITS);
+    assert_eq!(challenge(&tx.core, &tx.projection), expected);
 }
 
 #[test]

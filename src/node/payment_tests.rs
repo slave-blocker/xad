@@ -53,11 +53,11 @@ fn wallet_to_block() -> Result<()> {
         u128::from(INITIAL_SUBSIDY)
     );
     // The full 2 -> 2 wire crosses the first 16 KiB relay band.
-    for (inputs, outputs, amount, fee) in [
-        (1, 1, MINER_SHARE - 1, 1),
-        (2, 1, 2 * MINER_SHARE - 1, 1),
-        (1, 2, MINER_SHARE / 2, 1),
-        (2, 2, MINER_SHARE + 1, 2),
+    for (inputs, outputs, amount, fee, size) in [
+        (1, 1, MINER_SHARE - 1, 1, 11_395),
+        (2, 1, 2 * MINER_SHARE - 1, 1, 15_572),
+        (1, 2, MINER_SHARE / 2, 1, 16_240),
+        (2, 2, MINER_SHARE + 1, 2, 20_417),
     ] {
         let recipient = Wallet::new();
         let pay = inputs == 2 && outputs == 2;
@@ -67,6 +67,7 @@ fn wallet_to_block() -> Result<()> {
         let tx = sender.send(chain, recipient.address(), amount, fee)?;
         let create = start.elapsed();
         let wire = tx.bytes();
+        assert_eq!(wire.len(), size);
         let copy = Transaction::from_bytes(&wire)?;
         assert_eq!(copy.bytes(), wire);
         assert_eq!(copy.images().count(), inputs);

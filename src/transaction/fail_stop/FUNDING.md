@@ -1,9 +1,9 @@
 # Optional conservation checks for individual payments
 
-> Historical version 6 notes. [Version 11](../WORK.md#version-11-wire-format) transactions embed compact proofs,
+> Historical version 6 notes. [Version 12](../WORK.md#version-12-wire-format) transactions embed compact proofs,
 > limit current payments to two inputs and two outputs, and renew old
 > receipts [publicly or by ferry](../RENEWALS.md). The optional detached check
-> is still available for current payments. The v11 attachment uses the
+> is still available for current payments. The attachment uses the
 > `funding/attachment/v4` digest and proves every input and output against
 > strand capacity, including reward-only rings. Earlier wire sizes, range
 > shortcuts and examples of mixed-period spending apply only to the experiments below.

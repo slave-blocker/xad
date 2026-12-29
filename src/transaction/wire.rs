@@ -1,7 +1,67 @@
-//! Canonical v11 statements, embedded conservation evidence and authorizations.
+//! Canonical v12 statements, embedded conservation evidence and authorizations.
 //! Amount balance uniquely determines the last pseudo-output. Reconstruct
 //! it before checking any signature, including for a completed batch.
 use super::*;
+
+// Each plain input appends a CLSAG and two 32-byte possession scalars.
+// Reserve this space before signing, when the authorizations do not exist yet.
+const PLAIN_AUTH_BYTES: usize = (RING_SIZE + 2) * WIDTH + 2 * 32;
+
+impl Core {
+    fn padded_statement_bytes(&self, projection: &Projection) -> Option<usize> {
+        if !matches!(projection, Projection::Current)
+            || self.inputs.iter().any(|i| i.action.lock().is_some())
+            || self
+                .outputs
+                .iter()
+                .any(|o| o.invoice.is_some() || o.terms().is_some())
+        {
+            return None;
+        }
+        let total = match (self.inputs.len(), self.outputs.len()) {
+            (1, 1) => 11_395,
+            (1, 2) => 16_240,
+            (2, 1) => 15_572,
+            (2, 2) => 20_417,
+            _ => return None,
+        };
+        Some(total - self.inputs.len() * PLAIN_AUTH_BYTES)
+    }
+
+    // Work, signing and transmission use the same zero-filled statement.
+    // Offsets are relative to this payment, even inside a slave or relay packet.
+    pub(super) fn write_statement(&self, out: &mut Vec<u8>, projection: &Projection, stamp: Stamp) {
+        let start = out.len();
+        self.write_with_stamp(out, stamp);
+        projection.encode(out);
+        if let Some(size) = self.padded_statement_bytes(projection)
+            && out.len() - start < size
+        {
+            out.resize(start + size, 0);
+        }
+    }
+
+    fn read_padding(
+        &self,
+        projection: &Projection,
+        used: usize,
+        input: &mut Reader<'_>,
+    ) -> Result<()> {
+        let Some(size) = self.padded_statement_bytes(projection) else {
+            return Ok(());
+        };
+        // A reference takes 2..=9 bytes. A scale reduction takes 0 or 8.
+        let max_padding = self.inputs.len() * RING_SIZE * (9 - 2) + 8;
+        let padding = size
+            .checked_sub(used)
+            .ok_or(Error("oversized payment statement"))?;
+        require(padding <= max_padding, "undersized payment statement")?;
+        require(
+            input.take(padding)?.iter().all(|&b| b == 0),
+            "nonzero payment padding",
+        )
+    }
+}
 
 impl Encode for Action {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -119,6 +179,7 @@ impl Encode for Transaction {
 
 impl Decode for Transaction {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let start = input.remaining();
         let version = u8::decode(input)?;
         require(version == VERSION, "unknown transaction version")?;
         let strand = Strand::decode(input)?;
@@ -176,8 +237,20 @@ impl Decode for Transaction {
         let projection = Projection::decode(input)?;
         projection.check_counts(inputs.len(), outputs.len())?;
         projection.check_fee(fee)?;
-        let mut auth = Vec::with_capacity(inputs.len());
-        for item in &inputs {
+        let core = Core {
+            strand,
+            scale,
+            fee,
+            inputs,
+            outputs,
+            boundary,
+            stamp,
+            anchor,
+            proofs,
+        };
+        core.read_padding(&projection, start - input.remaining(), input)?;
+        let mut auth = Vec::with_capacity(core.inputs.len());
+        for item in &core.inputs {
             let clsag = Signature::decode(input)?;
             let link = item
                 .action
@@ -192,17 +265,7 @@ impl Decode for Transaction {
             });
         }
         let tx = Self {
-            core: Core {
-                strand,
-                scale,
-                fee,
-                inputs,
-                outputs,
-                boundary,
-                stamp,
-                anchor,
-                proofs,
-            },
+            core,
             projection,
             auth,
         };

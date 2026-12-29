@@ -2,6 +2,115 @@ use super::*;
 use crate::amount::CAPACITY;
 use crate::protocol::ATOMS_PER_XAD;
 
+// Assemble the expected statement independently of the padding encoder.
+// The signed prefix ends immediately before the first CLSAG.
+fn check_padding(tx: &Transaction, total: usize, padding: usize) {
+    let mut statement = tx.core.bytes();
+    tx.projection.encode(&mut statement);
+    statement.resize(statement.len() + padding, 0);
+    let wire = tx.bytes();
+    assert_eq!(wire.len(), total);
+    assert!(wire.starts_with(&statement));
+    assert_eq!(wire.len() - statement.len(), 1_000 * tx.core.inputs.len());
+    assert_eq!(tx.message(), hash(b"transaction/statement", &[&statement]));
+}
+
+#[test]
+fn ordinary_padding_is_mandatory_zero_and_signed() -> Result<()> {
+    let owner = Account::generate(&mut OsRng);
+    let chain = Chain::new(61, 0, &owner);
+    let id = *chain.outputs.keys().next().unwrap();
+    let spend = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
+    let tx = chain.pay(&[spend], vec![Payment::ordinary(owner.address(), 999)]);
+    check_padding(&tx, 11_395, 120);
+    let wire = tx.bytes();
+    let start = tx.core.bytes().len() + tx.projection.bytes().len();
+    let end = start + 120;
+    for offset in [start, end - 1] {
+        let mut changed = wire.clone();
+        changed[offset] = 1;
+        assert_eq!(
+            Transaction::from_bytes(&changed).err(),
+            Some(Error("nonzero payment padding"))
+        );
+    }
+    let mut short = wire.clone();
+    short.remove(start);
+    assert!(Transaction::from_bytes(&short).is_err());
+    let mut long = wire.clone();
+    long.insert(start, 0);
+    assert!(Transaction::from_bytes(&long).is_err());
+
+    let input = &tx.core.inputs[0];
+    let ring = input.ring(&chain)?;
+    let unpadded = hash(b"transaction/statement", &[&wire[..start]]);
+    assert!(
+        input
+            .statement(&ring, unpadded)
+            .verify(&tx.auth[0].clsag)
+            .is_err()
+    );
+
+    // Two payments can be adjacent in a slave, without length prefixes.
+    let mut stream = wire.clone();
+    tx.encode(&mut stream);
+    let mut reader = Reader::new(&stream);
+    for _ in 0..2 {
+        assert_eq!(Transaction::decode(&mut reader)?.bytes(), wire);
+    }
+    assert_eq!(reader.remaining(), 0);
+
+    // At height 61 all 120 spare bytes are already zero. A shorter proof
+    // cannot expand that allowance, and an oversized proof cannot spill
+    // into the authorizations.
+    let proof = tx.core.proofs[0].funding.as_bytes();
+    for (length, error) in [
+        (proof.len() - 1, "undersized payment statement"),
+        (proof.len() + 121, "oversized payment statement"),
+    ] {
+        let mut malformed = tx.clone();
+        let mut bytes = proof.to_vec();
+        bytes.resize(length, 0);
+        malformed.core.proofs[0].funding = FundingProof::from_bytes(&bytes)?;
+        assert_eq!(
+            Transaction::from_bytes(&malformed.bytes()).err(),
+            Some(Error(error))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn all_plain_sizes_survive_longer_rings_and_a_scale_reduction() {
+    let owner = Account::generate(&mut OsRng);
+    let chain = Chain::new(crate::protocol::MAX_HEIGHT, 100, &owner);
+    let spends: Vec<_> = chain
+        .outputs
+        .keys()
+        .take(2)
+        .map(|&id| chain.spend(&owner, id, Action::Ordinary, Role::Ordinary))
+        .collect();
+    // Each of the 16 monthly heights uses three bytes and each index one.
+    // Compared with height 61, that spends 32 more bytes per ring and
+    // another eight for the strand-wide reduction.
+    for (inputs, outputs, total, padding) in [
+        (1, 1, 11_395, 80),
+        (1, 2, 16_240, 80),
+        (2, 1, 15_572, 160),
+        (2, 2, 20_417, 160),
+    ] {
+        let value = inputs as u64 * 1_000 - PAYMENT_FEE;
+        let pay = |amount| Payment::ordinary(owner.address(), amount);
+        let payments = if outputs == 1 {
+            vec![pay(value)]
+        } else {
+            vec![pay(value - 1), pay(1)]
+        };
+        let tx = chain.pay(&spends[..inputs], payments);
+        check_padding(&tx, total, padding);
+    }
+}
+
 #[test]
 fn split_marker_round_trips_without_amount_fields() -> Result<()> {
     let owner = Account::generate(&mut OsRng);
@@ -90,8 +199,8 @@ fn private_splits_use_the_same_proof_size_across_rings() -> Result<()> {
         decoded.verify(&chain)?;
         assert_eq!(decoded.bytes(), wire);
         assert_eq!(decoded.conservation_bytes(), 16_080);
-        // Each ring uses 3 + 15 height bytes and 16 two-byte indices.
-        assert_eq!(wire.len(), 20_221);
+        // The extra 18 bytes per ring reduce the padding by 36 bytes.
+        check_padding(&decoded, 20_417, 196);
         assert!(decoded.rings().all(|ring| ring == &index));
         for (account, expected) in [(&recipient, amount), (&owner, change)] {
             let received: Vec<_> = decoded

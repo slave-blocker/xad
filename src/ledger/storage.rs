@@ -13,14 +13,14 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = if cfg!(feature = "paid-checkpoints") {
-    b"XADDEV14"
+    b"XADDEV16"
 } else {
-    b"XADDEV13"
+    b"XADDEV15"
 };
 const LOCAL_MAGIC: &[u8; 8] = if cfg!(feature = "paid-checkpoints") {
-    b"XADLOC14"
+    b"XADLOC16"
 } else {
-    b"XADLOC13"
+    b"XADLOC15"
 };
 const COMPACT: u64 = 1 << 63;
 const PRUNED_PROOF: u64 = 1 << 62;
@@ -124,7 +124,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
     hash(
-        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/v13",
+        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/padding/v15",
         &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
     )
 }
@@ -343,11 +343,11 @@ impl Node {
 }
 
 #[test]
-fn v11_rejects_previous_snapshot_headers_and_local_pins() -> Result<()> {
+fn v12_rejects_previous_snapshot_headers_and_local_pins() -> Result<()> {
     let (old, old_local) = if cfg!(feature = "paid-checkpoints") {
-        (b"XADDEV12", b"XADLOC12")
+        (b"XADDEV14", b"XADLOC14")
     } else {
-        (b"XADDEV11", b"XADLOC11")
+        (b"XADDEV13", b"XADLOC13")
     };
     let mut node = Node::new();
     let pins = node.snapshot(&mut Vec::new())?;
@@ -363,8 +363,8 @@ fn v11_rejects_previous_snapshot_headers_and_local_pins() -> Result<()> {
         Err(Error("expected local snapshot"))
     );
     let manifest = read_manifest(&mut bytes.as_slice(), &pins)?;
-    // The pre-v11 digest did not include the local format identifier.
-    pins.manifest = Some(hash(b"snapshot/manifest", &[&manifest]));
+    // Relabeling an old manifest cannot authorize skipping the padding check.
+    pins.manifest = Some(hash(b"snapshot/manifest", &[old_local, &manifest]));
     assert_eq!(
         read_manifest(&mut bytes.as_slice(), &pins),
         Err(Error("unrecognized local manifest"))

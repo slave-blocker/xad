@@ -55,7 +55,7 @@ pub(crate) use work::{FerryWork, MAX_LEVEL};
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 11;
+const VERSION: u8 = 12;
 
 pub(crate) fn check_payment_fee(fee: u64, signed: usize) -> Result<()> {
     check_fee_bounds(fee, PAYMENT_FEE * signed as u64)
@@ -411,8 +411,8 @@ impl Transaction {
     }
 
     fn encode_statement(&self, out: &mut Vec<u8>) {
-        self.core.encode(out);
-        self.projection.encode(out);
+        self.core
+            .write_statement(out, &self.projection, self.core.stamp);
     }
 
     fn message(&self) -> Hash {

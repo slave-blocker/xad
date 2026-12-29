@@ -74,11 +74,14 @@ fn full_history_optional_attachment_and_respend() {
         .send_with_proof(node.ledger(s), buyer.address(), MINER_SHARE + 1, 1)
         .unwrap();
     assert_eq!(multi.images().count(), 2);
+    assert_eq!(multi.bytes().len(), 20_417);
     node.check_funding(&multi, &extra).unwrap();
     let (tx, proof) = owner
         .send_funded(node, s, invoice, MINER_SHARE - 101, 1)
         .unwrap();
     let id = tx.id();
+    // An invoice carries a 32-byte nonce and retains its own wire layout.
+    assert_eq!(tx.bytes().len(), 16_120 + 32);
     assert!(tx.outputs().iter().all(|o| o.binding.is_some()));
     assert_eq!(tx.conservation_bytes(), 13_200);
     let mut bad = proof.as_bytes().to_vec();
@@ -297,10 +300,10 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     owner.set_work_level(crate::transaction::WorkLevel::new(1)?);
     let mut first = None;
     for (n, m, amount, proof_bytes, wire_bytes) in [
-        (1, 1, MINER_SHARE - FEE, 8_784, 11_275),
-        (2, 1, 2 * MINER_SHARE - FEE, 11_664, 15_340),
-        (1, 2, MINER_SHARE / 2, 13_200, 16_120),
-        (2, 2, MINER_SHARE + FEE, 16_080, 20_185),
+        (1, 1, MINER_SHARE - FEE, 8_784, 11_395),
+        (2, 1, 2 * MINER_SHARE - FEE, 11_664, 15_572),
+        (1, 2, MINER_SHARE / 2, 13_200, 16_240),
+        (2, 2, MINER_SHARE + FEE, 16_080, 20_417),
     ] {
         let tx = owner.send(chain, buyer.address(), amount, FEE)?;
         let bytes = tx.bytes();
@@ -309,7 +312,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         assert_eq!(copy.images().count(), n);
         assert_eq!(copy.outputs().len(), m);
         assert_eq!(copy.migration(), 0);
-        assert_eq!(bytes[0], 11);
+        assert_eq!(bytes[0], 12);
         assert_eq!(bytes.len(), wire_bytes);
         assert_eq!(copy.conservation_bytes(), proof_bytes);
         assert!(copy.outputs().iter().all(|o| o.binding.is_some()));

@@ -12,30 +12,31 @@ export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 
 ## Wallet to block
 
-**20,185 bytes** for the signed 2 → 2 payment, including its mandatory
-proofs. These are individual samples from one release run of the
-[v11 wallet-to-block test](src/node/payment_tests.rs) on the default
-paid network. Ordinary conservation proofs have a fixed size for each
-input and output count. The full payment size can vary with the encoded
-ring references and scale.
+**20,417 bytes** for every signed plain 2 → 2 address payment, including
+mandatory proofs and zero padding. The [v12 wallet-to-block test](src/node/payment_tests.rs)
+checks each exact size on the paid network. The amount of padding in this
+table is specific to the short reward references at height 61.
 
-| Inputs → outputs | Work level | Bid (atoms) | Conservation proof (bytes) | Other bytes | Total bytes | Create | Validate |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 → 1 | 0 | 1 | 8,784 | 2,491 | **11,275** | 2,720 ms | 521 ms |
-| 1 → 2 | 0 | 1 | 13,200 | 2,920 | **16,120** | 1,184 ms | 773 ms |
-| 2 → 1 | 0 | 1 | 11,664 | 3,676 | **15,340** | 808 ms | 696 ms |
-| 2 → 2 | 1 | 2 | 16,080 | 4,105 | **20,185** | 1,271 ms | 935 ms |
+| Inputs → outputs | Work level | Bid (atoms) | Conservation proof (bytes) | Other bytes | Padding bytes | Total bytes | Create | Validate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 → 1 | 0 | 1 | 8,784 | 2,491 | 120 | **11,395** | 858 ms | 731 ms |
+| 1 → 2 | 0 | 1 | 13,200 | 2,920 | 120 | **16,240** | 1,512 ms | 1,063 ms |
+| 2 → 1 | 0 | 1 | 11,664 | 3,676 | 232 | **15,572** | 1,075 ms | 957 ms |
+| 2 → 2 | 1 | 2 | 16,080 | 4,105 | 232 | **20,417** | 1,671 ms | 1,307 ms |
 
 - **Total bytes** cover the serialized transaction in its payment slave.
   Other bytes include ring references, CLSAG signatures, Bulletproofs+,
-  outputs and the period anchor. Slave headers, checkpoint receipts and
-  coinbase outputs are separate block data.
+  outputs and the period anchor. The test log groups padding with other
+  bytes. Slave headers, checkpoint receipts and coinbase outputs are
+  separate block data.
 - **Bids** match the [empty relay queue](src/node/RELAY.md) for each
   payment. The 2 → 2 wire exceeds 16 KiB, so its sender bids two atoms.
   The consensus minimum for an ordinary payment remains one atom.
 - **Create** covers input selection, proof generation, sender work and
   signing. **Validate** checks a decoded payment against the ledger.
   Both timers exclude relay, mining, block acceptance and synchronization.
+  The timings are individual samples from one release run of the
+  all-features test suite with two test threads, rounded to milliseconds.
 - **Setup** replays the 20-master checkpoint batch on seven strands,
   then mines 60 RandomX masters on strand 1. Each row starts from
   that same ledger and spends mature rewards in its own block at height 61.
@@ -55,15 +56,16 @@ cargo test --release --locked --offline --lib wallet_to_block -- --ignored --noc
 The [month-eight test](src/transaction/tests/privacy.rs) builds and verifies
 two 2 → 2 payments against a synthetic ledger. Both pay a two-atom fee.
 
-| Sent | Change | Conservation proof | Signed payment |
-|---|---|---:|---:|
-| 1,000 XAD | 1 XAD | 16,080 bytes | 20,221 bytes |
-| 1 XAD | 1 atom | 16,080 bytes | 20,221 bytes |
+| Sent | Change | Conservation proof | Padding | Signed payment |
+|---|---|---:|---:|---:|
+| 1,000 XAD | 1 XAD | 16,080 bytes | 196 bytes | 20,417 bytes |
+| 1 XAD | 1 atom | 16,080 bytes | 196 bytes | 20,417 bytes |
 
 The payments need different input totals. Each uses two rings whose
 references occupy 50 bytes per ring, compared with 32 in the height-61
-sample. That accounts for the 36 extra bytes. The transaction contents
-differ even when their lengths match.
+sample. The 36 extra reference bytes replace 36 padding bytes. A separate
+test covers all four sizes with 64-byte rings and an eight-byte scale
+reduction. That leaves 80 bytes of padding for one input and 160 for two.
 
 ```sh
 cargo test --release --locked --offline --lib transaction::tests::privacy
@@ -158,7 +160,7 @@ cargo test --release --locked --offline --all-targets --all-features -- \
 
 | Checks | Coverage |
 |---|---|
-| [Payment privacy](src/transaction/tests/privacy.rs) | Different amounts and rings in month eight, fixed proof lengths, mandatory ranges and ferry marker encoding |
+| [Payment privacy](src/transaction/tests/privacy.rs) | Four exact lengths, signed zero padding, malformed padding, scale reductions, different amounts and rings, mandatory ranges and ferry marker encoding |
 | [Relay](src/node/admission/tests.rs) | Signed payments with reserved bytes to simulate full queues |
 | [Block packing](src/block/packing/tests.rs) | The work level at each payment's last byte |
 | [Swap settlement](src/transaction/tests.rs) | A one-atom change in either direction to the lock binding with the signed claim or refund intact |

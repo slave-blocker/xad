@@ -132,7 +132,32 @@ Mixed blocks and larger blocks use the normal inequalities, with the
 lowest signed member level applied to the entire batch. The 64 KiB slave
 packing rule and its single oversized transaction exception still apply.
 
-## Version 11 wire format
+## Version 12 wire format
+
+The first byte is 12. A plain payment has projection tag 0, ordinary
+inputs and only address outputs. Its [wire length](wire.rs) includes
+one 936-byte CLSAG and one 64-byte serial possession proof per input.
+
+| Inputs → outputs | Signed statement | Authorizations | Total bytes |
+|---|---:|---:|---:|
+| 1 → 1 | 10,395 | 1,000 | 11,395 |
+| 1 → 2 | 15,240 | 1,000 | 16,240 |
+| 2 → 1 | 13,572 | 2,000 | 15,572 |
+| 2 → 2 | 18,417 | 2,000 | 20,417 |
+
+Count bytes from the version through the projection tag. Append exactly
+enough zeros to reach the signed statement length, then append the
+authorizations. There is no padding length field. The reader derives the
+count from the transaction itself, even when other payments follow it.
+Each ring reference takes two to nine bytes. A reduction takes eight
+bytes when present. This leaves at most 120 padding bytes for one input
+and 232 for two. Reject an oversized statement, excess padding or any
+nonzero padding byte.
+
+Invoices, swap locks, claims, refunds, registrations, public renewals,
+individual ferry submissions and completed batches use no padding.
+All transaction types use version 12. Earlier payment bodies and
+validation pins require a separate development chain.
 
 Ordinary outputs carry the amount commitment, encrypted delivery, independent
 binding and debit key. The verifier derives the range from the protocol's
@@ -171,23 +196,24 @@ from SHAKE256 after the raw prefix `XAD/dev/1` and the domain and fields,
 each prefixed by its own little-endian 64-bit byte length.
 
 ```text
-statement = encode(core with zero stamp) || encode(projection)
-seed      = hash("sender/statement/v11", statement)
-digest    = hash("sender/work/v11", seed, little_endian_u32(stamp))
+statement = encode(core with zero stamp) || encode(projection) || padding
+seed      = hash("sender/statement/v12", statement)
+digest    = hash("sender/work/v12", seed, little_endian_u32(stamp))
+signed    = encode(core with actual stamp) || encode(projection) || padding
+message   = hash("transaction/statement", signed)
 ```
 
 All nonzero payment levels require at least
 `12 + level` leading zero bits, starting with the most significant bit
-of the first digest byte. The statement includes the
-strand, period anchor, inputs, outputs, embedded proofs and the current
-payment tag, registration list or renewal directory. A detached proof or masked share is
-bound by its digest. The CLSAG message uses the actual stamp. A lucky
+of the first digest byte. The statement includes the strand, period
+anchor, inputs, outputs, embedded proofs and projection. A detached proof
+or masked share is bound by its digest. CLSAG and the serial possession
+proof cover the same padded statement with the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
-Ordinary payments retain tag 0. Independent members use tag 4.
-Paid registrations and certified ferries use tags 6 and 8 respectively.
-Tags 1–3, 5 and 7 are rejected. Start
-with a fresh development chain. Locally pruned records rely on pins
+Current payments use tag 0. Independent ferry members use tag 4, paid
+registrations use 6, certified ferries use 8 and public renewals use 9.
+Nodes reject all other projection tags. Locally pruned records rely on pins
 created after full validation. Only full bodies permit independent
 verification. This mechanism prices block admission in expected work.
 It gives no bound on network traffic, attempted invalid messages, hardware

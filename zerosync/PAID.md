@@ -21,8 +21,9 @@ Receipts from the previous guest fail verification, including its unpaid
 genesis receipts. Dedicated proof slaves keep this guest and the native
 genesis IDs. Their signed master hashes change. Upgrade all paid nodes
 together and start a fresh development history. Paid nodes reject the old
-inline master formats 0x50 and 0x40. With v11 payments, paid snapshots use
-`XADDEV14` and `XADLOC14` for the new output and boundary record encodings.
+inline master formats 0x50 and 0x40. With [v12 signed padding](../src/transaction/WORK.md#version-12-wire-format),
+paid snapshots use `XADDEV16` and `XADLOC16` to distinguish records validated
+under the new payment rules.
 Keep earlier snapshots and their pins separate.
 
 ## Try it
