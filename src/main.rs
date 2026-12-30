@@ -4,6 +4,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use xad::{Error, Result};
 
 fn run() -> Result<()> {
+    #[cfg(feature = "experimental-v15")]
+    eprintln!("Experimental XAD v15. Unreviewed setup and proofs. Use only for isolated tests.");
     let mut console = app::Console::new()?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

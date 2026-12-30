@@ -12,16 +12,18 @@ use crate::{Error, Hash, Result, require};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = if cfg!(feature = "paid-checkpoints") {
-    b"XADDEV16"
-} else {
-    b"XADDEV15"
+// Each validator has its own full and pruned snapshot formats.
+const FORMATS: (&[u8; 8], &[u8; 8]) = match (
+    cfg!(feature = "experimental-v15"),
+    cfg!(feature = "paid-checkpoints"),
+) {
+    (false, false) => (b"XADDEV19", b"XADLOC19"),
+    (false, true) => (b"XADDEV20", b"XADLOC20"),
+    (true, false) => (b"XADDEV21", b"XADLOC21"),
+    (true, true) => (b"XADDEV22", b"XADLOC22"),
 };
-const LOCAL_MAGIC: &[u8; 8] = if cfg!(feature = "paid-checkpoints") {
-    b"XADLOC16"
-} else {
-    b"XADLOC15"
-};
+const MAGIC: &[u8; 8] = FORMATS.0;
+const LOCAL_MAGIC: &[u8; 8] = FORMATS.1;
 const COMPACT: u64 = 1 << 63;
 const PRUNED_PROOF: u64 = 1 << 62;
 const MAX_MANIFEST: u64 = (8 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
@@ -123,10 +125,12 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // Pruning removes the sender work and settlement proofs. The local pin
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
-    hash(
-        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/padding/v15",
-        &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes],
-    )
+    let domain = if cfg!(feature = "experimental-v15") {
+        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/packed/v21"
+    } else {
+        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/packed/v19"
+    };
+    hash(domain, &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes])
 }
 
 impl Stored {
@@ -343,31 +347,37 @@ impl Node {
 }
 
 #[test]
-fn v12_rejects_previous_snapshot_headers_and_local_pins() -> Result<()> {
-    let (old, old_local) = if cfg!(feature = "paid-checkpoints") {
-        (b"XADDEV14", b"XADLOC14")
-    } else {
-        (b"XADDEV13", b"XADLOC13")
-    };
+fn rejects_other_snapshot_formats_and_local_pins() -> Result<()> {
     let mut node = Node::new();
     let pins = node.snapshot(&mut Vec::new())?;
-    assert_eq!(
-        read_manifest(&mut old.as_slice(), &pins),
-        Err(Error("wrong snapshot format"))
-    );
     node.set_slave_window(Strand::new(0)?, 0)?;
     let mut bytes = Vec::new();
-    let mut pins = node.snapshot(&mut bytes)?;
-    assert_eq!(
-        read_manifest(&mut old_local.as_slice(), &pins),
-        Err(Error("expected local snapshot"))
-    );
-    let manifest = read_manifest(&mut bytes.as_slice(), &pins)?;
-    // Relabeling an old manifest cannot authorize skipping the padding check.
-    pins.manifest = Some(hash(b"snapshot/manifest", &[old_local, &manifest]));
-    assert_eq!(
-        read_manifest(&mut bytes.as_slice(), &pins),
-        Err(Error("unrecognized local manifest"))
-    );
+    let mut local = node.snapshot(&mut bytes)?;
+    let manifest = read_manifest(&mut bytes.as_slice(), &local)?;
+    for version in 17..=22 {
+        let other = format!("XADDEV{version}");
+        let other_local = format!("XADLOC{version}");
+        if other.as_bytes() == MAGIC {
+            assert_eq!(other_local.as_bytes(), LOCAL_MAGIC);
+            continue;
+        }
+        assert_eq!(
+            read_manifest(&mut other.as_bytes(), &pins),
+            Err(Error("wrong snapshot format"))
+        );
+        assert_eq!(
+            read_manifest(&mut other_local.as_bytes(), &local),
+            Err(Error("expected local snapshot"))
+        );
+        // Relabeling another validator's manifest must not bypass validation.
+        local.manifest = Some(hash(
+            b"snapshot/manifest",
+            &[other_local.as_bytes(), &manifest],
+        ));
+        assert_eq!(
+            read_manifest(&mut bytes.as_slice(), &local),
+            Err(Error("unrecognized local manifest"))
+        );
+    }
     Ok(())
 }

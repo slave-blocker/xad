@@ -1,14 +1,16 @@
-//! Canonical v12 statements, embedded conservation evidence and authorizations.
-//! Amount balance uniquely determines the last pseudo-output. Reconstruct
-//! it before checking any signature, including for a completed batch.
+//! Canonical statements. Plain payment sizes follow directly from the
+//! fields, including fixed-width references and all mandatory evidence.
 use super::*;
+use crate::amount::{CAPACITY, RESERVE};
+use crate::protocol::{MAX_HEIGHT, RETAIN};
 
-// Each plain input appends a CLSAG and two 32-byte possession scalars.
-// Reserve this space before signing, when the authorizations do not exist yet.
-const PLAIN_AUTH_BYTES: usize = (RING_SIZE + 2) * WIDTH + 2 * 32;
+const FEE_BYTES: usize = 5;
+const _: () = assert!(CAPACITY < 1 << (8 * FEE_BYTES));
+const _: () = assert!(RESERVE <= u32::MAX as u64);
+const _: () = assert!(MAX_HEIGHT <= 16 * RETAIN && MAX_HEIGHT.is_multiple_of(RETAIN));
 
 impl Core {
-    fn padded_statement_bytes(&self, projection: &Projection) -> Option<usize> {
+    fn check_plain_size(&self, projection: &Projection, used: usize) -> Result<()> {
         if !matches!(projection, Projection::Current)
             || self.inputs.iter().any(|i| i.action.lock().is_some())
             || self
@@ -16,53 +18,26 @@ impl Core {
                 .iter()
                 .any(|o| o.invoice.is_some() || o.terms().is_some())
         {
-            return None;
+            return Ok(());
         }
-        let total = match (self.inputs.len(), self.outputs.len()) {
-            (1, 1) => 11_395,
-            (1, 2) => 16_240,
-            (2, 1) => 15_572,
-            (2, 2) => 20_417,
-            _ => return None,
+        let statement = match (self.inputs.len(), self.outputs.len()) {
+            (1, 1) => by_version(10_234, 9_424),
+            (1, 2) => by_version(15_049, 13_668),
+            (2, 1) => by_version(13_307, 12_497),
+            (2, 2) => by_version(18_123, 16_740),
+            _ => return Err(Error("invalid plain payment dimensions")),
         };
-        Some(total - self.inputs.len() * PLAIN_AUTH_BYTES)
+        require(used == statement, "wrong plain payment size")
     }
 
-    // Work, signing and transmission use the same zero-filled statement.
-    // Offsets are relative to this payment, even inside a slave or relay packet.
+    // Work, signing and transmission use the same canonical statement.
     pub(super) fn write_statement(&self, out: &mut Vec<u8>, projection: &Projection, stamp: Stamp) {
-        let start = out.len();
         self.write_with_stamp(out, stamp);
         projection.encode(out);
-        if let Some(size) = self.padded_statement_bytes(projection)
-            && out.len() - start < size
-        {
-            out.resize(start + size, 0);
-        }
-    }
-
-    fn read_padding(
-        &self,
-        projection: &Projection,
-        used: usize,
-        input: &mut Reader<'_>,
-    ) -> Result<()> {
-        let Some(size) = self.padded_statement_bytes(projection) else {
-            return Ok(());
-        };
-        // A reference takes 2..=9 bytes. A scale reduction takes 0 or 8.
-        let max_padding = self.inputs.len() * RING_SIZE * (9 - 2) + 8;
-        let padding = size
-            .checked_sub(used)
-            .ok_or(Error("oversized payment statement"))?;
-        require(padding <= max_padding, "undersized payment statement")?;
-        require(
-            input.take(padding)?.iter().all(|&b| b == 0),
-            "nonzero payment padding",
-        )
     }
 }
 
+// A pruned record can outlive its ring and needs the complete lock ID.
 impl Encode for Action {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -92,14 +67,28 @@ impl Decode for Action {
 }
 
 impl Input {
-    fn write(&self, out: &mut Vec<u8>, last: bool) {
-        references::encode(&self.ids, out);
-        self.action.encode(out);
+    fn write(&self, out: &mut Vec<u8>, implicit_pseudo: bool) {
+        // A claim or refund already names a public member of this ring.
+        // Use the low nibble for its position instead of repeating the ID.
+        if let Some(lock) = self.action.lock() {
+            let slot = self.ids.iter().position(|id| *id == lock);
+            let tag = if matches!(self.action, Action::Claim(..)) {
+                0x10
+            } else {
+                0x20
+            };
+            out.push(slot.map_or(u8::MAX, |i| tag | i as u8));
+            if let Action::Claim(_, preimage) = self.action {
+                preimage.encode(out);
+            }
+        } else {
+            out.push(0);
+        }
         if let Some(serial) = self.serial {
             serial.encode(out);
         }
         self.image.encode(out);
-        if !last {
+        if !implicit_pseudo {
             self.pseudo.encode(out);
         }
         if let Some(conversion) = self.conversion {
@@ -107,9 +96,21 @@ impl Input {
         }
     }
 
-    fn read(input: &mut Reader<'_>, scale: DecimalScale, last: bool) -> Result<Self> {
-        let ids = references::decode(input)?;
-        let action = Action::decode(input)?;
+    fn read(
+        input: &mut Reader<'_>,
+        ids: References,
+        scale: DecimalScale,
+        implicit_pseudo: bool,
+    ) -> Result<Self> {
+        const _: () = assert!(RING_SIZE == 16);
+        let tag = u8::decode(input)?;
+        let id = ids[usize::from(tag & 15)];
+        let action = match tag {
+            0 => Action::Ordinary,
+            0x10..=0x1f => Action::Claim(id, input.array()?),
+            0x20..=0x2f => Action::Refund(id),
+            _ => return Err(Error("invalid spend action")),
+        };
         let serial = action
             .lock()
             .is_none()
@@ -120,7 +121,7 @@ impl Input {
             action,
             serial,
             image: Point::decode(input)?,
-            pseudo: if last {
+            pseudo: if implicit_pseudo {
                 Point::IDENTITY
             } else {
                 Point::decode(input)?
@@ -145,12 +146,12 @@ impl PaymentProof {
         out.extend_from_slice(wire);
     }
 
-    fn read(input: &mut Reader<'_>) -> Result<Self> {
+    fn read(input: &mut Reader<'_>, outputs: usize) -> Result<Self> {
         let nonce = input.array()?;
         let range = RangeProof::decode(input)?;
         let len = usize::from(u16::decode(input)?);
         require(
-            (1..=MAX_EMBEDDED_PROOF).contains(&len),
+            (outputs * references::MIN_CREDIT_BYTES..=MAX_EMBEDDED_PROOF).contains(&len),
             "invalid embedded proof length",
         )?;
         let funding = FundingProof::from_bytes(input.take(len)?)?;
@@ -166,7 +167,7 @@ impl Encode for Transaction {
     fn encode(&self, out: &mut Vec<u8>) {
         self.encode_statement(out);
         for auth in &self.auth {
-            auth.clsag.encode(out);
+            auth.clsag.write_payment(out);
             if let Some(proof) = &auth.possession {
                 proof.encode(out);
             }
@@ -183,16 +184,24 @@ impl Decode for Transaction {
         let version = u8::decode(input)?;
         require(version == VERSION, "unknown transaction version")?;
         let strand = Strand::decode(input)?;
-        let fee = u64::decode(input)?;
-        let scale = DecimalScale::decode(input)?;
-        let period = u64::decode(input)?;
-        let stamp = Stamp::from_bits((period >> 32) as u32)?;
-        let boundary = period & u64::from(u32::MAX);
+        let mut fee_bytes = [0; 8];
+        fee_bytes[..FEE_BYTES].copy_from_slice(input.take(FEE_BYTES)?);
+        let fee = u64::from_le_bytes(fee_bytes);
+        let periods = u8::decode(input)?;
+        let boundary = u64::from(periods & 15) * RETAIN;
+        let source = u64::from(periods >> 4) * RETAIN;
         require(
-            boundary < crate::protocol::MAX_HEIGHT
-                && boundary.is_multiple_of(crate::protocol::RETAIN),
+            boundary < MAX_HEIGHT && source < MAX_HEIGHT,
             "invalid payment period",
         )?;
+        let epoch = DecimalScale::at_height(boundary + 1);
+        let shortfall = u64::from(u32::decode(input)?);
+        require(
+            shortfall <= RESERVE && (shortfall == 0 || epoch.epoch() != 0),
+            "invalid cutoff reduction",
+        )?;
+        let scale = epoch.with_shortfall(shortfall);
+        let stamp = Stamp::from_bits(u32::decode(input)?)?;
         let anchor = input.array()?;
         let count = usize::from(u8::decode(input)?);
         let batch = count == BATCH_SIZE;
@@ -203,9 +212,17 @@ impl Decode for Transaction {
             batch || (1..=MAX_INPUTS).contains(&count),
             "invalid input count",
         )?;
-        let mut inputs = (0..count)
-            .map(|i| Input::read(input, scale, i + 1 == count))
-            .collect::<Result<Vec<_>>>()?;
+        let directory = batch
+            .then(|| references::decode_batch(input, source))
+            .transpose()?;
+        let mut inputs = Vec::with_capacity(count);
+        for i in 0..count {
+            let ids = match &directory {
+                Some(rings) => rings[i],
+                None => references::decode(input, source)?,
+            };
+            inputs.push(Input::read(input, ids, scale, batch || i + 1 == count)?);
+        }
         let count = usize::from(u8::decode(input)?);
         require(
             if batch {
@@ -219,24 +236,29 @@ impl Decode for Transaction {
             .map(|_| Output::read_payment(input, scale))
             .collect::<Result<Vec<_>>>()?;
         Output::check_split_markers(&outputs)?;
-        // Conservation determines the final pseudo-output exactly.
-        let (last, prefix) = inputs.split_last_mut().ok_or(Error("missing input"))?;
-        last.pseudo = outputs
-            .iter()
-            .fold(*H * scalar(fee), |p, o| p + o.commitment())
-            - prefix.iter().fold(Point::IDENTITY, |p, i| p + i.pseudo);
-        require(!last.pseudo.is_identity(), "empty reconstructed pseudo")?;
-        let n = usize::from(u8::decode(input)?);
-        require(
-            n == if batch { BATCH_SIZE } else { 1 },
-            "invalid range proof count",
-        )?;
+        let n = if batch { BATCH_SIZE } else { 1 };
         let proofs = (0..n)
-            .map(|_| PaymentProof::read(input))
+            .map(|_| PaymentProof::read(input, count / n))
             .collect::<Result<_>>()?;
         let projection = Projection::decode(input)?;
         projection.check_counts(inputs.len(), outputs.len())?;
         projection.check_fee(fee)?;
+
+        // Each ferry member is a separate 1 -> 1 payment. Its own signed
+        // bid and output determine its pseudo-output, in passenger order.
+        if let Projection::Batch(seal) = &projection {
+            for ((item, output), bid) in inputs.iter_mut().zip(&outputs).zip(seal.fees) {
+                item.pseudo = output.commitment() + *H * scalar(bid);
+                require(!item.pseudo.is_identity(), "empty reconstructed pseudo")?;
+            }
+        } else {
+            let (last, prefix) = inputs.split_last_mut().ok_or(Error("missing input"))?;
+            last.pseudo = outputs
+                .iter()
+                .fold(*H * scalar(fee), |p, o| p + o.commitment())
+                - prefix.iter().fold(Point::IDENTITY, |p, i| p + i.pseudo);
+            require(!last.pseudo.is_identity(), "empty reconstructed pseudo")?;
+        }
         let core = Core {
             strand,
             scale,
@@ -248,10 +270,10 @@ impl Decode for Transaction {
             anchor,
             proofs,
         };
-        core.read_padding(&projection, start - input.remaining(), input)?;
+        core.check_plain_size(&projection, start - input.remaining())?;
         let mut auth = Vec::with_capacity(core.inputs.len());
         for item in &core.inputs {
-            let clsag = Signature::decode(input)?;
+            let clsag = Signature::read_payment(input)?;
             let link = item
                 .action
                 .lock()
@@ -280,25 +302,34 @@ impl Encode for Core {
     }
 }
 
-const _: () = assert!(crate::protocol::MAX_HEIGHT <= u32::MAX as u64);
-
 impl Core {
     pub(super) fn write_with_stamp(&self, out: &mut Vec<u8>, stamp: Stamp) {
         VERSION.encode(out);
         self.strand.encode(out);
-        self.fee.encode(out);
-        self.scale.encode(out);
-        (self.boundary | (u64::from(stamp.bits()) << 32)).encode(out);
+        // CAPACITY itself is invalid, so even an out-of-range fee cannot
+        // wrap into a valid bid when narrowed to five bytes.
+        out.extend_from_slice(&self.fee.min(CAPACITY).to_le_bytes()[..FEE_BYTES]);
+        let source = previous_period(self.inputs[0].ids[0].height);
+        let periods = (self.boundary / RETAIN) | ((source / RETAIN) << 4);
+        (periods as u8).encode(out);
+        (self.scale.shortfall() as u32).encode(out);
+        stamp.bits().encode(out);
         self.anchor.encode(out);
         (self.inputs.len() as u8).encode(out);
+        let batch = self.inputs.len() == BATCH_SIZE;
+        if batch {
+            references::encode_batch(&self.inputs, source, out);
+        }
         for (i, input) in self.inputs.iter().enumerate() {
-            input.write(out, i + 1 == self.inputs.len());
+            if !batch {
+                references::encode(&input.ids, source, out);
+            }
+            input.write(out, batch || i + 1 == self.inputs.len());
         }
         (self.outputs.len() as u8).encode(out);
         for output in &self.outputs {
             output.write_payment(out);
         }
-        (self.proofs.len() as u8).encode(out);
         for proof in &self.proofs {
             proof.write(out);
         }

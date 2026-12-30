@@ -33,10 +33,10 @@ pub const PAYMENT_LIMIT: usize = 2;
 pub const MAX_INPUTS: usize = PAYMENT_LIMIT;
 const MAX_EMBEDDED_PROOF: usize = 16 * 1024;
 const _: () = assert!(PAYMENT_LIMIT <= MAX_OUTPUTS);
-// References, action tag, image, pseudo-output and the mandatory CLSAG.
-// Swap inputs carry additional bytes. Used only to bound wire list lengths.
+// Minimum for a non-batch payment, counting only the ring, action, image,
+// and mandatory CLSAG. Batches independently carry 64 authorizations.
 pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
-    RING_SIZE * 2 + 1 + 2 * WIDTH + (RING_SIZE + 2) * WIDTH;
+    references::BYTES + 1 + WIDTH + Signature::PAYMENT_BYTES;
 mod expiry;
 mod renewal;
 pub use renewal::{
@@ -55,7 +55,15 @@ pub(crate) use work::{FerryWork, MAX_LEVEL};
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 12;
+const VERSION: u8 = if cfg!(feature = "experimental-v15") {
+    15
+} else {
+    14
+};
+
+pub(crate) const fn by_version(v14: usize, v15: usize) -> usize {
+    if VERSION == 15 { v15 } else { v14 }
+}
 
 pub(crate) fn check_payment_fee(fee: u64, signed: usize) -> Result<()> {
     check_fee_bounds(fee, PAYMENT_FEE * signed as u64)

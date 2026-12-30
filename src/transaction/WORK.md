@@ -132,32 +132,129 @@ Mixed blocks and larger blocks use the normal inequalities, with the
 lowest signed member level applied to the entire batch. The 64 KiB slave
 packing rule and its single oversized transaction exception still apply.
 
-## Version 12 wire format
+## Version 14 wire format
 
-The first byte is 12. A plain payment has projection tag 0, ordinary
-inputs and only address outputs. Its [wire length](wire.rs) includes
-one 936-byte CLSAG and one 64-byte serial possession proof per input.
+A plain payment uses projection tag 0, ordinary inputs and only address
+outputs. The [wire decoder](wire.rs) checks the statement size before
+reading the authorizations. Each input adds a 926-byte CLSAG and a
+64-byte proof of serial possession. The sizes include all mandatory
+proofs. No transaction carries zero padding.
 
-| Inputs → outputs | Signed statement | Authorizations | Total bytes |
-|---|---:|---:|---:|
-| 1 → 1 | 10,395 | 1,000 | 11,395 |
-| 1 → 2 | 15,240 | 1,000 | 16,240 |
-| 2 → 1 | 13,572 | 2,000 | 15,572 |
-| 2 → 2 | 18,417 | 2,000 | 20,417 |
+| Inputs → outputs | Signed statement | Authorizations | Total bytes | Saved vs v12 |
+|---|---:|---:|---:|---:|
+| 1 → 1 | 10,234 | 990 | 11,224 | 171 |
+| 1 → 2 | 15,049 | 990 | 16,039 | 201 |
+| 2 → 1 | 13,307 | 1,980 | 15,287 | 285 |
+| 2 → 2 | 18,123 | 1,980 | 20,103 | 314 |
 
-Count bytes from the version through the projection tag. Append exactly
-enough zeros to reach the signed statement length, then append the
-authorizations. There is no padding length field. The reader derives the
-count from the transaction itself, even when other payments follow it.
-Each ring reference takes two to nine bytes. A reduction takes eight
-bytes when present. This leaves at most 120 padding bytes for one input
-and 232 for two. Reject an oversized statement, excess padding or any
-nonzero padding byte.
+Use version 14 for all transaction types. Start a fresh development
+chain and keep earlier payment bodies, snapshots and pins separate.
 
-Invoices, swap locks, claims, refunds, registrations, public renewals,
-individual ferry submissions and completed batches use no padding.
-All transaction types use version 12. Earlier payment bodies and
-validation pins require a separate development chain.
+### Payment privacy requirements
+
+- Keep v12 input selection, change, decoy sampling and 16-member rings.
+  Compare the same spend, bid and work level when measuring savings.
+- Prove the full interval from one atom through strand capacity for
+  every ordinary credit, including a single output funded by rewards.
+  No public ring-derived intervals belong in the payment, the retained
+  credit record or the statement used to spend it later.
+- For a given plain input and output count, both the proof length and
+  total signed length stay constant across amounts, ring composition,
+  height, fee, work level and scale reductions.
+- Preserve CLSAG, serial possession, independent serial and amount
+  conservation, Bulletproofs+ and the recipient's opening checks.
+  Count every byte of mandatory evidence, including authorizations.
+
+The [privacy tests](tests/privacy.rs) cover the wire and the
+[wallet test](../node/funding/tests.rs) confirms the selected receipts.
+Public ring members and fee information can still constrain amounts.
+
+### Header and references
+
+All integers below use little-endian byte order. The first 49 bytes
+end with the input count.
+
+| Offset | Bytes | Field |
+|---:|---:|---|
+| 0 | 1 | Version 14 |
+| 1 | 1 | Strand |
+| 2 | 5 | Fee in atoms, below strand capacity |
+| 7 | 1 | Current period in the low nibble and source period in the high nibble |
+| 8 | 4 | Scale shortfall in atoms, zero when there is no reduction |
+| 12 | 4 | Sender work stamp |
+| 16 | 32 | Sealed period anchor |
+| 48 | 1 | Input count |
+
+Each period number is a boundary divided by 345,600 and must be in
+0 through 6. The current boundary determines the scale epoch. The source
+number identifies the physical period of all ring members, even when a
+renewal crosses the height wrap. The validator still checks this period
+against the ledger and the payment type.
+
+Each [ring](references.rs) uses 58 bytes. The 32 MiB block limit and
+the minimum 4 KiB of embedded proof per output allow at most 8,192
+payment outputs. Add the 256 reserved reward positions to obtain
+8,448 slots per height. For source boundary `start`, number each
+output as `(height - start - 1) × 8,448 + output_index`.
+
+Write the low three bytes of all 16 numbers in ring order. Their
+high bytes `h[i]` are nondecreasing and range from 0 to 174. Adding
+the zero-based position gives 16 strictly increasing numbers below 190.
+Write their rank in the next ten bytes.
+
+```text
+rank = sum of C(h[i] + i, i + 1) for i = 0 through 15
+```
+
+Here C(n, k) is a binomial coefficient, zero for n below k. Reject
+ranks at or above C(190, 16). Recover the positions from last to first
+by taking the largest x with C(x, i + 1) at most the remaining rank.
+Subtract that term and set `h[i] = x - i`. Reject numbers outside
+the period and any duplicate or out-of-order member. Sorting is already
+a ring rule, so decoding preserves every member's position.
+
+Action 0 is an ordinary spend.
+For a claim or refund, the low four bits identify the public lock's
+position in the ring. The high four bits are 1 for a claim and 2 for
+a refund. A claim also carries the 32-byte preimage. The pruned record
+retains the complete lock ID. A [completed ferry](RENEWALS.md#closing-a-batch)
+encodes its four rings once and preserves the passenger order.
+
+The output count follows the inputs. After the outputs, read one
+payment proof or, for a batch, one per passenger. Each includes the
+32-byte nonce, Bulletproofs+, a u16 length and the packed conservation
+proof. The projection ends the signed statement.
+
+### Proof and signature packing
+
+The [conservation encoder](fail_stop/funding/compact/packed.rs) uses
+the public proof layout. A G1 point has one 48-byte field element.
+A G2 point has two. The first element of either point has 55 possible
+leading bytes. Map `80–9a`, `a0–ba` and `c0` to 0–26, 27–53 and 54.
+The second element of G2 has 27 possible leading bytes, `00–1a`,
+which already represent 0–26.
+
+For each group of up to 19 elements, let each radix be 55 or 27
+as above. Encode the leading digits as one little-endian mixed-radix
+integer, first digit least significant. Its width is the number of
+bytes needed to represent the product of those radices minus one.
+Follow it with the 47-byte tails in order. Even the last short group
+uses its exact width. Neither the width nor the grouping depends on
+the digit values.
+
+The verifier uses the checked ring count, output count and public
+conversion or swap rules to reconstruct the layout. Reject a wrong
+length or any code at or above its radix product. Restore the original
+BLS12-381 compressed point bytes before normal decoding, subgroup
+checks and verification of every proof equation. The optional detached
+attachment keeps its existing encoding.
+
+A payment [CLSAG](../crypto/clsag.rs) starts with the 52-byte auxiliary
+point. Write the low 51 bytes of the initial challenge and each of the
+16 responses in order, then their 17 three-bit fragments in a seven-byte
+little-endian integer. The initial challenge occupies the low three
+bits. The top five bits of the final byte must be zero. Reconstruct each
+scalar and apply the usual canonical scalar check.
 
 Ordinary outputs carry the amount commitment, encrypted delivery, independent
 binding and debit key. The verifier derives the range from the protocol's
@@ -173,12 +270,11 @@ lock. This keeps both sides of a split in separate ferry categories. Tags
 8 through 13 are retired. Boundary ring records use credit tag 3 and
 store the marker as a canonical 0 or 1 after the debit key and binding.
 
-The low 32 bits of the period word carry the boundary. Its upper 32 bits
-carry the stamp. The stamp is `(level << 28) | nonce`. Levels 11 through
-15 are invalid. Level 0 requires a zero counter and skips the search,
-including for renewal members. At higher levels the wallet tries counters
-from 0 through 2²⁸ − 1 and reports failure on exhaustion. This adds zero
-bytes to a current-period payment. A combined renewal has a zero header
+The stamp is `(level << 28) | nonce`. Levels 11 through 15 are invalid.
+Level 0 requires a zero counter and skips the search, including for
+renewal members. At higher levels the wallet tries counters from 0
+through 2²⁸ − 1 and reports failure on exhaustion. The stamp takes
+the same space at every level. A combined renewal has a zero header
 stamp. Its seal carries a [57-byte certificate](RENEWALS.md#how-wallets-agree-on-a-group)
 immediately after the parent, followed by 64 public fees encoded as
 canonical unsigned LEB128, then 64 stamps, both
@@ -196,10 +292,10 @@ from SHAKE256 after the raw prefix `XAD/dev/1` and the domain and fields,
 each prefixed by its own little-endian 64-bit byte length.
 
 ```text
-statement = encode(core with zero stamp) || encode(projection) || padding
-seed      = hash("sender/statement/v12", statement)
-digest    = hash("sender/work/v12", seed, little_endian_u32(stamp))
-signed    = encode(core with actual stamp) || encode(projection) || padding
+statement = encode(core with zero stamp) || encode(projection)
+seed      = hash("sender/statement/v14", statement)
+digest    = hash("sender/work/v14", seed, little_endian_u32(stamp))
+signed    = encode(core with actual stamp) || encode(projection)
 message   = hash("transaction/statement", signed)
 ```
 
@@ -208,7 +304,7 @@ All nonzero payment levels require at least
 of the first digest byte. The statement includes the strand, period
 anchor, inputs, outputs, embedded proofs and projection. A detached proof
 or masked share is bound by its digest. CLSAG and the serial possession
-proof cover the same padded statement with the actual stamp. A lucky
+proof cover the same statement with the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
 Current payments use tag 0. Independent ferry members use tag 4, paid

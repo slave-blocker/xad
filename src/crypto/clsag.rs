@@ -1,5 +1,5 @@
 //! CLSAG with two rows: ownership and the input's commitment difference.
-use super::curve::{G, Point, Scalar, challenge, random};
+use super::curve::{G, Point, Scalar, WIDTH, challenge, pack, random};
 use super::{Hash, hash};
 use crate::codec::{Decode, Encode, Reader};
 use crate::{Result, require};
@@ -50,6 +50,56 @@ impl Decode for Signature {
         let mut responses = [Scalar::ZERO; RING_SIZE];
         for response in &mut responses {
             *response = Scalar::decode(input)?;
+        }
+        Ok(Self {
+            auxiliary,
+            initial,
+            responses,
+        })
+    }
+}
+
+// A Curve41417 scalar uses 411 bits. In a payment the 17 high
+// three-bit fragments fit in seven bytes. Keep the standalone signature
+// encoding above for the separate experimental envelope.
+const SCALARS: usize = RING_SIZE + 1;
+const HIGH_BITS: usize = 3 * SCALARS;
+const HIGH_BYTES: usize = HIGH_BITS.div_ceil(8);
+const _: () = assert!(HIGH_BITS < 64);
+
+impl Signature {
+    pub(crate) const PAYMENT_BYTES: usize = WIDTH + SCALARS * (WIDTH - 1) + HIGH_BYTES;
+
+    pub(crate) fn write_payment(&self, out: &mut Vec<u8>) {
+        self.auxiliary.encode(out);
+        let mut high = 0u64;
+        for (i, s) in std::iter::once(&self.initial)
+            .chain(&self.responses)
+            .enumerate()
+        {
+            let bytes = pack(*s);
+            out.extend_from_slice(&bytes[..WIDTH - 1]);
+            high |= u64::from(bytes[WIDTH - 1]) << (3 * i);
+        }
+        out.extend_from_slice(&high.to_le_bytes()[..HIGH_BYTES]);
+    }
+
+    pub(crate) fn read_payment(input: &mut Reader<'_>) -> Result<Self> {
+        let auxiliary = Point::decode(input)?;
+        let low = input.take(SCALARS * (WIDTH - 1))?;
+        let mut high = [0; 8];
+        high[..HIGH_BYTES].copy_from_slice(input.take(HIGH_BYTES)?);
+        let mut high = u64::from_le_bytes(high);
+        require(high >> HIGH_BITS == 0, "non-canonical CLSAG fragments")?;
+        let mut initial = Scalar::ZERO;
+        let mut responses = [Scalar::ZERO; RING_SIZE];
+        let scalars = std::iter::once(&mut initial).chain(&mut responses);
+        for (s, part) in scalars.zip(low.chunks_exact(WIDTH - 1)) {
+            let mut bytes = [0; WIDTH];
+            bytes[..WIDTH - 1].copy_from_slice(part);
+            bytes[WIDTH - 1] = (high & 7) as u8;
+            high >>= 3;
+            *s = Scalar::from_bytes(&bytes)?;
         }
         Ok(Self {
             auxiliary,
@@ -173,4 +223,34 @@ impl Statement<'_> {
         }
         require(c == signature.initial, "invalid CLSAG signature")
     }
+}
+
+#[test]
+fn payment_encoding_preserves_all_signature_scalars() -> Result<()> {
+    let mut rng = rand_core::OsRng;
+    for initial in [Scalar::ZERO, -Scalar::ONE, random(&mut rng)] {
+        let signature = Signature {
+            auxiliary: G,
+            initial,
+            responses: std::array::from_fn(|i| match i % 3 {
+                0 => Scalar::ZERO,
+                1 => -Scalar::ONE,
+                _ => random(&mut rng),
+            }),
+        };
+        let mut bytes = Vec::new();
+        signature.write_payment(&mut bytes);
+        assert_eq!(bytes.len(), 926);
+        assert_eq!(bytes.len(), Signature::PAYMENT_BYTES);
+        let mut reader = Reader::new(&bytes);
+        let decoded = Signature::read_payment(&mut reader)?;
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(signature.bytes(), decoded.bytes());
+        assert!(Signature::read_payment(&mut Reader::new(&bytes[..925])).is_err());
+        // All 411 bits set is outside the canonical scalar range.
+        bytes[WIDTH..2 * WIDTH - 1].fill(0xff);
+        bytes[Signature::PAYMENT_BYTES - HIGH_BYTES] |= 7;
+        assert!(Signature::read_payment(&mut Reader::new(&bytes)).is_err());
+    }
+    Ok(())
 }

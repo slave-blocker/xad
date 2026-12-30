@@ -180,9 +180,11 @@ fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
     assert_eq!(tx.fee(), 25);
     tx.verify(&chain)?;
 
-    let mut legacy = tx.bytes();
-    legacy[0] = 11;
-    assert!(Transaction::from_bytes(&legacy).is_err());
+    for version in (11..=15).filter(|v| *v != VERSION) {
+        let mut legacy = tx.bytes();
+        legacy[0] = version;
+        assert!(Transaction::from_bytes(&legacy).is_err());
+    }
     for fee in [0, crate::amount::CAPACITY, u64::MAX] {
         let mut wrong = tx.clone();
         wrong.core.fee = fee;
@@ -266,6 +268,24 @@ fn payment_and_swap_settlement() {
         let mask = spend.opening.mask;
         let tx = chain.pay(&[spend], vec![Payment::ordinary(account.address(), 399)]);
         check_unpadded(&tx);
+        assert_eq!(tx.core.inputs[0].action.lock(), Some(lock));
+        assert_eq!(tx.possible_sources(0), &[lock]);
+        assert_eq!(tx.conservation_bytes(), by_version(4_960, 4_580));
+        assert_eq!(
+            tx.bytes().len(),
+            if role == Role::Claim {
+                by_version(7_480, 7_100)
+            } else {
+                by_version(7_448, 7_068)
+            }
+        );
+        let mut unknown = tx.bytes();
+        // Header, then the complete ranked ring, then the action.
+        unknown[49 + references::BYTES] = 0x30;
+        assert_eq!(
+            Transaction::from_bytes(&unknown).err(),
+            Some(Error("invalid spend action"))
+        );
         let received = tx.outputs()[0]
             .open(account, chain.strand(), Role::Ordinary)
             .unwrap();
@@ -289,21 +309,21 @@ fn check_swap_balance(chain: &mut Chain, lock: OutputId, mask: Scalar, tx: &Tran
     }
     chain.outputs.get_mut(&lock).unwrap().binding = Some(Box::new(Binding::normalized(400, mask)));
     let proof = &tx.core.proofs[0].funding;
-    let bytes = proof.as_bytes();
+    let bytes = compact::packed::unpack(tx).unwrap();
     let range = &bytes[..bytes.len() - 96];
-    let incomplete = FundingProof::from_bytes(range).unwrap();
+    let incomplete = compact::packed::pack(range).unwrap();
     assert!(compact::verify(chain, tx, &incomplete).is_err());
     let point = G2Projective::from_bytes(&bytes[range.len()..]).unwrap();
     let mut altered = range.to_vec();
     (point + G2Projective::generator()).encode(&mut altered);
-    let altered = FundingProof::from_bytes(&altered).unwrap();
+    let altered = compact::packed::pack(&altered).unwrap();
     assert!(compact::verify(chain, tx, &altered).is_err());
-    let mut extra = bytes.to_vec();
-    extra.push(0);
-    let extra = FundingProof::from_bytes(&extra).unwrap();
+    let mut extra = bytes;
+    point.encode(&mut extra);
+    let extra = compact::packed::pack(&extra).unwrap();
     assert_eq!(
         compact::verify(chain, tx, &extra).err(),
-        Some(Error("trailing swap proof"))
+        Some(Error("wrong packed proof length"))
     );
     let mut changed_fee = tx.clone();
     changed_fee.core.fee += 1;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::transaction::by_version;
 use crate::{
     block::Block, codec::Decode, network::Network, protocol::MINER_SHARE, ticket::test_solution,
     transaction::FundingInvoice, wallet::Wallet,
@@ -74,16 +75,16 @@ fn full_history_optional_attachment_and_respend() {
         .send_with_proof(node.ledger(s), buyer.address(), MINER_SHARE + 1, 1)
         .unwrap();
     assert_eq!(multi.images().count(), 2);
-    assert_eq!(multi.bytes().len(), 20_417);
+    assert_eq!(multi.bytes().len(), by_version(20_103, 18_720));
     node.check_funding(&multi, &extra).unwrap();
     let (tx, proof) = owner
         .send_funded(node, s, invoice, MINER_SHARE - 101, 1)
         .unwrap();
     let id = tx.id();
     // An invoice carries a 32-byte nonce and retains its own wire layout.
-    assert_eq!(tx.bytes().len(), 16_120 + 32);
+    assert_eq!(tx.bytes().len(), by_version(16_039, 14_658) + 32);
     assert!(tx.outputs().iter().all(|o| o.binding.is_some()));
-    assert_eq!(tx.conservation_bytes(), 13_200);
+    assert_eq!(tx.conservation_bytes(), by_version(13_114, 11_733));
     let mut bad = proof.as_bytes().to_vec();
     bad[0] ^= 1;
     let bad = FundingProof::from_bytes(&bad).unwrap();
@@ -191,7 +192,7 @@ fn full_history_optional_attachment_and_respend() {
         .send_with_proof(node.ledger(s), owner.address(), 499, 1)
         .unwrap();
     assert!(tx.outputs()[0].binding.is_some());
-    assert_eq!(tx.conservation_bytes(), 8_784);
+    assert_eq!(tx.conservation_bytes(), by_version(8_728, 7_918));
     crate::transaction::fail_stop::funding::check_exact_transfer(node.ledger(s), &tx, &extra);
     node.set_funding_mode(FundingMode::Relay);
     assert!(alice.funded_coins(node, s).unwrap().is_empty());
@@ -300,10 +301,34 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     owner.set_work_level(crate::transaction::WorkLevel::new(1)?);
     let mut first = None;
     for (n, m, amount, proof_bytes, wire_bytes) in [
-        (1, 1, MINER_SHARE - FEE, 8_784, 11_395),
-        (2, 1, 2 * MINER_SHARE - FEE, 11_664, 15_572),
-        (1, 2, MINER_SHARE / 2, 13_200, 16_240),
-        (2, 2, MINER_SHARE + FEE, 16_080, 20_417),
+        (
+            1,
+            1,
+            MINER_SHARE - FEE,
+            by_version(8_728, 7_918),
+            by_version(11_224, 10_414),
+        ),
+        (
+            2,
+            1,
+            2 * MINER_SHARE - FEE,
+            by_version(11_590, 10_780),
+            by_version(15_287, 14_477),
+        ),
+        (
+            1,
+            2,
+            MINER_SHARE / 2,
+            by_version(13_114, 11_733),
+            by_version(16_039, 14_658),
+        ),
+        (
+            2,
+            2,
+            MINER_SHARE + FEE,
+            by_version(15_977, 14_594),
+            by_version(20_103, 18_720),
+        ),
     ] {
         let tx = owner.send(chain, buyer.address(), amount, FEE)?;
         let bytes = tx.bytes();
@@ -312,7 +337,7 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         assert_eq!(copy.images().count(), n);
         assert_eq!(copy.outputs().len(), m);
         assert_eq!(copy.migration(), 0);
-        assert_eq!(bytes[0], 12);
+        assert_eq!(usize::from(bytes[0]), by_version(14, 15));
         assert_eq!(bytes.len(), wire_bytes);
         assert_eq!(copy.conservation_bytes(), proof_bytes);
         assert!(copy.outputs().iter().all(|o| o.binding.is_some()));
@@ -442,6 +467,49 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         );
     }
     accept(&mut node, &block);
+
+    // Mature the buyer's four receipts. Their different values exercise
+    // the v12 wallet's choice of inputs and change independently of size.
+    for height in 64..=72 {
+        let block = node.assemble(test_solution(node.tips()), height * 120, &owner)?;
+        accept(&mut node, &block);
+    }
+    check_payment_selection(&node, s, &buyer, &owner)
+}
+
+fn check_payment_selection(node: &Node, s: Strand, buyer: &Wallet, owner: &Wallet) -> Result<()> {
+    let chain = node.ledger(s);
+    let large = MINER_SHARE - 1;
+    let receipts: Vec<_> = buyer
+        .coins(chain)?
+        .into_iter()
+        .filter(|coin| coin.spendable)
+        .map(|coin| (coin.id, coin.amount))
+        .collect();
+    let amounts: Vec<_> = receipts.iter().map(|&(_, amount)| amount).collect();
+    assert_eq!(amounts, [MINER_SHARE / 2, 500, 500, large]);
+    // One receipt could cover the first two requests. An exact pair
+    // could cover the third. v12 spends the first and last in all four.
+    for needed in [large, large - 1, large + 500, large + 501] {
+        let fee = 2;
+        let tx = buyer.send(chain, owner.address(), needed - fee, fee)?;
+        assert_eq!(tx.fee(), fee);
+        assert_eq!(tx.images().count(), 2);
+        assert_eq!(tx.outputs().len(), 2);
+        let bytes = tx.bytes();
+        assert_eq!(bytes.len(), by_version(20_103, 18_720));
+        let mut branch = Node::with_history(node.history.clone());
+        branch.submit(Transaction::from_bytes(&bytes)?, 0)?;
+        branch.tick(u64::MAX / 2);
+        let block = branch.assemble(test_solution(branch.tips()), 73 * 120, owner)?;
+        accept(&mut branch, &block);
+        let remaining = buyer.coins(branch.ledger(s))?;
+        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining[0].id, receipts[1].0);
+        assert_eq!(remaining[1].id, receipts[2].0);
+        assert_eq!(remaining[2].id.height, 73);
+        assert_eq!(remaining[2].amount, MINER_SHARE / 2 + large - needed);
+    }
     Ok(())
 }
 

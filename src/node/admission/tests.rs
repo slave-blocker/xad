@@ -3,6 +3,7 @@ use crate::codec::Decode;
 use crate::protocol::MINER_SHARE;
 use crate::relay::{Direction, Packet, Phase};
 use crate::ticket::{VerifyWork, test_solution};
+use crate::transaction::by_version;
 use crate::wallet::Wallet;
 
 fn bid(id: u8, fee: u64, bytes: usize, level: usize) -> Bid {
@@ -36,7 +37,12 @@ fn relay_quotes_round_up_and_bound_untrusted_sizes() -> Result<()> {
     let quote = |bytes| node.relay_quote(strand, bytes, WorkLevel::default());
     assert!(quote(0).is_err());
     assert!(quote(usize::MAX).is_err());
-    for (bytes, fee) in [(1, 1), (16_384, 1), (16_385, 2), (409_804, 26)] {
+    for (bytes, fee) in [
+        (1, 1),
+        (16_384, 1),
+        (16_385, 2),
+        (by_version(712_248, 660_408), by_version(44, 41) as u64),
+    ] {
         let q = quote(bytes)?;
         assert_eq!(q.minimum_fee, fee);
         assert_eq!(q.public_bytes, 0);
@@ -205,7 +211,7 @@ fn relay_pressure_keeps_stems_private_and_eviction_atomic() -> Result<()> {
     assert!(node.submit(equal, 0).is_err());
     assert!(node.submit(conflict, 0).is_err());
     let mut altered = middle.bytes();
-    altered[2..10].copy_from_slice(&5u64.to_le_bytes());
+    altered[2..7].copy_from_slice(&5u64.to_le_bytes()[..5]);
     assert!(node.submit(Transaction::from_bytes(&altered)?, 0).is_err());
     assert_eq!(estimate(&node)?, full);
     assert!(node.public_transaction(strand, &first.id()).is_some());

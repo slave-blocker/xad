@@ -7,6 +7,7 @@ use crate::protocol::{
     subsidy,
 };
 use crate::ticket::{VerifyWork, test_bound_solution, test_solution};
+use crate::transaction::by_version;
 use crate::transaction::tests::Chain;
 use crate::wallet::Wallet;
 use rand::seq::SliceRandom;
@@ -545,6 +546,9 @@ fn check_signed_batch(start: u64) -> Result<()> {
     }
     assert!(inflated.verify(&chain).is_err());
     let bytes = signed.bytes();
+    // Both periods have identical byte costs for this set of 64
+    // one-byte bids, without a supply reduction.
+    assert_eq!(bytes.len(), by_version(712_248, 660_408));
     assert_eq!(batch.combine(&chain)?.bytes(), bytes);
     let mut retired = signed.projection.bytes();
     assert_eq!(retired[0], 8);
@@ -555,6 +559,12 @@ fn check_signed_batch(start: u64) -> Result<()> {
     let tx = Transaction::from_bytes(&bytes)?;
     assert_eq!(tx.bytes(), bytes);
     assert_eq!(tx.migration(), expected);
+    for (i, row) in batch.members.iter().enumerate() {
+        let member = &row.member;
+        let rebuilt = tx.member(i, dir.id, member.fee(), member.core.stamp);
+        assert_eq!(rebuilt.bytes(), member.bytes());
+        assert!(rebuilt.core.inputs[0].pseudo == member.core.inputs[0].pseudo);
+    }
     chain.parent[1] ^= 1;
     assert!(tx.verify(&chain).is_err());
     chain.parent[1] ^= 1;
@@ -939,9 +949,9 @@ fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result
     assert_eq!(received.amount, amount - RENEWAL_FEE);
     assert!(tx.verify(&chain).is_err());
     let proof = &tx.core.proofs[0].funding;
-    let mut bytes = proof.as_bytes().to_vec();
-    bytes.drain(..96);
-    assert!(compact::verify(&chain, &tx, &FundingProof::from_bytes(&bytes)?).is_err());
+    let raw = compact::packed::unpack(&tx)?;
+    let without_prior = compact::packed::pack(&raw[96..])?;
+    assert!(compact::verify(&chain, &tx, &without_prior).is_err());
     let truncated = &proof.as_bytes()[..proof.as_bytes().len() - 1];
     assert!(compact::verify(&chain, &tx, &FundingProof::from_bytes(truncated)?).is_err());
     Ok(())

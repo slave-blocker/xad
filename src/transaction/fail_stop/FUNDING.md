@@ -1,6 +1,6 @@
 # Optional conservation checks for individual payments
 
-> Historical version 6 notes. [Version 12](../WORK.md#version-12-wire-format) transactions embed compact proofs,
+> Historical version 6 notes. [Version 14](../WORK.md#version-14-wire-format) transactions embed compact proofs,
 > limit current payments to two inputs and two outputs, and renew old
 > receipts [publicly or by ferry](../RENEWALS.md). The optional detached check
 > is still available for current payments. The attachment uses the
@@ -70,7 +70,7 @@ from the existing spend secret. No additional key backup is needed.
 * Each ordinary input adds a 48-byte serial and 64-byte proof of serial
   possession. Compact history retains each serial. The master continues
   to summarize CLSAG images in their original order.
-* [Ring references](../references.rs) now use canonical unsigned LEB128
+* Version 6 ring references used canonical unsigned LEB128
   height differences and indices. The 16 references cost 32 bytes for
   the first bootstrap ring, down from 192. Larger indices and height
   gaps cost more. The nonce saves another 20 bytes per transaction.

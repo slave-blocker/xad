@@ -11,6 +11,12 @@ use xad::wallet::Wallet;
 use xad::{Error, Pins, Result};
 use zeroize::Zeroizing;
 
+pub(super) const DATA_DIR: &str = if cfg!(feature = "experimental-v15") {
+    ".xad-expiry/v15"
+} else {
+    ".xad-expiry"
+};
+
 fn directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -40,8 +46,11 @@ fn path(group: &str, name: &str) -> Result<PathBuf> {
             "use a short name with letters, digits, underscores or dashes",
         ));
     }
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".xad-expiry");
-    directory(&base)?;
+    let mut base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for component in Path::new(DATA_DIR) {
+        base.push(component);
+        directory(&base)?;
+    }
     let folder = base.join(group);
     directory(&folder)?;
     Ok(folder.join(name))

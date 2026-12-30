@@ -5,7 +5,38 @@
 //! correlated commitments, serials and signatures remains unproved.
 use super::*;
 
+#[cfg(feature = "experimental-v15")]
+mod tables;
 mod total;
+
+struct Sender {
+    a: G1,
+    // Both versions keep b and n fresh and private.
+    blind: Zeroizing<[Fr; 2]>,
+    #[cfg(not(feature = "experimental-v15"))]
+    denominators: Zeroizing<[Fr; 2]>,
+}
+
+#[cfg(not(feature = "experimental-v15"))]
+impl Sender {
+    fn write(out: &mut Vec<u8>, rng: &mut impl CryptoRngCore) -> Self {
+        let base = Zeroizing::new(std::array::from_fn::<_, 5, _>(|_| nonzero(rng)));
+        let [a, b, h, k, n] = *base;
+        let (g, p) = (G1::generator(), G2::generator());
+        write(&[a, b + a * n, n].map(|v| g * v), out);
+        write(&[b, h, k, a * h, a * k, n].map(|v| p * v), out);
+        Self {
+            a: g * a,
+            blind: Zeroizing::new([b, n]),
+            denominators: Zeroizing::new([h, k]),
+        }
+    }
+
+    fn correction(&self, position: usize, numerator: Fr) -> Result<G1> {
+        let [h, k] = *self.denominators;
+        Ok(G1::generator() * (numerator * invert(h + fr(position + 1) * k)?))
+    }
+}
 
 const LAST: usize = RING_SIZE - 1;
 const _: () = assert!(LAST == 15);
@@ -44,6 +75,7 @@ struct Header {
 }
 
 impl Header {
+    #[cfg(not(feature = "experimental-v15"))]
     fn read(input: &mut Reader<'_>) -> Result<Self> {
         Self::checked(read_array(input)?, read_array(input)?)
     }
@@ -67,6 +99,7 @@ impl Header {
 
 // X and V commit to t and b*t with a common slope a. The slot
 // equations below force one selection across all four public rows.
+#[cfg(not(feature = "experimental-v15"))]
 fn support(
     slot: usize,
     out: &mut Vec<u8>,
@@ -85,20 +118,27 @@ fn support(
         &[b, h, k, a * h, a * k, n, b * r - w, rho].map(|z| p * z),
         out,
     );
-    let masks = slots(slot, 0, [b, h, k, n, r, w, rho], out)?;
+    let sender = Sender {
+        a: g * a,
+        blind: Zeroizing::new([b, n]),
+        denominators: Zeroizing::new([h, k]),
+    };
+    let masks = slots(&sender, slot, 0, [r, w, rho], out)?;
     Ok((b, masks))
 }
 
 // The final slot is implicit. Sum S = 0 and sum Y = 1 give
 // sum (Y - b*S) = 1 exactly, even when the last slot is real.
 fn slots(
+    sender: &Sender,
     slot: usize,
     base: usize,
-    secret: [Fr; 7],
+    secret: [Fr; 3],
     out: &mut Vec<u8>,
 ) -> Result<Zeroizing<[Fr; RING_SIZE]>> {
-    let [b, h, k, n, r, w, rho] = *Zeroizing::new(secret);
-    let (g, p) = (G1::generator(), G2::generator());
+    let [b, n] = *sender.blind;
+    let [r, w, rho] = *Zeroizing::new(secret);
+    let p = G2::generator();
     let mut masks = Zeroizing::new([Fr::zero(); RING_SIZE]);
     let mut sum = Fr::zero();
     for i in 0..RING_SIZE {
@@ -113,12 +153,29 @@ fn slots(
         };
         sum += s;
         masks[i] = s;
-        let pi = (r * y - (w - fr(i) * n) * s) * invert(h + z * k)?;
-        (g * pi).encode(out);
+        let numerator = r * y - (w - fr(i) * n) * s;
+        sender.correction(base + i, numerator)?.encode(out);
     }
     Ok(masks)
 }
 
+#[cfg(feature = "experimental-v15")]
+fn support(
+    slot: usize,
+    out: &mut Vec<u8>,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Fr, Zeroizing<[Fr; RING_SIZE]>)> {
+    let sender = Sender::write(out, rng);
+    let masks = total::write_local(&sender, 0, slot, out, rng)?;
+    Ok((sender.blind[0], masks))
+}
+
+#[cfg(feature = "experimental-v15")]
+fn read_support(input: &mut Reader<'_>) -> Result<Weights> {
+    total::read_local(Header::read(input)?, 0, input)
+}
+
+#[cfg(not(feature = "experimental-v15"))]
 fn read_support(input: &mut Reader<'_>) -> Result<Weights> {
     let [a, m, n, r, x, w, v] = read_array::<G1, 7>(input)?;
     let [b, h, k, ah, ak, copy, shift, rho] = read_array::<G2, 8>(input)?;
@@ -336,7 +393,14 @@ mod tests {
         let mut link = ring(LAST, &note, &debit)?;
         let mut bytes = vec![];
         link.write_twin(LAST, &note, blind, &mut bytes, &mut OsRng)?;
-        assert_eq!(bytes.len(), 3888);
+        assert_eq!(
+            bytes.len(),
+            if cfg!(feature = "experimental-v15") {
+                3456
+            } else {
+                3888
+            }
+        );
         let mut reader = Reader::new(&bytes);
         link.read_twin(&mut reader)?;
         assert_eq!(reader.remaining(), 0);
@@ -363,11 +427,21 @@ mod tests {
             &mut bytes,
             &mut OsRng,
         )?;
-        assert_eq!(bytes.len(), 6768);
+        assert_eq!(
+            bytes.len(),
+            if cfg!(feature = "experimental-v15") {
+                6336
+            } else {
+                6768
+            }
+        );
         let mut reader = Reader::new(&bytes);
         a.read_total(&b, &mut reader)?;
         assert_eq!(reader.remaining(), 0);
-        assert!(a.read_total(&b, &mut Reader::new(&bytes[..6767])).is_err());
+        assert!(
+            a.read_total(&b, &mut Reader::new(&bytes[..bytes.len() - 1]))
+                .is_err()
+        );
         b.sources[LAST].amount = b.sources[LAST].amount + Binding::public(1);
         assert!(a.read_total(&b, &mut Reader::new(&bytes)).is_err());
         b.sources[LAST].amount = b.sources[LAST].amount - Binding::public(1);

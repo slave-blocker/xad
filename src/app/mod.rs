@@ -127,7 +127,7 @@ pub const HELP: &str = "XAD isolated development console
   merge prepare SEED_HEX             Create an XAD commitment for add_aux_pow
   merge load DIFF_HEX BLOCK HASHING  Check the Monero template and hashing blob (hex)
   merge try NAME NONCE               Try one decimal u32 nonce for the open wallet
-  import NAME                        Verify a block in .xad-expiry/blocks/
+  import NAME                        Verify a block in the blocks/ data folder
   wallet new NAME | wallet open NAME | wallet close NAME
   work NAME [LEVEL]                  Show or set sender work for new transactions (0 through 10)
                                      Level 0 skips payment work. Ferry registration still costs 12 bits.
@@ -1147,7 +1147,10 @@ impl Console {
         match words {
             [] => Ok(()),
             ["help"] => {
-                println!("{PRIVACY_WARNING}\n{HELP}");
+                println!(
+                    "{PRIVACY_WARNING}\nData directory  {}\n{HELP}",
+                    files::DATA_DIR
+                );
                 #[cfg(feature = "zerosync")]
                 zerosync::help();
                 Ok(())

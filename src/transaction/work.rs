@@ -2,7 +2,20 @@
 //! closing work are independent of the payment's expansion level.
 use super::{Core, Projection, Transaction};
 use crate::crypto::hash;
+#[cfg(test)]
+use crate::transaction::by_version;
 use crate::{Error, Hash, Result, require};
+
+const WORK: &[u8] = if cfg!(feature = "experimental-v15") {
+    b"sender/work/v15"
+} else {
+    b"sender/work/v14"
+};
+const STATEMENT: &[u8] = if cfg!(feature = "experimental-v15") {
+    b"sender/statement/v15"
+} else {
+    b"sender/statement/v14"
+};
 
 pub(crate) const MAX_LEVEL: u8 = 10;
 const BASE_BITS: u32 = 12;
@@ -88,7 +101,7 @@ impl WorkLevel {
     }
 }
 
-/// Packed into the previously unused high half of the period word.
+/// A dedicated 32-bit field in the signed payment header.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Stamp(u32);
 
@@ -108,7 +121,7 @@ impl Stamp {
     }
 
     fn valid(self, seed: &Hash) -> bool {
-        let digest = hash(b"sender/work/v12", &[seed, &self.0.to_le_bytes()]);
+        let digest = hash(WORK, &[seed, &self.0.to_le_bytes()]);
         self.level().accepts(digest)
     }
 
@@ -133,7 +146,7 @@ impl Stamp {
 fn challenge(core: &Core, projection: &Projection) -> Hash {
     let mut statement = Vec::new();
     core.write_statement(&mut statement, projection, Stamp::default());
-    hash(b"sender/statement/v12", &[&statement])
+    hash(STATEMENT, &[&statement])
 }
 
 impl Transaction {
@@ -160,14 +173,19 @@ impl Transaction {
 }
 
 #[test]
-fn sender_work_hashes_the_padded_statement_with_a_zero_stamp() {
+fn sender_work_hashes_the_exact_statement_with_a_zero_stamp() {
     use crate::codec::Encode;
 
     let mut tx = super::tests::closing_payment();
     assert_eq!(tx.core.stamp.bits(), 0);
     let wire = tx.bytes();
-    assert_eq!(wire.len(), 11_395);
-    let expected = hash(b"sender/statement/v12", &[&wire[..10_395]]);
+    assert_eq!(wire.len(), by_version(11_224, 10_414));
+    let domain = if cfg!(feature = "experimental-v15") {
+        b"sender/statement/v15"
+    } else {
+        b"sender/statement/v14"
+    };
+    let expected = hash(domain, &[&wire[..by_version(10_234, 9_424)]]);
     tx.core.stamp = Stamp(1 << COUNTER_BITS);
     assert_eq!(challenge(&tx.core, &tx.projection), expected);
 }

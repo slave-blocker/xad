@@ -465,6 +465,24 @@ fee, [work stamp](WORK.md) and share digest.
 
 ## Closing a batch
 
+The [v14 encoding](WORK.md#version-14-wire-format) stores the four
+distinct rings once, in sorted order. The 64 references take 232 bytes.
+Another 16 bytes identify the passengers' rings in submission order, four
+two-bit indices per byte, lowest bits first. Each ring must occur exactly
+16 times. Reordering the directory or changing the passenger counts is
+invalid.
+
+Each passenger signs a one-input, one-output payment. The decoder adds
+that passenger's public fee commitment to the output commitment to
+recover the pseudo-output. The aggregate debit proof binds all 64
+reconstructed pseudo-outputs in order. The node still verifies each
+individual payment, signature, bid and work stamp.
+
+With 64 one-byte bids and no scale reduction, the signed batch is
+712,248 bytes. The [rollover tests](renewal/tests.rs) compare every
+reconstructed payment with its original signed bytes. Larger bids or
+conversion proofs can increase the total.
+
 The collector runs `renew-add HEX` for each submission. It verifies
 the share digest, individual payment, work and conflicts. The order of
 payments may differ from the public roster. After receiving all 64,

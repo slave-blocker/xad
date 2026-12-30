@@ -12,6 +12,8 @@ use std::sync::{Arc, LazyLock};
 mod benchmark;
 pub(crate) mod compact;
 mod link;
+#[cfg(feature = "experimental-v15")]
+mod parameters;
 pub(crate) mod serial;
 use serial::Serial;
 

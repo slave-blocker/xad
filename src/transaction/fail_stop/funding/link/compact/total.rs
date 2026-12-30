@@ -28,25 +28,24 @@ fn targets(j: usize) -> impl Iterator<Item = (usize, usize)> {
         .map(move |k| (k, if j < 4 { j % 2 } else { j - 2 }))
 }
 
-fn write_local(
-    keys: &[Fr; 5],
+pub(super) fn write_local(
+    sender: &Sender,
     ring: usize,
     slot: usize,
     out: &mut Vec<u8>,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Zeroizing<[Fr; RING_SIZE]>> {
-    let [a, b, h, k, n] = *keys;
+    let b = sender.blind[0];
+    let a = sender.a;
+    let g = G1::generator();
     let [r, w, rho] = *Zeroizing::new(std::array::from_fn::<_, 3, _>(|_| nonzero(rng)));
     let t = fr(slot);
-    write(
-        &[r, t + a * r, w, b * t + a * w].map(|v| G1::generator() * v),
-        out,
-    );
+    write(&[g * r, g * t + a * r, g * w, g * (b * t) + a * w], out);
     write(&[b * r - w, rho].map(|v| G2::generator() * v), out);
-    slots(slot, ring * RING_SIZE, [b, h, k, n, r, w, rho], out)
+    slots(sender, slot, ring * RING_SIZE, [r, w, rho], out)
 }
 
-fn read_local(header: Header, ring: usize, input: &mut Reader<'_>) -> Result<Weights> {
+pub(super) fn read_local(header: Header, ring: usize, input: &mut Reader<'_>) -> Result<Weights> {
     let left = read_array(input)?;
     let right = read_array(input)?;
     read_slots(input, header, ring * RING_SIZE, left, right)
@@ -65,11 +64,9 @@ fn prove(
         let target: G1 = targets(j).map(|(k, r)| eq[k].rows[slots[k]][r]).sum();
         require(linear::dot(row, witness) == target, "bad total opening")?;
     }
-    let base = Zeroizing::new(std::array::from_fn::<_, 5, _>(|_| nonzero(rng)));
-    let [a, b, h, k, n] = *base;
-    let (g, p) = (G1::generator(), G2::generator());
-    write(&[a, b + a * n, n].map(|v| g * v), out);
-    write(&[b, h, k, a * h, a * k, n].map(|v| p * v), out);
+    let base = Sender::write(out, rng);
+    let b = base.blind[0];
+    let p = G2::generator();
     let masks = [
         write_local(&base, 0, slots[0], out, rng)?,
         write_local(&base, 1, slots[1], out, rng)?,

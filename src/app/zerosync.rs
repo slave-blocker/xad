@@ -36,7 +36,8 @@ pub(super) fn help() {
   zerosync sync                      Sync from the peer with the most verified SHA-256d work
   zerosync fetch ID                  Check a linked peer's receipt against local history
   zerosync export NAME | zerosync import NAME
-                                     Save or check a .xad-expiry/zerosync/NAME.packet"
+                                     Save or check {}/zerosync/NAME.packet",
+        files::DATA_DIR
     );
     #[cfg(feature = "paid-checkpoints")]
     println!(
@@ -131,7 +132,7 @@ impl Console {
                     .zerosync()
                     .ok_or(Error("no verified ZeroSync receipt"))?;
                 files::export_checkpoint(name, proof)?;
-                println!("Saved .xad-expiry/zerosync/{name}.packet");
+                println!("Saved {}/zerosync/{name}.packet", files::DATA_DIR);
             }
             #[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
             ["prove", wallet] => {

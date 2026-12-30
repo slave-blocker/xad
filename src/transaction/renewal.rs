@@ -18,7 +18,7 @@ pub use booking::FerryReservation;
 pub use ferry::{FerryRoster, FerrySeat};
 use masks::Share;
 
-const LANES: usize = 4;
+pub(super) const LANES: usize = 4;
 pub const BATCH_SIZE: usize = LANES * RING_SIZE;
 const _: () = assert!(BATCH_SIZE == 64);
 
@@ -536,7 +536,7 @@ pub(super) struct Seal {
     audit: Fr,
     pub(super) parent: Hash,
     construction: FerryCertificate,
-    fees: [u64; BATCH_SIZE],
+    pub(super) fees: [u64; BATCH_SIZE],
     stamps: [Stamp; BATCH_SIZE],
     closing_nonce: u32,
     tip: Hash,

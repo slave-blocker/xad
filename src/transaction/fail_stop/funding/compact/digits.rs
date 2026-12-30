@@ -1,54 +1,48 @@
-//! Experimental full-interval proof using two equal-degree factors
-//! per digit. The first coefficient of one factor selects a sum of
-//! half the roots. The complete product is checked coefficient
-//! by coefficient. No evaluation challenge is used. Privacy of these
-//! correlated powers has not been established.
+//! Experimental full-interval proof using two complementary factors per
+//! digit. Check every coefficient of their product. The output count and
+//! build determine the public parameters. No amount or ring selects them.
 use super::*;
 use crate::transaction::fail_stop::setup::Element;
+use std::sync::OnceLock;
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 
-const DEG: usize = 8;
-const ROWS: usize = 22;
-static SIX: LazyLock<Alphabet> = LazyLock::new(|| Alphabet::new(&[0, 1, 2, 4], 6));
-static FIVE: LazyLock<Alphabet> = LazyLock::new(|| Alphabet::new(&[0, 1, 2, 3], 5));
-static BIT: LazyLock<Alphabet> = LazyLock::new(|| Alphabet::new(&[0, 1], 2));
+#[cfg(not(feature = "experimental-v15"))]
+mod classic;
+#[cfg(feature = "experimental-v15")]
+mod single;
+#[cfg(feature = "experimental-v15")]
+mod split;
 
-fn alphabet(slot: usize) -> &'static Alphabet {
-    match slot {
-        0..14 => &SIX,
-        14..16 => &FIVE,
-        16..ROWS => &BIT,
-        _ => unreachable!("invalid radix slot"),
+type Places = Vec<(usize, u64)>;
+
+struct Schedule {
+    degree: usize,
+    rows: usize,
+    columns: usize,
+    symmetric: bool,
+    alphabet: fn(usize) -> &'static Alphabet,
+    plan: fn(u64) -> Result<Places>,
+    bytes: &'static [u8],
+    keys: OnceLock<Keys>,
+}
+
+fn schedule(columns: usize) -> Result<&'static Schedule> {
+    match columns {
+        #[cfg(not(feature = "experimental-v15"))]
+        1 | 2 => Ok(&classic::PARAMETERS),
+        #[cfg(feature = "experimental-v15")]
+        1 => Ok(&single::PARAMETERS),
+        #[cfg(feature = "experimental-v15")]
+        2 => Ok(&split::PARAMETERS),
+        _ => Err(Error("invalid credit count")),
     }
 }
 
-// Consecutive radix-six positions, then either a radix-five position or
-// binary positions with the last weight trimmed to the exact interval.
-fn plan(max: u64) -> Result<Vec<(usize, u64)>> {
-    require(max <= CAPACITY, "invalid split bound")?;
-    let n = max + 1;
-    let mut p = 1;
-    let mut places = Vec::new();
-    while p <= n / 6 {
-        require(places.len() < 14, "radix slot exhausted")?;
-        places.push((places.len(), p));
-        p *= 6;
-    }
-    let r = n - p;
-    if r > p && r <= 4 * p && r % 4 == 0 {
-        places.push((14, r / 4));
-    } else {
-        for slot in 16..ROWS {
-            if p == n {
-                break;
-            }
-            let step = (n - p).min(p);
-            places.push((slot, step));
-            p += step;
-        }
-        require(p == n, "incomplete radix expansion")?;
-    }
-    Ok(places)
+pub(super) fn keys(columns: usize) -> Result<&'static Keys> {
+    let spec = schedule(columns)?;
+    Ok(spec.keys.get_or_init(|| {
+        Keys::read_setup(spec, spec.bytes).expect("checked credit proof parameters")
+    }))
 }
 
 fn choose(n: usize, k: usize) -> Fr {
@@ -87,7 +81,7 @@ struct Alphabet {
 impl Alphabet {
     fn new(raw: &[u64], radix: usize) -> Self {
         let n = raw.len();
-        let k = n / 2;
+        let k = n.div_ceil(2);
         let lo = raw[..k].iter().sum::<u64>();
         let roots = center(raw);
         let full = elementary(&roots);
@@ -123,22 +117,25 @@ impl Alphabet {
         }
     }
 
-    fn factors(&self, v: u8) -> (Vec<Fr>, Vec<Fr>) {
-        let mut f = vec![Fr::zero(); self.n / 2 + 1];
-        let mut g = f.clone();
+    fn factors(&self, v: u16) -> (Vec<Fr>, Vec<Fr>) {
+        let mut f = vec![Fr::zero(); self.n.div_ceil(2) + 1];
+        let mut g = vec![Fr::zero(); self.n / 2 + 1];
         for (i, (a, b)) in self.sides.iter().enumerate() {
-            let yes = (i as u8).ct_eq(&v);
+            let yes = (i as u16).ct_eq(&v);
             for j in 0..a.len() {
                 f[j].conditional_assign(&a[j], yes);
+            }
+            for j in 0..b.len() {
                 g[j].conditional_assign(&b[j], yes);
             }
         }
         (f, g)
     }
 }
-fn powers(t: Fr) -> [Fr; DEG + 1] {
-    let mut v = [Fr::one(); DEG + 1];
-    for i in 1..=DEG {
+
+fn powers(t: Fr, degree: usize) -> Vec<Fr> {
+    let mut v = vec![Fr::one(); degree + 1];
+    for i in 1..=degree {
         v[i] = v[i - 1] * t;
     }
     v
@@ -170,7 +167,7 @@ impl KeyRow {
     #[cfg(test)]
     fn generate(out: &mut Vec<u8>, abc: &Alphabet, h: &[Fr], w: Fr, rng: &mut impl CryptoRngCore) {
         let (g, q) = (G1::generator(), G2::generator());
-        let k = abc.n / 2;
+        let (k, r) = (abc.n.div_ceil(2), abc.n / 2);
         let (l, m, a, u, d) = (
             nonzero(rng),
             nonzero(rng),
@@ -179,10 +176,12 @@ impl KeyRow {
             nonzero(rng),
         );
         let v = (l * u - Fr::one()) * m.invert().unwrap();
-        let t = powers(a);
-        for &p in &t[..=k] {
+        let t = Zeroizing::new(powers(a, abc.n));
+        for (i, &p) in t[..=k].iter().enumerate() {
             (g * (l * p)).encode(out);
-            (q * (m * p)).encode(out);
+            if i <= r {
+                (q * (m * p)).encode(out);
+            }
         }
         for degree in 1..=abc.n {
             for (p, j, c) in targets(abc, degree) {
@@ -195,17 +194,19 @@ impl KeyRow {
         (g * v).encode(out);
         (q * d).encode(out);
         (b0 * (d * inv)).encode(out);
-        let offset = Fr::from(k as u64) * a * (l * u + m * v);
+        let offset = a * (Fr::from(k as u64) * l * u + Fr::from(r as u64) * m * v);
         (b1 * (d * inv) + g * (offset * inv)).encode(out);
     }
 
     fn import(input: &mut Reader<'_>, abc: &Alphabet, h: &[G1], w: G2) -> Result<Self> {
         let (g, q) = (G1::generator(), G2::generator());
-        let k = abc.n / 2;
+        let (k, r) = (abc.n.div_ceil(2), abc.n / 2);
         let (mut left, mut right) = (vec![], vec![]);
-        for _ in 0..=k {
+        for i in 0..=k {
             left.push(G1::decode(input)?);
-            right.push(G2::decode(input)?);
+            if i <= r {
+                right.push(G2::decode(input)?);
+            }
         }
         require(
             left[0] != G1::identity() && right[0] != G2::identity() && left[1] != G1::identity(),
@@ -213,7 +214,7 @@ impl KeyRow {
         )?;
         for i in 1..=k {
             check(&[(left[i], right[0]), (-left[i - 1], right[1])])?;
-            if i >= 2 {
+            if (2..=r).contains(&i) {
                 check(&[(left[0], right[i]), (-left[1], right[i - 1])])?;
             }
         }
@@ -239,7 +240,7 @@ impl KeyRow {
             (projection, w),
             (-b1, d),
             (-left[1] * k, u),
-            (-v * k, right[1]),
+            (-v * Fr::from(r as u64), right[1]),
         ])?;
         Ok(Self {
             left,
@@ -263,24 +264,24 @@ impl KeyRow {
         }
     }
 
-    fn prove(&self, out: &mut Vec<u8>, abc: &Alphabet, val: u8, t: &[Fr]) {
+    fn prove(&self, out: &mut Vec<u8>, abc: &Alphabet, val: u16, t: &[Fr]) {
         let (f, g) = abc.factors(val);
         Self::encode_factor(out, &self.left, &f, t);
         Self::encode_factor(out, &self.right, &g, t);
     }
 
     fn verify(&self, b: &mut Reader<'_>, powers: &[G1]) -> Result<(G1, G2)> {
-        let k = self.left.len() - 1;
+        let (k, r) = (self.left.len() - 1, self.right.len() - 1);
         let mut a = vec![self.left[0]];
         let mut c = vec![self.right[0]];
         for _ in 0..k {
             a.push(G1::decode(b)?);
         }
-        for _ in 0..k {
+        for _ in 0..r {
             c.push(G2::decode(b)?);
         }
-        for j in 1..=2 * k {
-            let mut eq = (j.saturating_sub(k)..=k.min(j))
+        for j in 1..=k + r {
+            let mut eq = (j.saturating_sub(r)..=k.min(j))
                 .map(|i| (a[i], c[j - i]))
                 .collect::<Vec<_>>();
             eq.extend(self.coeff[j - 1].iter().map(|&(p, v)| (-powers[p], v)));
@@ -290,31 +291,60 @@ impl KeyRow {
     }
 }
 
-fn includes(i: usize) -> bool {
-    !matches!(i, 1 | 7)
-}
-fn relation(i: usize) -> (usize, usize, bool) {
-    match i {
-        2 => (4, 2, true),
-        8 => (8, 6, true),
-        _ => (i, i - 1, false),
+impl Schedule {
+    fn includes(&self, i: usize) -> bool {
+        if self.symmetric {
+            // Odd elementary coefficients vanish. Keep power 3 so
+            // power 4 is still checked through two independent paths.
+            i == 3 || i.is_multiple_of(2)
+        } else {
+            i != 1 && i != self.degree - 1
+        }
+    }
+
+    fn relation(&self, i: usize) -> (usize, usize, bool) {
+        if i == 2 {
+            (4, 2, true)
+        } else if i == self.degree || (self.symmetric && i >= 6) {
+            (i, i - 2, true)
+        } else {
+            (i, i - 1, false)
+        }
+    }
+
+    fn check_powers(&self, h: &[G1], ratio: &[G2], multiplier: G2, square: G2) -> Result<()> {
+        // Cancellation in the two-step relation requires a nonzero P2.
+        require(h[2] != G1::identity(), "empty second power")?;
+        for (i, &point) in ratio.iter().enumerate().skip(1) {
+            if self.includes(i) {
+                let (left, right, jump) = self.relation(i);
+                let r = if jump { square } else { multiplier };
+                check(&[(h[left], point), (-h[right], r)])?;
+            }
+        }
+        Ok(())
     }
 }
-fn check_powers(h: &[G1], ratio: &[G2], multiplier: G2, square: G2) -> Result<()> {
-    // With no P1, the equations for P2 alone also allow zero.
-    // Cancellation in the two-step relation requires this check.
-    require(h[2] != G1::identity(), "empty second power")?;
-    for i in 1..=DEG {
-        if includes(i) {
-            let (left, right, jump) = relation(i);
-            let r = if jump { square } else { multiplier };
-            check(&[(h[left], ratio[i]), (-h[right], r)])?;
+
+// Use the exact same public digit plan for framing, proving and verifying.
+pub(super) fn layout(out: &mut packed::Layout, columns: usize, max: u64) -> Result<()> {
+    let spec = schedule(columns)?;
+    let places = (spec.plan)(max)?;
+    out.g2(2);
+    out.g1((1..=spec.degree).filter(|&i| spec.includes(i)).count());
+    for _ in 0..columns {
+        for &(slot, _) in &places {
+            let n = (spec.alphabet)(slot).n;
+            out.g1(n.div_ceil(2));
+            out.g2(n / 2);
         }
+        out.g2(1);
     }
     Ok(())
 }
 
 pub(super) struct Keys {
+    spec: &'static Schedule,
     h: Vec<G1>,
     ratio: Vec<G2>,
     w: G2,
@@ -324,17 +354,17 @@ pub(super) struct Keys {
 
 impl Keys {
     #[cfg(test)]
-    fn setup(rng: &mut impl CryptoRngCore) -> Vec<u8> {
+    fn setup(spec: &Schedule, rng: &mut impl CryptoRngCore) -> Vec<u8> {
         let (g, q) = (G1::generator(), G2::generator());
-        let mut h = vec![Fr::one()];
+        let mut h = Zeroizing::new(vec![Fr::one()]);
         let mut out = vec![];
-        for _ in 1..=DEG {
+        for _ in 1..=spec.degree {
             h.push(nonzero(rng));
         }
         let w = nonzero(rng);
-        for i in 1..=DEG {
-            if includes(i) {
-                let (left, right, jump) = relation(i);
+        for i in 1..=spec.degree {
+            if spec.includes(i) {
+                let (left, right, jump) = spec.relation(i);
                 let scale = if jump { w } else { Fr::one() };
                 (g * h[i]).encode(&mut out);
                 (q * (h[right] * scale * h[left].invert().unwrap())).encode(&mut out);
@@ -342,21 +372,22 @@ impl Keys {
         }
         (q * w).encode(&mut out);
         (q * (w * h[2].invert().unwrap())).encode(&mut out);
-        for _ in 0..2 {
-            for i in 0..ROWS {
-                KeyRow::generate(&mut out, alphabet(i), &h, w, rng);
+        for _ in 0..spec.columns {
+            for i in 0..spec.rows {
+                KeyRow::generate(&mut out, (spec.alphabet)(i), &h, w, rng);
             }
         }
         out
     }
 
-    pub(super) fn read_setup(raw: &[u8]) -> Result<Self> {
+    fn read_setup(spec: &'static Schedule, raw: &[u8]) -> Result<Self> {
+        require(raw.len() == spec.bytes.len(), "wrong digit setup length")?;
         let mut b = Reader::new(raw);
         let (g, q) = (G1::generator(), G2::generator());
         let mut h = vec![g];
         let mut ratio = vec![q];
-        for i in 1..=DEG {
-            if includes(i) {
+        for i in 1..=spec.degree {
+            if spec.includes(i) {
                 h.push(G1::decode(&mut b)?);
                 ratio.push(G2::decode(&mut b)?);
             } else {
@@ -367,16 +398,16 @@ impl Keys {
         let w = G2::decode(&mut b)?;
         let w2 = G2::decode(&mut b)?;
         require(w != G2::identity(), "empty factor pad scale")?;
-        check_powers(&h, &ratio, q, w)?;
+        spec.check_powers(&h, &ratio, q, w)?;
         check(&[(h[2], w2), (-g, w)])?;
         let mut columns = vec![];
         let mut seen = BTreeSet::new();
-        for _ in 0..2 {
+        for _ in 0..spec.columns {
             let mut rows = vec![];
-            for i in 0..ROWS {
-                let row = KeyRow::import(&mut b, alphabet(i), &h, w)?;
+            for i in 0..spec.rows {
+                let row = KeyRow::import(&mut b, (spec.alphabet)(i), &h, w)?;
                 require(
-                    row.coeff.iter().flatten().all(|&(p, _)| includes(p)),
+                    row.coeff.iter().flatten().all(|&(p, _)| spec.includes(p)),
                     "digit uses a missing power",
                 )?;
                 require(seen.insert(row.left[0].bytes()), "repeated factor basis")?;
@@ -386,6 +417,7 @@ impl Keys {
         }
         require(b.remaining() == 0, "extra digit setup bytes")?;
         Ok(Self {
+            spec,
             h,
             ratio,
             w,
@@ -402,30 +434,34 @@ impl Keys {
         max: u64,
         rng: &mut impl CryptoRngCore,
     ) -> Result<G2> {
-        require((1..=2).contains(&amounts.len()), "invalid split amounts")?;
-        let places = plan(max)?;
-        let t = Zeroizing::new(powers(nonzero(rng)));
+        require(
+            std::ptr::eq(schedule(amounts.len())?, self.spec),
+            "invalid split amounts",
+        )?;
+        let spec = self.spec;
+        let places = (spec.plan)(max)?;
+        let t = Zeroizing::new(powers(nonzero(rng), spec.degree));
         let multiplier = G2::generator() * t[1];
         multiplier.encode(out);
         (self.w * t[2]).encode(out);
-        for i in 1..=DEG {
-            if includes(i) {
+        for i in 1..=spec.degree {
+            if spec.includes(i) {
                 (self.h[i] * t[i]).encode(out);
             }
         }
         for (&(value, mask), rows) in amounts.iter().zip(&self.columns) {
             require(value <= max, "split credit outside bounds")?;
-            let mut digits = Zeroizing::new(vec![0u8; places.len()]);
+            let mut digits = Zeroizing::new(vec![0u16; places.len()]);
             let mut rest = value;
             for (i, &(slot, weight)) in places.iter().enumerate().rev() {
-                let v = (rest / weight).min(alphabet(slot).sides.len() as u64 - 1);
-                digits[i] = v as u8;
+                let v = (rest / weight).min((spec.alphabet)(slot).sides.len() as u64 - 1);
+                digits[i] = v as u16;
                 rest -= v * weight;
             }
             require(rest == 0, "bad digit expansion")?;
             let mut d = G2::identity();
             for (&digit, &(slot, weight)) in digits.iter().zip(&places) {
-                rows[slot].prove(out, alphabet(slot), digit, &t[..]);
+                rows[slot].prove(out, (spec.alphabet)(slot), digit, &t[..]);
                 d += rows[slot].d * Fr::from(weight);
             }
             // Normalized masks have no transverse component.
@@ -435,21 +471,25 @@ impl Keys {
     }
 
     pub(super) fn verify(&self, b: &mut Reader<'_>, credits: &[Binding], max: u64) -> Result<G2> {
-        require((1..=2).contains(&credits.len()), "invalid split credits")?;
-        let places = plan(max)?;
+        require(
+            std::ptr::eq(schedule(credits.len())?, self.spec),
+            "invalid split credits",
+        )?;
+        let spec = self.spec;
+        let places = (spec.plan)(max)?;
         let g = G1::generator();
         let t = G2::decode(b)?;
         let e = G2::decode(b)?;
         require(t != G2::identity(), "zero digit multiplier")?;
         let mut powers = vec![g];
-        for i in 1..=DEG {
-            powers.push(if includes(i) {
+        for i in 1..=spec.degree {
+            powers.push(if spec.includes(i) {
                 G1::decode(b)?
             } else {
                 G1::identity()
             });
         }
-        check_powers(&powers, &self.ratio, t, e)?;
+        spec.check_powers(&powers, &self.ratio, t, e)?;
         check(&[(powers[2], self.w2), (-g, e)])?;
         let [b0, b1] = basis();
         require(b0 != G1::identity(), "zero amount direction")?;
@@ -476,12 +516,89 @@ impl Keys {
     }
 }
 
+#[cfg(all(test, feature = "experimental-v15"))]
+fn check_alphabet(raw: &[u64], table: &Alphabet, symmetric: bool) {
+    let k = raw.len().div_ceil(2);
+    let minimum = raw[..k].iter().sum::<u64>();
+    let mut sums = BTreeSet::new();
+    for set in 0..1u32 << raw.len() {
+        if set.count_ones() as usize == k {
+            let sum: u64 = raw
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| set >> i & 1 != 0)
+                .map(|(_, v)| v)
+                .sum();
+            sums.insert(sum - minimum);
+        }
+    }
+    assert!(sums.into_iter().eq(0..table.sides.len() as u64));
+    for value in 0..table.sides.len() {
+        let (f, g) = table.factors(value as u16);
+        assert_eq!((f.len(), g.len()), (k + 1, raw.len() - k + 1));
+        let mut product = vec![Fr::zero(); raw.len() + 1];
+        for (i, a) in f.iter().enumerate() {
+            for (j, b) in g.iter().enumerate() {
+                product[i + j] += a * b;
+            }
+        }
+        assert_eq!(product, table.full);
+        if symmetric {
+            assert!(product.iter().skip(1).step_by(2).all(|x| *x == Fr::zero()));
+        }
+    }
+}
+
 #[test]
-#[ignore = "generate a local candidate parameter file for review"]
+fn digit_tables_require_the_exact_format_and_consistent_points() -> Result<()> {
+    for columns in 1..=2 {
+        let spec = schedule(columns)?;
+        // v14 uses the same public table for both shapes.
+        if columns == 2 && std::ptr::eq(spec, schedule(1)?) {
+            continue;
+        }
+        let raw = spec.bytes;
+        assert!(Keys::read_setup(spec, &raw[..raw.len() - 1]).is_err());
+        let mut wrong = raw.to_vec();
+        wrong.push(0);
+        assert!(Keys::read_setup(spec, &wrong).is_err());
+        // Validly encoded points, with the wrong relation to the other entries.
+        for start in [0, raw.len() - 48] {
+            let mut changed = raw.to_vec();
+            let point = G1::from_bytes(&raw[start..start + 48])?;
+            changed[start..start + 48].copy_from_slice(&(point + G1::generator()).bytes());
+            assert!(Keys::read_setup(spec, &changed).is_err());
+        }
+    }
+    assert!(schedule(0).is_err());
+    assert!(schedule(3).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_candidate(name: &str, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(name);
+    std::fs::File::create_new(file)
+        .and_then(|mut file| file.write_all(data))
+        .map_err(|_| Error("cannot create new candidate parameters"))
+}
+
+#[test]
+#[ignore = "generate local candidate public parameters for review"]
 fn generate_radix_parameters() -> Result<()> {
-    let raw = Keys::setup(&mut rand_core::OsRng);
-    assert_eq!(raw.len(), 66528);
-    Keys::read_setup(&raw)?;
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/radix-candidate.bin");
-    std::fs::write(file, raw).map_err(|_| Error("cannot write candidate setup"))
+    #[cfg(not(feature = "experimental-v15"))]
+    let candidates = [(1, "radix-candidate.bin")];
+    #[cfg(feature = "experimental-v15")]
+    let candidates = [(1, "single-candidate.bin"), (2, "split-candidate.bin")];
+    for (columns, file) in candidates {
+        let spec = schedule(columns)?;
+        let raw = Keys::setup(spec, &mut rand_core::OsRng);
+        assert_eq!(raw.len(), spec.bytes.len());
+        Keys::read_setup(spec, &raw)?;
+        write_candidate(file, &raw)?;
+    }
+    Ok(())
 }

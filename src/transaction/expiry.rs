@@ -129,10 +129,14 @@ impl Core {
             self.write_with_stamp(&mut statement, Stamp::default());
             return hash(b"renewal/solo/v1", &[&statement, &moved.to_le_bytes()]);
         }
-        hash(
-            b"expiry/statement/v7",
-            &[&self.bytes(), &moved.to_le_bytes()],
-        )
+        // The batch wire reconstructs these from each passenger's fee and
+        // output. Keep the individual pseudo-outputs bound by this proof
+        // even though the fee list is carried separately in the seal.
+        let mut statement = self.bytes();
+        for input in &self.inputs {
+            input.pseudo.encode(&mut statement);
+        }
+        hash(b"expiry/statement/v7", &[&statement, &moved.to_le_bytes()])
     }
 
     pub(super) fn verify_debit(&self, moved: u64, proof: Proof) -> Result<()> {

@@ -4,11 +4,9 @@
 use super::*;
 use crate::amount::{CAPACITY, Ratio};
 mod digits;
+pub(in crate::transaction) mod packed;
 
-static KEYS: LazyLock<digits::Keys> = LazyLock::new(|| {
-    digits::Keys::read_setup(include_bytes!("compact/radix.bin"))
-        .expect("checked compact split parameters")
-});
+use digits::{keys, layout as range_layout};
 
 // Prove value - 1 so that even a single output must be positive. The
 // verifier supplies the exact same limit for both columns and all rings.
@@ -188,7 +186,7 @@ pub(in crate::transaction) fn prove(
         let prior = Binding::public(original) + Binding::hidden([*nonce; 2]);
         prior.encode(&mut out);
         let mask = *nonce * Fr::from(ratio.kept) - *blind * Fr::from(ratio.before);
-        KEYS.prove(&mut out, &[(remainder, mask)], ratio.before - 1, rng)?;
+        keys(1)?.prove(&mut out, &[(remainder, mask)], ratio.before - 1, rng)?;
         targets[1].original = prior;
         *blind = *nonce;
     }
@@ -214,8 +212,8 @@ pub(in crate::transaction) fn prove(
             rng,
         )?;
     }
-    KEYS.prove(&mut out, &values, CREDIT_MAX_OFFSET, rng)?;
-    FundingProof::from_bytes(&out)
+    keys(values.len())?.prove(&mut out, &values, CREDIT_MAX_OFFSET, rng)?;
+    packed::pack(&out)
 }
 
 pub(in crate::transaction) fn verify(
@@ -252,11 +250,13 @@ pub(in crate::transaction) fn verify(
     }
     let plan = Plan::new(view, &rings, tx.outputs().len())?;
     let mut targets = Plan::targets(tx.outputs(), tx.fee())?;
-    let mut r = Reader::new(proof.as_bytes());
+    let raw =
+        packed::Layout::payment(rings.len(), tx.outputs().len(), plan.reduction)?.unpack(proof)?;
+    let mut r = Reader::new(&raw);
     if let Some(ratio) = plan.reduction {
         let prior = Binding::decode(&mut r)?;
         let remainder = prior * Fr::from(ratio.kept) - targets[1].original * Fr::from(ratio.before);
-        KEYS.verify(&mut r, &[remainder], ratio.before - 1)?;
+        keys(1)?.verify(&mut r, &[remainder], ratio.before - 1)?;
         targets[1].original = prior;
     }
     let links = plan.links(&tx.serials().collect::<Vec<_>>(), &targets)?;
@@ -273,7 +273,7 @@ pub(in crate::transaction) fn verify(
             Ok(raw - Binding::public(1))
         })
         .collect::<Result<Vec<_>>>()?;
-    KEYS.verify(&mut r, &credits, CREDIT_MAX_OFFSET)?;
+    keys(credits.len())?.verify(&mut r, &credits, CREDIT_MAX_OFFSET)?;
     require(r.remaining() == 0, "trailing compact proof")
 }
 
@@ -316,9 +316,9 @@ pub(in crate::transaction) fn settle_swap(
     )?;
     let mut wire = Vec::new();
     let blind = audit_mask(mask);
-    let multiplier = KEYS.prove(&mut wire, &[(value, blind)], CAPACITY, rng)?;
+    let multiplier = keys(1)?.prove(&mut wire, &[(value, blind)], CAPACITY, rng)?;
     (multiplier * (audit_mask(spend.opening.mask) - blind)).encode(&mut wire);
-    FundingProof::from_bytes(&wire)
+    packed::pack(&wire)
 }
 
 fn verify_swap(
@@ -333,8 +333,9 @@ fn verify_swap(
         .and_then(|o| o.binding.as_deref())
         .ok_or(Error("missing swap lock binding"))?;
     let output = swap_credit(tx)?;
-    let mut reader = Reader::new(proof.as_bytes());
-    let multiplier = KEYS.verify(&mut reader, &[output], CAPACITY)?;
+    let raw = packed::Layout::swap()?.unpack(proof)?;
+    let mut reader = Reader::new(&raw);
+    let multiplier = keys(1)?.verify(&mut reader, &[output], CAPACITY)?;
     let difference = G2::decode(&mut reader)?;
     require(reader.remaining() == 0, "trailing swap proof")?;
 
@@ -375,9 +376,13 @@ fn ordinary_range_includes_one_atom_and_the_strand_ceiling() -> Result<()> {
     let credits = values
         .map(|(v, mask)| Binding::public(v) + Binding::hidden([mask; 2]) - Binding::public(1));
     let mut proof = Vec::new();
-    KEYS.prove(&mut proof, &offsets, CREDIT_MAX_OFFSET, &mut rng)?;
-    let mut reader = Reader::new(&proof);
-    KEYS.verify(&mut reader, &credits, CREDIT_MAX_OFFSET)?;
+    keys(offsets.len())?.prove(&mut proof, &offsets, CREDIT_MAX_OFFSET, &mut rng)?;
+    let mut layout = packed::Layout::default();
+    range_layout(&mut layout, credits.len(), CREDIT_MAX_OFFSET)?;
+    let restored = layout.unpack(&packed::pack(&proof)?)?;
+    assert_eq!(restored, proof);
+    let mut reader = Reader::new(&restored);
+    keys(credits.len())?.verify(&mut reader, &credits, CREDIT_MAX_OFFSET)?;
     assert_eq!(reader.remaining(), 0);
     Ok(())
 }

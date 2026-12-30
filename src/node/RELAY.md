@@ -2,17 +2,17 @@
 
 Run `relay STRAND BYTES [LEVEL]` in the development console. The result
 uses the selected node's current public queue. Supply the entire encoded
-transaction length, including embedded proofs and signed zero padding.
+transaction length, including the packed proofs and authorizations.
 The default level is zero.
 An estimate does not reserve space, contact peers or change a signed bid.
 
 | Example on an empty strand | Relay minimum | Minimum signed total |
 |---|---:|---:|
 | `relay 2 15000` | 1 atom | 1 atom for an ordinary payment or 2 for a public renewal |
-| `relay 2 16240` | 1 atom | 1 atom for a plain 1 → 2 payment including padding |
+| `relay 2 16039` | 1 atom | 1 atom for a plain 1 → 2 payment |
 | `relay 2 16385` | 2 atoms | 2 atoms for a payment |
-| `relay 2 20417` | 2 atoms | 2 atoms for a [plain 2 → 2 payment](../../BENCHMARKS.md#wallet-to-block) |
-| `relay 2 409804 2` | 26 atoms | 128 atoms for a 64-member renewal batch |
+| `relay 2 20103` | 2 atoms | 2 atoms for a [plain 2 → 2 payment](../../BENCHMARKS.md#wallet-to-block) |
+| `relay 2 712248 2` | 44 atoms | 128 atoms for a [64-member renewal batch](../transaction/RENEWALS.md#closing-a-batch) without a scale reduction |
 
 One atom is 0.0001 XAD. The relay floor is one atom for every started
 16 KiB. A completed renewal batch competes as one transaction using its
