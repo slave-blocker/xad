@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+     Running unittests src/lib.rs (target/release/deps/xad-a0130d22710bd23d)
+
+running 4 tests
+test block::packing::tests::sender_work_controls_expansion_on_a_live_strand ... ok
+test node::payment_tests::wallet_to_block ... ok
+test transaction::renewal::tests::signed_renewal_batch ... ok
+test transaction::renewal::tests::signed_renewal_batch_after_wrap ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 216 filtered out; finished in 818.82s

@@ -1,0 +1,17 @@
+Pinned XAD a6530d700da4b17c04e65a4dbb151ce778fa8b70
+rustc 1.88.0 (6b00bc388 2025-06-23)
+   Compiling xad-serial-trial v0.1.0 (XAD_ROOT/target/serial-conservation/rust.TRIAL)
+    Finished `release` profile [optimized] target(s) in 1m 19s
+     Running unittests src/lib.rs (XAD_ROOT/target/release/deps/xad_serial_trial-c487e8d9f199ec0a)
+
+running 6 tests
+test ledger::trail::tests::serial_trial::different_slots_can_still_share_a_budget ... shared budget rejected by Error("payment trail cannot fund public withdrawals")
+ok
+test ledger::trail::tests::serial_trial::fresh_names_do_not_replace_distinct_funding ... ok
+test ledger::trail::tests::serial_trial::one_atom_rejected_atomically_then_continue ... ok
+test ledger::trail::tests::serial_trial::retained_rows_still_constrain_the_next_block ... ok
+test ledger::trail::tests::serial_trial::separate_and_joint_receipts ... ok
+test ledger::trail::tests::serial_trial::signed_full_overlap_and_pruning ... signed overlap = 16. (encoded, conservation) byte sizes = {(16039, 13114)}
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 220 filtered out; finished in 79.78s

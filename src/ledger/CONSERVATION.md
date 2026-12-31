@@ -5,6 +5,11 @@ A serial answers **can this source pay twice?** The amount equations answer
 survives this master?** All three checks matter. A graph of possible
 sources cannot establish the amount of a private receipt by itself.
 
+The [illustrated report](../../research/serial-conservation/XAD-Serial-Conservation.pdf)
+walks through the argument. The [Lean package](../../research/serial-conservation/README.md)
+includes the [main theorem](../../research/serial-conservation/Xad.lean),
+its assumptions and instructions for replaying the proofs.
+
 ## Claim and assumptions
 
 Take one branch per strand, starting at zero. Assume correct execution,
@@ -20,6 +25,14 @@ argument permits a spender who knows every secret. It does not use
 computational difficulty, CLSAG unforgeability, Bulletproofs+ soundness
 or the secrecy of any setup value to establish the amount equations.
 It says nothing about who can authorize a spend, privacy or availability.
+
+In particular, knowing the scalar relationships between the Bulletproofs+
+generators does not change this supply bound. For ordinary payments,
+[`verify_payment`](../transaction.rs) checks the [range proof](../crypto/range.rs)
+and the [monetary proof](../transaction/fail_stop/funding/compact.rs)
+separately. The Lean model uses the monetary equations. It still requires
+the fixed, nondegenerate [monetary encoding](../../research/serial-conservation/Xad/Encoding.lean)
+described below. The theorem does not establish Bulletproofs+ soundness.
 
 There is a separate, unconditional integer identity **for the public
 accounts** given the public inputs. If history can be substituted, an

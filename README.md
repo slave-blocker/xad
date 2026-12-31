@@ -67,7 +67,13 @@ The eight strands together have a **147,573,952.5896 XAD** ceiling on live
 backing. Expiry and reductions make room for ongoing issuance. There is
 no lifetime issuance cap. A bad proposal is rejected. A node that finds
 a contradiction in its accepted accounts halts and alerts its peers.
-[Read the conservation argument and its limits](src/ledger/CONSERVATION.md).
+The [conservation argument](src/ledger/CONSERVATION.md) explains the
+checks and their assumptions.
+
+The [illustrated report](research/serial-conservation/XAD-Serial-Conservation.pdf)
+and [reproducible Lean proofs](research/serial-conservation/README.md)
+show why outstanding credits stay within public backing when the monetary
+equations hold. They also show what public totals alone can establish.
 
 ## Transaction sizes
 

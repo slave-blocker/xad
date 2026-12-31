@@ -1,0 +1,51 @@
+Lean (version 4.12.0, x86_64-unknown-linux-gnu, commit dc2533473114, Release)
+26 proof files, 265 explicit theorems, 3640 source lines.
+Checking Xad.Arithmetic
+Checking Xad.Public
+Checking Xad.Sources
+Checking Xad.Payments
+Checking Xad.Ledger
+Checking Xad.History
+Checking Xad.Observation
+Checking Xad.Funding
+Checking Xad.Algebra
+Checking Xad.Selector
+Checking Xad.Rows
+Checking Xad.Encoding
+Checking Xad.Polynomial
+Checking Xad.Factors
+Checking Xad.DigitRows
+Checking Xad.Classic
+Checking Xad.Alphabets
+Checking Xad.Range
+Checking Xad.Evidence
+Checking Xad.Lanes
+Checking Xad.Verification
+Checking Xad.Audit
+Checking Xad.Progress
+Checking Xad.Bootstrap
+Checking Xad.Unbound
+Kernel replay passed for 1480 safe declarations.
+These include 679 theorem declarations, counting generated lemmas.
+Excluded 899 compiler-generated unsafe or partial declarations.
+All logical dependencies are standard Lean axioms #[Classical.choice, propext, Quot.sound].
+'Xad.conservation' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.funding_gate_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.Scalar.serial_unique' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.Classic.exact_interval' depends on axioms: [propext, Quot.sound]
+'Xad.one_atom_then_continue' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.any_length' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.Examples.reachable_separation' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.Examples.unbound_counterexample' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Xad.Examples.instant_detection_impossible' depends on axioms: [propext, Classical.choice, Quot.sound]
+sources=3 rows=0..5 families=19608 feasible=301 infeasible=19307 selections=271453 distinct=493 distinct_with_key_aliases=77
+sources=4 rows=0..4 families=54241 feasible=41185 infeasible=13056 selections=1082401 distinct=111393 distinct_with_key_aliases=545
+families_total=73849 selections_total=1353854
+positive splits net=2..128 independent_pairs=690880 overdrawn_pairs=341376 one_atom_excess=8001
+receipt_pair=(8250,8249) credits=16104000 backing=16104000 gap=0
+receipt_pair=(8249,8250) credits=16104000 backing=16104000 gap=0
+receipt_pair=(8250,8250) credits=16104001 backing=16104000 gap=1
+three_credit_cuts=1566872 largest_floor_gap=2
+arithmetic_steps=3801601 seals=11 wraps=2 high_subsidies=691200 peak_gross=184448087137 last_stock=182374493137
+All independent integer checks passed.
+Verification complete.

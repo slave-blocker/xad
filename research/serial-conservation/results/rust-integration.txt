@@ -1,0 +1,26 @@
+   Compiling xad v0.1.0 (XAD_ROOT)
+    Finished `release` profile [optimized] target(s) in 4.75s
+     Running tests/paid_checkpoint.rs (target/release/deps/paid_checkpoint-83a498536870e9b8)
+
+running 13 tests
+test combined_progress_follows_settlement_and_preserves_late_masters ... ok
+test delayed_claim_keeps_its_value_and_a_reorg_removes_the_payment ... ok
+test fresh_zerosync_requires_settlement_and_checks_the_native_tail_atomically ... ok
+test later_receipt_arrival_does_not_change_a_valid_tickets_payout ... ok
+test only_checked_advances_earn_relay_credit ... ok
+test parallel_references_pay_once_even_after_omission_and_restore ... ok
+test previous_guest_cannot_authorize_short_successors ... ok
+test proof_has_one_signed_bounded_slot_before_the_coinbase ... ok
+test proof_pruning_preserves_signed_history_and_requires_authenticated_recovery ... ok
+test randomx_alone_mines_with_or_without_a_cached_receipt ... ok
+test stale_references_continue_past_twenty_and_omit_repeated_seals ... ok
+test the_proof_binds_the_payee_and_the_ticket_binds_its_checkpoint ... ok
+test wider_sibling_wins_locally_until_a_paying_master_settles ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 237.32s
+
+     Running tests/zerosync.rs (target/release/deps/zerosync-3f640dc787a75e3a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
