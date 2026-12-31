@@ -1,8 +1,7 @@
 # Paid checkpoints on the local XAD development network
 
 RandomX mining continues with no receipt, a reused receipt or a stale
-receipt. The miner keeps the entire scheduled subsidy plus validated fees
-after the one-atom burn per registered ferry seat.
+receipt. The miner keeps the entire scheduled subsidy plus validated fees.
 After the unpaid genesis receipt, a ZeroSync proof must cover at least
 **20 new masters across all eight strands combined**. Settlement pays
 the prover one atom for each of those masters. SHA-256d adds checkpoint
@@ -21,8 +20,8 @@ Receipts from the previous guest fail verification, including its unpaid
 genesis receipts. Dedicated proof slaves keep this guest and the native
 genesis IDs. Their signed master hashes change. Upgrade all paid nodes
 together and start a fresh development history. Paid nodes reject the old
-inline master formats 0x50 and 0x40. With [v14 payments](../src/transaction/WORK.md#version-14-wire-format),
-paid snapshots use `XADDEV20` and `XADLOC20` to distinguish records validated
+inline master formats 0x50 and 0x40. With [v15 payments](../src/transaction/WORK.md),
+paid snapshots use `XADDEV28` and `XADLOC28` to distinguish records validated
 under the new encoding. The version 3 checkpoint guest is unchanged.
 Keep earlier snapshots and their pins separate.
 

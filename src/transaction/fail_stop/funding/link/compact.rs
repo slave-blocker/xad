@@ -5,37 +5,12 @@
 //! correlated commitments, serials and signatures remains unproved.
 use super::*;
 
-#[cfg(feature = "experimental-v15")]
 mod tables;
 mod total;
 
 struct Sender {
     a: G1,
-    // Both versions keep b and n fresh and private.
     blind: Zeroizing<[Fr; 2]>,
-    #[cfg(not(feature = "experimental-v15"))]
-    denominators: Zeroizing<[Fr; 2]>,
-}
-
-#[cfg(not(feature = "experimental-v15"))]
-impl Sender {
-    fn write(out: &mut Vec<u8>, rng: &mut impl CryptoRngCore) -> Self {
-        let base = Zeroizing::new(std::array::from_fn::<_, 5, _>(|_| nonzero(rng)));
-        let [a, b, h, k, n] = *base;
-        let (g, p) = (G1::generator(), G2::generator());
-        write(&[a, b + a * n, n].map(|v| g * v), out);
-        write(&[b, h, k, a * h, a * k, n].map(|v| p * v), out);
-        Self {
-            a: g * a,
-            blind: Zeroizing::new([b, n]),
-            denominators: Zeroizing::new([h, k]),
-        }
-    }
-
-    fn correction(&self, position: usize, numerator: Fr) -> Result<G1> {
-        let [h, k] = *self.denominators;
-        Ok(G1::generator() * (numerator * invert(h + fr(position + 1) * k)?))
-    }
 }
 
 const LAST: usize = RING_SIZE - 1;
@@ -75,11 +50,6 @@ struct Header {
 }
 
 impl Header {
-    #[cfg(not(feature = "experimental-v15"))]
-    fn read(input: &mut Reader<'_>) -> Result<Self> {
-        Self::checked(read_array(input)?, read_array(input)?)
-    }
-
     fn checked([a, m, n]: [G1; 3], [b, h, k, ah, ak, copy]: [G2; 6]) -> Result<Self> {
         let (g, p) = (G1::generator(), G2::generator());
         require(
@@ -95,36 +65,6 @@ impl Header {
             right: [b, h, k, ah, ak, copy],
         })
     }
-}
-
-// X and V commit to t and b*t with a common slope a. The slot
-// equations below force one selection across all four public rows.
-#[cfg(not(feature = "experimental-v15"))]
-fn support(
-    slot: usize,
-    out: &mut Vec<u8>,
-    rng: &mut impl CryptoRngCore,
-) -> Result<(Fr, Zeroizing<[Fr; RING_SIZE]>)> {
-    require(slot < RING_SIZE, "invalid two-projection index")?;
-    let random = Zeroizing::new(std::array::from_fn::<_, 8, _>(|_| nonzero(rng)));
-    let [a, b, h, k, n, r, w, rho] = *random;
-    let (g, p) = (G1::generator(), G2::generator());
-    let t = fr(slot);
-    let x = t + a * r;
-    let m = b + a * n;
-    let v = b * t + a * w;
-    write(&[a, m, n, r, x, w, v].map(|z| g * z), out);
-    write(
-        &[b, h, k, a * h, a * k, n, b * r - w, rho].map(|z| p * z),
-        out,
-    );
-    let sender = Sender {
-        a: g * a,
-        blind: Zeroizing::new([b, n]),
-        denominators: Zeroizing::new([h, k]),
-    };
-    let masks = slots(&sender, slot, 0, [r, w, rho], out)?;
-    Ok((b, masks))
 }
 
 // The final slot is implicit. Sum S = 0 and sum Y = 1 give
@@ -159,7 +99,6 @@ fn slots(
     Ok(masks)
 }
 
-#[cfg(feature = "experimental-v15")]
 fn support(
     slot: usize,
     out: &mut Vec<u8>,
@@ -170,17 +109,8 @@ fn support(
     Ok((sender.blind[0], masks))
 }
 
-#[cfg(feature = "experimental-v15")]
 fn read_support(input: &mut Reader<'_>) -> Result<Weights> {
     total::read_local(Header::read(input)?, 0, input)
-}
-
-#[cfg(not(feature = "experimental-v15"))]
-fn read_support(input: &mut Reader<'_>) -> Result<Weights> {
-    let [a, m, n, r, x, w, v] = read_array::<G1, 7>(input)?;
-    let [b, h, k, ah, ak, copy, shift, rho] = read_array::<G2, 8>(input)?;
-    let header = Header::checked([a, m, n], [b, h, k, ah, ak, copy])?;
-    read_slots(input, header, 0, [r, x, w, v], [shift, rho])
 }
 
 fn read_slots(
@@ -210,7 +140,7 @@ fn read_slots(
     );
     for i in 0..RING_SIZE {
         let (s, y) = if i < LAST {
-            require(zb != p, "singular two-projection coefficient")?;
+            require(zb != p, "singular two-policy coefficient")?;
             let y = G2::decode(input)?;
             (rho + scale(y, base + i + 1), y)
         } else {
@@ -325,11 +255,11 @@ impl Equations<4, 2> {
         out: &mut Vec<u8>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<()> {
-        require(slot < RING_SIZE, "invalid two-projection slot")?;
+        require(slot < RING_SIZE, "invalid two-policy slot")?;
         for (row, target) in self.matrix.iter().zip(self.rows[slot]) {
             require(
                 linear::dot(row, witness) == target,
-                "wrong two-projection witness",
+                "wrong two-policy witness",
             )?;
         }
         let (b, masks) = support(slot, out, rng)?;
@@ -393,14 +323,7 @@ mod tests {
         let mut link = ring(LAST, &note, &debit)?;
         let mut bytes = vec![];
         link.write_twin(LAST, &note, blind, &mut bytes, &mut OsRng)?;
-        assert_eq!(
-            bytes.len(),
-            if cfg!(feature = "experimental-v15") {
-                3456
-            } else {
-                3888
-            }
-        );
+        assert_eq!(bytes.len(), 3456);
         let mut reader = Reader::new(&bytes);
         link.read_twin(&mut reader)?;
         assert_eq!(reader.remaining(), 0);
@@ -427,14 +350,7 @@ mod tests {
             &mut bytes,
             &mut OsRng,
         )?;
-        assert_eq!(
-            bytes.len(),
-            if cfg!(feature = "experimental-v15") {
-                6336
-            } else {
-                6768
-            }
-        );
+        assert_eq!(bytes.len(), 6336);
         let mut reader = Reader::new(&bytes);
         a.read_total(&b, &mut reader)?;
         assert_eq!(reader.remaining(), 0);

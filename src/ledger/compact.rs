@@ -2,16 +2,14 @@
 //! from the network. A compact record is also usable after a local restart
 //! when its exact bytes are authenticated by the node's separate pins.
 use super::trail::Transfer;
-use super::{Entry, FerryCertificate, Ledger};
+use super::{Entry, Ledger};
 use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode, Reader, put_list};
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::output::Output;
 use crate::protocol::{FIRST_PAYMENT_INDEX, HISTORY_LIMIT, OutputId};
 use crate::transaction::fail_stop::funding::serial::Serial;
-use crate::transaction::{
-    Action, BATCH_SIZE, Effects, FerryState, PAYMENT_LIMIT, RENEWAL_FEE, Transaction, View,
-};
+use crate::transaction::{Action, Effects, PAYMENT_LIMIT, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use std::sync::Arc;
 
@@ -36,16 +34,10 @@ pub(super) struct Compact {
     fees: u64,
     // Keep encrypted deliveries for wallet rescans.
     outputs: Vec<Output>,
-    // Swap funding IDs in output order, followed by one transaction ID
-    // per confirmed ferry. Both counts are recoverable from the record.
-    tracked_ids: Vec<Hash>,
+    // Swap funding IDs in output order.
+    swap_ids: Vec<Hash>,
     settlements: Vec<Action>,
     serials: Vec<Serial>,
-    // Ferry witnesses are indexed here. Solo rings survive in the trail.
-    registrations: Vec<OutputId>,
-    redemptions: Vec<OutputId>,
-    // One fixed-size witness per settled group in transaction order.
-    constructions: Vec<FerryCertificate>,
     // Keep the public inputs and credits needed to rebuild the trail.
     pub(super) trail: Arc<[Transfer]>,
 }
@@ -73,32 +65,18 @@ impl Compact {
     fn project(block: &Block, weight: usize) -> Self {
         let mut fees = 0;
         let mut outputs = Vec::new();
-        let mut tracked_ids = Vec::new();
+        let mut swap_ids = Vec::new();
         let mut settlements = Vec::new();
-        let mut registrations = Vec::new();
-        let mut redemptions = Vec::new();
         for tx in block.transactions() {
             fees += tx.fee();
             for output in tx.outputs() {
                 if output.terms().is_some() {
-                    tracked_ids.push(tx.id());
+                    swap_ids.push(tx.id());
                 }
                 outputs.push(output.clone());
             }
             settlements.extend(tx.actions().filter(|a| a.lock().is_some()));
-            for (id, state) in tx.ferry_changes() {
-                match state {
-                    FerryState::Registered => registrations.push(id),
-                    FerryState::Redeemed => redemptions.push(id),
-                }
-            }
         }
-        tracked_ids.extend(
-            block
-                .transactions()
-                .filter(|tx| tx.renewal_commitment().is_some())
-                .map(Transaction::id),
-        );
         Self {
             master: block.master().clone(),
             #[cfg(feature = "paid-checkpoints")]
@@ -111,56 +89,19 @@ impl Compact {
             weight: weight as u32,
             fees,
             outputs,
-            tracked_ids,
+            swap_ids,
             settlements,
             serials: block
                 .transactions()
                 .flat_map(Transaction::serials)
                 .collect(),
-            registrations,
-            redemptions,
-            constructions: block
-                .transactions()
-                .filter_map(Transaction::ferry_certificate)
-                .collect(),
             trail: block.transactions().map(Transfer::project).collect(),
         }
-    }
-
-    fn ferry_changes(&self) -> impl Iterator<Item = (OutputId, FerryState)> + '_ {
-        self.registrations
-            .iter()
-            .map(|&id| (id, FerryState::Registered))
-            .chain(
-                self.redemptions
-                    .iter()
-                    .map(|&id| (id, FerryState::Redeemed)),
-            )
     }
 
     /// Rebuild indexes from pinned state. Missing proofs cannot be rechecked
     /// here. A fresh audit fetches the original slaves and validates them.
     fn restore_effects(&self, view: &Ledger) -> Result<Effects> {
-        require(
-            self.master.pool().burned()
-                == self.registrations.len() as u64 * crate::transaction::REGISTRATION_BURN,
-            "incorrect compact registration burn",
-        )?;
-        for (&proof, seats) in self
-            .constructions
-            .iter()
-            .zip(self.redemptions.chunks_exact(BATCH_SIZE))
-        {
-            let roster = view.certified_roster(proof, seats[0])?;
-            require(
-                roster
-                    .seats()
-                    .iter()
-                    .map(|s| s.output())
-                    .eq(seats.iter().copied()),
-                "incorrect compact ferry construction",
-            )?;
-        }
         let mut effects = Effects::default();
         for image in self.master.images() {
             require(
@@ -206,18 +147,6 @@ impl Compact {
                 "missing compact renewal credit",
             )?;
         }
-        for (id, state) in self.ferry_changes() {
-            require(
-                effects.seats.insert(id, state).is_none(),
-                "duplicate compact ferry seat",
-            )?;
-            require(
-                id.eligible_with(view.next_height(), view.next_spend_ages())
-                    && view.record(id).is_some(),
-                "missing compact ring member",
-            )?;
-        }
-        effects.check_seats(view)?;
         Ok(effects)
     }
 }
@@ -234,20 +163,10 @@ impl Encode for Compact {
         self.weight.encode(out);
         self.fees.encode(out);
         put_list(&self.outputs, out);
-        put_list(&self.tracked_ids, out);
+        put_list(&self.swap_ids, out);
         put_list(&self.settlements, out);
         put_list(&self.serials, out);
-        put_list(&self.registrations, out);
-        put_list(&self.redemptions, out);
-        for proof in &self.constructions {
-            proof.encode(out);
-        }
         put_list(&self.trail, out);
-        // The local pin covers these bytes. A pruned trail retains the total
-        // but loses the individual bids, so bind the rule used to check them.
-        if !self.redemptions.is_empty() {
-            crate::codec::write_varint(RENEWAL_FEE, out);
-        }
     }
 }
 
@@ -279,10 +198,9 @@ impl Decode for Compact {
         let outputs: Vec<Output> = input.list(images * PAYMENT_LIMIT)?;
         master.check_output_count(outputs.len())?;
         let locked = outputs.iter().filter(|o| o.terms().is_some()).count();
-        let tracked = locked + master.renewal_batches();
-        let tracked_ids = input.list(tracked)?;
+        let swap_ids = input.list(locked)?;
         require(
-            tracked_ids.len() == tracked,
+            swap_ids.len() == locked,
             "missing compact transaction IDs, restore full blocks",
         )?;
         require(
@@ -295,20 +213,6 @@ impl Decode for Compact {
             serials.len() + settlements.len() == images,
             "wrong compact serial count",
         )?;
-        let registrations = input.list(images * BATCH_SIZE)?;
-        require(
-            master.pool().burned()
-                == registrations.len() as u64 * crate::transaction::REGISTRATION_BURN,
-            "incorrect compact registration burn",
-        )?;
-        let redemptions = input.list(images)?;
-        require(
-            redemptions.len() == master.renewal_batches() * BATCH_SIZE,
-            "wrong compact ferry redemption count",
-        )?;
-        let constructions = (0..master.renewal_batches())
-            .map(|_| FerryCertificate::decode(input))
-            .collect::<Result<Vec<_>>>()?;
         require(
             input.remaining() != 0,
             "missing local trail, restore full blocks",
@@ -316,24 +220,10 @@ impl Decode for Compact {
         let trail: Vec<Transfer> = input.list(master.payment_count())?;
         require(
             trail.len() == master.payment_count()
-                && trail.iter().filter_map(Transfer::solo_ring).count() == master.public_renewals()
+                && trail.iter().filter_map(Transfer::solo_ring).count() == master.renewal_count()
                 && trail.iter().map(Transfer::output_count).sum::<usize>() == outputs.len(),
             "missing local payment",
         )?;
-        // The authenticated trail still identifies the original payment
-        // boundaries after pruning. Validate the ferry markers per payment.
-        let mut remaining = outputs.as_slice();
-        for tx in &trail {
-            let (group, rest) = remaining.split_at(tx.output_count());
-            Output::check_split_markers(group)?;
-            remaining = rest;
-        }
-        if !redemptions.is_empty() {
-            require(
-                input.remaining() != 0 && crate::codec::read_varint(input)? == RENEWAL_FEE,
-                "incompatible renewal fee rule, restore full blocks",
-            )?;
-        }
         Ok(Self {
             master,
             #[cfg(feature = "paid-checkpoints")]
@@ -342,12 +232,9 @@ impl Decode for Compact {
             weight,
             fees,
             outputs,
-            tracked_ids,
+            swap_ids,
             settlements,
             serials,
-            registrations,
-            redemptions,
-            constructions,
             trail: trail.into(),
         })
     }
@@ -467,24 +354,16 @@ impl Stored {
             )
     }
 
-    pub fn ferry_changes(&self) -> impl Iterator<Item = (OutputId, FerryState)> + '_ {
-        self.payments()
-            .into_iter()
-            .flat_map(|b| b.transactions())
-            .flat_map(Transaction::ferry_changes)
-            .chain(self.compact().into_iter().flat_map(Compact::ferry_changes))
-    }
-
     pub fn references(&self) -> impl Iterator<Item = OutputId> + '_ {
         self.payments()
             .into_iter()
             .flat_map(|b| b.transactions())
             .flat_map(Transaction::references)
             .chain(self.compact().into_iter().flat_map(|r| {
-                r.registrations
+                r.trail
                     .iter()
-                    .chain(&r.redemptions)
-                    .chain(r.trail.iter().filter_map(Transfer::solo_ring).flatten())
+                    .filter_map(Transfer::solo_ring)
+                    .flatten()
                     .copied()
             }))
     }
@@ -680,43 +559,7 @@ impl Ledger {
                     .iter()
                     .filter(|o| o.terms().is_some())
                     .count();
-                record.tracked_ids.get(count).copied()
-            }
-        }
-    }
-
-    /// Validated settlement metadata is available even after local pruning.
-    pub fn ferry_certificates_at(&self, height: u64) -> Result<Vec<FerryCertificate>> {
-        let entry = self
-            .entry(height)
-            .ok_or(Error("master outside retained history"))?;
-        Ok(match &entry.block {
-            Stored::Full(block) => block
-                .transactions()
-                .filter_map(Transaction::ferry_certificate)
-                .collect(),
-            Stored::Compact(record) => record.constructions.clone(),
-        })
-    }
-
-    /// Check only the master at the observed closure's target height.
-    /// Reorganizations replace that entry. A ticket commitment or a
-    /// different batch spending the same seats is insufficient evidence.
-    pub fn ferry_confirmed_at(&self, height: u64, txid: &Hash) -> bool {
-        let Some(entry) = self.entry(height) else {
-            return false;
-        };
-        let count = entry.block.master().renewal_batches();
-        if count == 0 {
-            return false;
-        }
-        match &entry.block {
-            Stored::Full(block) => block
-                .transactions()
-                .any(|tx| tx.renewal_commitment().is_some() && tx.id() == *txid),
-            Stored::Compact(record) => {
-                let first = record.tracked_ids.len() - count;
-                record.tracked_ids[first..].contains(txid)
+                record.swap_ids.get(count).copied()
             }
         }
     }
@@ -737,15 +580,9 @@ pub(crate) fn check_pruned_solo(
     let mut compact = Compact::project(block, block.bytes().len());
     let restored = Compact::from_bytes(&compact.bytes())?;
     restored.check_recovered(block)?;
-    compact.outputs[0].first_split = !compact.outputs[0].first_split;
-    assert_eq!(
-        Compact::from_bytes(&compact.bytes()).err(),
-        Some(Error("wrong credit split marker"))
-    );
-    assert!(restored.constructions.is_empty());
-    assert!(restored.redemptions.is_empty());
-    assert!(restored.registrations.is_empty());
-    assert!(restored.restore_effects(view)?.seats.is_empty());
+    compact.outputs.pop();
+    assert!(Compact::from_bytes(&compact.bytes()).is_err());
+    restored.restore_effects(view)?;
     let stored = Stored::Compact(Arc::new(restored));
     assert!(
         stored
@@ -759,60 +596,5 @@ pub(crate) fn check_pruned_solo(
             .transactions()
             .all(|tx| replay.validate_transaction(tx).is_err())
     );
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn check_pruned_batch(block: &Block, view: Option<&Ledger>) -> Result<()> {
-    let mut record = Compact::project(block, block.bytes().len());
-    let mut bytes = record.bytes();
-    let restored = Compact::from_bytes(&bytes)?;
-    assert_eq!(bytes.pop(), Some(2));
-    assert!(Compact::from_bytes(&bytes).is_err());
-    bytes.push(1);
-    assert!(Compact::from_bytes(&bytes).is_err());
-    restored.check_recovered(block)?;
-    assert_eq!(restored.constructions.len(), 1);
-    assert_eq!(
-        restored.constructions.first().copied(),
-        block.transactions().next().unwrap().ferry_certificate()
-    );
-    assert_eq!(
-        restored.tracked_ids,
-        vec![block.transactions().next().unwrap().id()]
-    );
-    if let Some(view) = view {
-        assert_eq!(restored.restore_effects(view)?.seats.len(), BATCH_SIZE);
-        record.constructions[0].ferries += 1;
-        assert!(record.restore_effects(view).is_err());
-        record.constructions[0].ferries -= 1;
-        record.redemptions.swap(1, 2);
-        assert!(record.restore_effects(view).is_err());
-        record.redemptions.swap(1, 2);
-    }
-    record.tracked_ids.clear();
-    assert!(Compact::from_bytes(&record.bytes()).is_err());
-    require(
-        restored.redemptions.len() == crate::transaction::BATCH_SIZE
-            && restored.trail.len() == 1
-            && restored.trail[0].output_count() == crate::transaction::BATCH_SIZE,
-        "pruned renewal lost its group or sources",
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn check_pruned_registration(block: &Block, view: &Ledger, count: usize) -> Result<()> {
-    let mut compact = Compact::project(block, block.bytes().len());
-    let restored = Compact::from_bytes(&compact.bytes())?;
-    restored.check_recovered(block)?;
-    assert_eq!(restored.registrations.len(), count);
-    assert!(restored.redemptions.is_empty());
-    assert_eq!(
-        restored.restore_effects(view)?.seats,
-        block.verify_payments(view)?.seats
-    );
-    compact.registrations.pop();
-    assert!(Compact::from_bytes(&compact.bytes()).is_err());
-    assert!(compact.restore_effects(view).is_err());
     Ok(())
 }

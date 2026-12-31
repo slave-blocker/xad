@@ -55,44 +55,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Canonical unsigned LEB128 for renewal bids.
-pub(crate) fn write_varint(mut n: u64, out: &mut Vec<u8>) {
-    while n >= 128 {
-        out.push((n as u8) | 128);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-
-pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64> {
-    let mut n = 0;
-    for shift in (0..64).step_by(7) {
-        let byte = u8::decode(input)?;
-        require(shift != 63 || byte <= 1, "variable-length integer overflow")?;
-        n |= u64::from(byte & 127) << shift;
-        if byte < 128 {
-            require(
-                shift == 0 || byte != 0,
-                "non-canonical variable-length integer",
-            )?;
-            return Ok(n);
-        }
-    }
-    Err(Error("unterminated variable-length integer"))
-}
-
-#[test]
-fn bounded_canonical_integers() {
-    for value in [0, 127, 128, 16383, 16384, u32::MAX as u64, u64::MAX] {
-        let mut wire = Vec::new();
-        write_varint(value, &mut wire);
-        assert_eq!(read_varint(&mut Reader::new(&wire)), Ok(value));
-    }
-    for bad in [&[128, 0][..], &[255; 10], &[128; 11], &[128]] {
-        assert!(read_varint(&mut Reader::new(bad)).is_err());
-    }
-}
-
 pub fn put_list<T: Encode>(items: &[T], out: &mut Vec<u8>) {
     u32::try_from(items.len())
         .expect("bounded list")

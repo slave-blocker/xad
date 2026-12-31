@@ -3,7 +3,6 @@ use crate::codec::Decode;
 use crate::protocol::MINER_SHARE;
 use crate::relay::{Direction, Packet, Phase};
 use crate::ticket::{VerifyWork, test_solution};
-use crate::transaction::by_version;
 use crate::wallet::Wallet;
 
 fn bid(id: u8, fee: u64, bytes: usize, level: usize) -> Bid {
@@ -37,17 +36,12 @@ fn relay_quotes_round_up_and_bound_untrusted_sizes() -> Result<()> {
     let quote = |bytes| node.relay_quote(strand, bytes, WorkLevel::default());
     assert!(quote(0).is_err());
     assert!(quote(usize::MAX).is_err());
-    for (bytes, fee) in [
-        (1, 1),
-        (16_384, 1),
-        (16_385, 2),
-        (by_version(712_248, 660_408), by_version(44, 41) as u64),
-    ] {
+    for (bytes, fee) in [(1, 1), (16_384, 1), (16_385, 2), (18_720, 2)] {
         let q = quote(bytes)?;
         assert_eq!(q.minimum_fee, fee);
         assert_eq!(q.public_bytes, 0);
         assert_eq!(q.evictions, 0);
-        assert_eq!(q.base_bytes, BATCH_BLOCK_FLOOR);
+        assert_eq!(q.base_bytes, MIN_QUEUE_BYTES);
         assert_eq!(q.limit_bytes, 2 * q.base_bytes);
     }
     Ok(())

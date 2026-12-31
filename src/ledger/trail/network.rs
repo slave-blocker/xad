@@ -1,17 +1,17 @@
-//! An old-period withdrawal is a demand on the old graph and an
-//! independent, exact credit to the new graph. No flow edge crosses a cut.
+//! An old-period withdrawal is a demand on the old graph and a
+//! bounded credit to the new graph. No flow edge crosses a cut.
 mod batch;
 use super::flow::Network;
 use super::records::{Frame, Payment};
 use super::support::{Counts, Span, Sums, Term};
 use crate::amount::DecimalScale;
 use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, previous_period};
-use crate::transaction::BATCH_SIZE;
+use crate::transaction::MAX_INPUTS;
 use crate::{Error, Result, require};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-const _: () = assert!(BATCH_SIZE <= u64::BITS as usize);
+const _: () = assert!(MAX_INPUTS <= u64::BITS as usize);
 
 /// One source for every miner allocation, one shared source for all
 /// outputs of the same ordinary transaction. Indices are local ordinals.
@@ -72,7 +72,7 @@ pub(super) struct Graph<'a> {
 }
 
 pub(super) struct Budget {
-    pub lower: [u64; BATCH_SIZE],
+    pub lower: [u64; MAX_INPUTS],
     pub additional: u64,
     pub prepaid: u64,
     pub available: u64,
@@ -165,7 +165,7 @@ impl Graph<'_> {
         let payment = input.payment;
         let tx = self.payment(payment);
         let boundary = previous_period(payment.height);
-        let mut prior = tx.moved();
+        let mut prior = tx.minimum_renewal_debit();
         let mut current = tx.fee().saturating_sub(prior);
         for index in 0..tx.count() as u8 {
             if prior == 0 && current == 0 {
@@ -178,7 +178,7 @@ impl Graph<'_> {
             let mut new_max = 0;
             for id in self.choices(Input { payment, index }) {
                 if previous_period(id.height) != boundary && !self.includes(boundary) {
-                    old_max = tx.moved();
+                    old_max = tx.minimum_renewal_debit();
                     continue;
                 }
                 let Some((_, high)) = self.source(id) else {
@@ -200,8 +200,22 @@ impl Graph<'_> {
     /// A small decoy cannot substitute for a source needed to pay a fee.
     pub fn funding_choices(&self, input: Input) -> impl Iterator<Item = OutputId> + '_ {
         let boundary = previous_period(input.payment.height);
-        let moved = self.payment(input.payment).moved();
-        let (prior, current) = self.minimum_contribution(input);
+        let tx = self.payment(input.payment);
+        let frame = self.frame(input.payment.height).expect("retained input");
+        let group = &frame.groups[input.payment.ordinal()];
+        let (mut prior, current) = self.minimum_contribution(input);
+        let mut moved = tx.minimum_renewal_debit();
+        if group.private_max > 0 {
+            let id = OutputId {
+                height: input.payment.height,
+                index: group.end - 1,
+            };
+            moved = group.private_max;
+            if let Some(&known) = self.receipts.get(&id) {
+                prior = known.saturating_add(tx.fee());
+                moved = prior;
+            }
+        }
         self.choices(input).filter(move |&id| {
             if previous_period(id.height) == boundary {
                 return prior == 0
@@ -339,7 +353,7 @@ impl Graph<'_> {
             }
         }
 
-        let moved = tx.moved();
+        let moved = tx.minimum_renewal_debit();
         let mut here = Counts::new(tx.count(), u64::MAX - moved);
         let mut prior = self
             .includes(boundary)
@@ -408,10 +422,54 @@ impl Graph<'_> {
         Ok(least)
     }
 
-    pub fn budget(&self, origin: Origin, claims: &super::Claims) -> Result<Budget> {
+    fn private_budget(
+        &self,
+        origin: Origin,
+        claims: &super::Claims,
+        maximum: u64,
+    ) -> Result<Budget> {
         let tx = self.payment(origin);
-        let moved = tx.moved();
-        let mut lower = [0; BATCH_SIZE];
+        let frame = self.frame(origin.height).expect("retained solo");
+        let boundary = previous_period(origin.height);
+        require(
+            tx.count() == 1
+                && tx.row(0).iter().all(|id| {
+                    id.eligible_with(origin.height, frame.ages)
+                        && previous_period(id.height) != boundary
+                        && (!self.includes(boundary) || self.source(*id).is_some())
+                }),
+            "invalid private renewal source",
+        )?;
+        let high = maximum
+            .checked_sub(tx.fee())
+            .ok_or(Error("insufficient private funding"))?;
+        let (low, high) = if claims.complete {
+            require(
+                (1..=high).contains(&claims.known),
+                "receipt exceeds private reservation",
+            )?;
+            (claims.known, claims.known)
+        } else {
+            (1, high)
+        };
+        Ok(Budget {
+            lower: [0; MAX_INPUTS],
+            additional: 0,
+            prepaid: low - claims.reserved,
+            available: high - claims.reserved,
+            widened: low != high,
+            runs: None,
+        })
+    }
+
+    pub fn budget(&self, origin: Origin, claims: &super::Claims) -> Result<Budget> {
+        let maximum = self.candidate.groups[origin.ordinal()].private_max;
+        if maximum > 0 {
+            return self.private_budget(origin, claims, maximum);
+        }
+        let tx = self.payment(origin);
+        let moved = tx.minimum_renewal_debit();
+        let mut lower = [0; MAX_INPUTS];
         let mut sums = Sums::default();
         for (index, minimum) in lower.iter_mut().enumerate().take(tx.count()) {
             let input = Input {
@@ -471,9 +529,14 @@ impl Network for Graph<'_> {
         match at {
             Vertex::Available(origin) => {
                 let frame = self.frame(origin.height).expect("retained source");
-                frame
-                    .miner(origin.index)
-                    .unwrap_or_else(|| frame.groups[origin.ordinal()].prepaid)
+                frame.miner(origin.index).unwrap_or_else(|| {
+                    let group = &frame.groups[origin.ordinal()];
+                    if group.private_max > 0 {
+                        group.available
+                    } else {
+                        group.prepaid
+                    }
+                })
             }
             _ => 0,
         }
@@ -485,7 +548,9 @@ impl Network for Graph<'_> {
                 if origin.index >= FIRST_PAYMENT_INDEX {
                     let frame = self.frame(origin.height).expect("indexed origin");
                     let group = &frame.groups[origin.ordinal()];
-                    visit(Vertex::Pay(origin), group.available - group.prepaid);
+                    if group.private_max == 0 {
+                        visit(Vertex::Pay(origin), group.available - group.prepaid);
+                    }
                 }
             }
             Vertex::Pay(payment) | Vertex::Withdraw(payment) => {

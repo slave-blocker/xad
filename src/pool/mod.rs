@@ -3,32 +3,30 @@ mod expiry;
 
 use crate::codec::{Decode, Encode, Reader};
 use crate::protocol::{INITIAL_SUBSIDY, TAIL_SUBSIDY, subsidy};
-use crate::transaction::{FerryReservation, REGISTRATION_BURN};
 use crate::{Error, Result, require};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
 pub struct MasterPool {
     created: u64,
+    // At least one gross solo amount was replaced by a public reservation.
+    reserved: bool,
     entries: BTreeMap<u64, u64>,
     fees: u64,
-    burned: u64,
     prover: u64,
 }
 
+// All monetary values fit below bit 38. The flag is covered by the master
+// signature and checked against the independently counted solo payments.
+const RESERVATION: u64 = 1 << 63;
 const NUMERIC: u32 = 1 << 31;
-// The low two bits count deductions. The other 29 payload bits commit
-// the burn without growing headers or changing masters with no registrations.
-pub(crate) const MAX_BURN: u64 =
-    (crate::difficulty::MAX_BLOCK_BYTES / FerryReservation::WIRE_BYTES) as u64 * REGISTRATION_BURN;
-const _: () = assert!(MAX_BURN < 1 << 29);
 pub(crate) const HEADER_BYTES: usize = 8 + 4 + 8 + 8 * cfg!(feature = "paid-checkpoints") as usize;
 pub(crate) const SLOT_BYTES: usize = 8 + 8;
 
 impl Encode for MasterPool {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.created.encode(out);
-        (NUMERIC | (self.burned as u32) << 2 | self.entries.len() as u32).encode(out);
+        (self.created | if self.reserved { RESERVATION } else { 0 }).encode(out);
+        (NUMERIC | self.entries.len() as u32).encode(out);
         self.fees.encode(out);
         #[cfg(feature = "paid-checkpoints")]
         self.prover.encode(out);
@@ -41,12 +39,13 @@ impl Encode for MasterPool {
 
 impl Decode for MasterPool {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        let created = u64::decode(input)?;
+        let word = u64::decode(input)?;
+        let reserved = word & RESERVATION != 0;
+        let created = word & !RESERVATION;
         let tag = u32::decode(input)?;
-        let count = tag & 3;
-        let burned = u64::from((tag & !NUMERIC) >> 2);
+        let count = tag & !NUMERIC;
         require(
-            tag & NUMERIC != 0 && count <= 2 && burned <= MAX_BURN,
+            tag & NUMERIC != 0 && count <= 2,
             "invalid expiry pool layout",
         )?;
         let fees = u64::decode(input)?;
@@ -71,9 +70,9 @@ impl Decode for MasterPool {
         }
         let pool = Self {
             created,
+            reserved,
             entries,
             fees,
-            burned,
             prover,
         };
         // The enclosing master checks which of the two rates applies.
@@ -86,7 +85,12 @@ impl Decode for MasterPool {
 }
 
 impl MasterPool {
-    /// Includes unspent carry, migrated funds and this master's subsidy.
+    /// True if this master reserves capacity for one or more hidden solos.
+    pub fn has_reservations(&self) -> bool {
+        self.reserved
+    }
+
+    /// Carry, renewal reservations and new issuance.
     pub fn created(&self) -> u64 {
         self.created
     }
@@ -95,17 +99,9 @@ impl MasterPool {
         self.prover
     }
 
-    /// Total signed debits for fees, including the registration burn.
+    /// Total fees paid to the miner.
     pub fn fees(&self) -> u64 {
         self.fees
-    }
-
-    pub fn burned(&self) -> u64 {
-        self.burned
-    }
-
-    pub fn miner_fees(&self) -> u64 {
-        self.fees - self.burned
     }
 
     /// Withdrawals in atoms, ordered by source height.
@@ -124,12 +120,9 @@ impl MasterPool {
 
     fn implied_subsidy(&self) -> Result<u64> {
         let withdrawn = self.withdrawn()?;
-        require(
-            self.burned <= self.fees && self.fees <= withdrawn,
-            "unfunded fees",
-        )?;
+        require(self.fees <= withdrawn, "unfunded fees")?;
         self.created
-            .checked_sub(withdrawn - self.burned)
+            .checked_sub(withdrawn)
             .and_then(|v| v.checked_sub(self.prover))
             .ok_or(Error("incorrect master pool balance"))
     }
@@ -149,20 +142,6 @@ impl MasterPool {
     }
 
     pub(crate) fn check_balance(&self, height: u64, fees: u64) -> Result<()> {
-        if self.burned > 0 {
-            let carry = self
-                .entries
-                .get(&height.saturating_sub(1))
-                .copied()
-                .unwrap_or(0);
-            require(
-                self.burned <= MAX_BURN
-                    && height > crate::protocol::RETAIN
-                    && height > crate::protocol::previous_period(height) + 1
-                    && self.burned <= carry,
-                "unfunded registration burn",
-            )?;
-        }
         require(
             self.implied_subsidy()? == subsidy(height),
             "incorrect master pool balance",
@@ -174,7 +153,7 @@ impl MasterPool {
 #[cfg(all(test, feature = "paid-checkpoints"))]
 #[test]
 fn paid_pool_rejects_small_claims_even_when_the_balance_matches() -> Result<()> {
-    let mut pool = MasterPool::rollover(1, 0, 0, std::iter::empty())?;
+    let mut pool = MasterPool::rollover(1, 0, 0, 0, std::iter::empty())?;
     for amount in 1..crate::zerosync::MIN_CHECKPOINT_MASTERS {
         assert!(pool.issue_checkpoint(amount).is_err());
         assert_eq!(pool.created(), INITIAL_SUBSIDY);
@@ -185,5 +164,19 @@ fn paid_pool_rejects_small_claims_even_when_the_balance_matches() -> Result<()> 
     }
     pool.issue_checkpoint(20)?;
     assert_eq!(MasterPool::from_bytes(&pool.bytes())?.prover_reward(), 20);
+    Ok(())
+}
+
+#[test]
+fn pool_rejects_noncanonical_deduction_counts() -> Result<()> {
+    let pool = MasterPool::rollover(1, 0, 0, 0, std::iter::empty())?;
+    for bits in [3, 4, 1 << 20, 1 << 30] {
+        let mut bytes = pool.bytes();
+        bytes[8..12].copy_from_slice(&((1u32 << 31) | bits).to_le_bytes());
+        assert_eq!(
+            MasterPool::from_bytes(&bytes).err(),
+            Some(Error("invalid expiry pool layout"))
+        );
+    }
     Ok(())
 }

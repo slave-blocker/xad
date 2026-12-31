@@ -1,5 +1,4 @@
 use super::*;
-use crate::transaction::by_version;
 use crate::{
     block::Block, codec::Decode, network::Network, protocol::MINER_SHARE, ticket::test_solution,
     transaction::FundingInvoice, wallet::Wallet,
@@ -75,16 +74,16 @@ fn full_history_optional_attachment_and_respend() {
         .send_with_proof(node.ledger(s), buyer.address(), MINER_SHARE + 1, 1)
         .unwrap();
     assert_eq!(multi.images().count(), 2);
-    assert_eq!(multi.bytes().len(), by_version(20_103, 18_720));
+    assert_eq!(multi.bytes().len(), 18_720);
     node.check_funding(&multi, &extra).unwrap();
     let (tx, proof) = owner
         .send_funded(node, s, invoice, MINER_SHARE - 101, 1)
         .unwrap();
     let id = tx.id();
     // An invoice carries a 32-byte nonce and retains its own wire layout.
-    assert_eq!(tx.bytes().len(), by_version(16_039, 14_658) + 32);
+    assert_eq!(tx.bytes().len(), 14_658 + 32);
     assert!(tx.outputs().iter().all(|o| o.binding.is_some()));
-    assert_eq!(tx.conservation_bytes(), by_version(13_114, 11_733));
+    assert_eq!(tx.conservation_bytes(), 11_733);
     let mut bad = proof.as_bytes().to_vec();
     bad[0] ^= 1;
     let bad = FundingProof::from_bytes(&bad).unwrap();
@@ -192,7 +191,7 @@ fn full_history_optional_attachment_and_respend() {
         .send_with_proof(node.ledger(s), owner.address(), 499, 1)
         .unwrap();
     assert!(tx.outputs()[0].binding.is_some());
-    assert_eq!(tx.conservation_bytes(), by_version(8_728, 7_918));
+    assert_eq!(tx.conservation_bytes(), 7_918);
     crate::transaction::fail_stop::funding::check_exact_transfer(node.ledger(s), &tx, &extra);
     node.set_funding_mode(FundingMode::Relay);
     assert!(alice.funded_coins(node, s).unwrap().is_empty());
@@ -301,34 +300,10 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
     owner.set_work_level(crate::transaction::WorkLevel::new(1)?);
     let mut first = None;
     for (n, m, amount, proof_bytes, wire_bytes) in [
-        (
-            1,
-            1,
-            MINER_SHARE - FEE,
-            by_version(8_728, 7_918),
-            by_version(11_224, 10_414),
-        ),
-        (
-            2,
-            1,
-            2 * MINER_SHARE - FEE,
-            by_version(11_590, 10_780),
-            by_version(15_287, 14_477),
-        ),
-        (
-            1,
-            2,
-            MINER_SHARE / 2,
-            by_version(13_114, 11_733),
-            by_version(16_039, 14_658),
-        ),
-        (
-            2,
-            2,
-            MINER_SHARE + FEE,
-            by_version(15_977, 14_594),
-            by_version(20_103, 18_720),
-        ),
+        (1, 1, MINER_SHARE - FEE, 7_918, 10_414),
+        (2, 1, 2 * MINER_SHARE - FEE, 10_780, 14_477),
+        (1, 2, MINER_SHARE / 2, 11_733, 14_658),
+        (2, 2, MINER_SHARE + FEE, 14_594, 18_720),
     ] {
         let tx = owner.send(chain, buyer.address(), amount, FEE)?;
         let bytes = tx.bytes();
@@ -336,14 +311,11 @@ fn compact_payments_include_their_proofs_in_slaves() -> Result<()> {
         assert_eq!(copy.bytes(), bytes);
         assert_eq!(copy.images().count(), n);
         assert_eq!(copy.outputs().len(), m);
-        assert_eq!(copy.migration(), 0);
-        assert_eq!(usize::from(bytes[0]), by_version(14, 15));
+        assert!(!copy.is_renewal());
+        assert_eq!(usize::from(bytes[0]), 15);
         assert_eq!(bytes.len(), wire_bytes);
         assert_eq!(copy.conservation_bytes(), proof_bytes);
         assert!(copy.outputs().iter().all(|o| o.binding.is_some()));
-        for (i, output) in copy.outputs().iter().enumerate() {
-            assert_eq!(output.first_split, m == 2 && i == 0);
-        }
         chain.validate_transaction(&copy)?;
         if (n, m) == (2, 2) {
             // A one-atom bid remains valid in a block. Relay charges for
@@ -497,7 +469,7 @@ fn check_payment_selection(node: &Node, s: Strand, buyer: &Wallet, owner: &Walle
         assert_eq!(tx.images().count(), 2);
         assert_eq!(tx.outputs().len(), 2);
         let bytes = tx.bytes();
-        assert_eq!(bytes.len(), by_version(20_103, 18_720));
+        assert_eq!(bytes.len(), 18_720);
         let mut branch = Node::with_history(node.history.clone());
         branch.submit(Transaction::from_bytes(&bytes)?, 0)?;
         branch.tick(u64::MAX / 2);

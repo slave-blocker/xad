@@ -144,7 +144,6 @@ impl Output {
             lock: None,
             invoice: Some(nonce),
             debit: Some(Box::new(serial::destination(address.debit, mask))),
-            first_split: false,
             binding: Some(Box::new(Binding::normalized(amount, mask))),
         }
     }

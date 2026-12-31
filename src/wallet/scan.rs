@@ -41,7 +41,7 @@ fn warning(height: u64, reason: &'static str) -> Option<ScanWarning> {
     Some(ScanWarning { height, reason })
 }
 
-fn migration(master: &SignedMaster) -> u128 {
+fn renewal_backing(master: &SignedMaster) -> u128 {
     let boundary = previous_period(master.height());
     master
         .pool()
@@ -205,25 +205,28 @@ impl Observations {
 
     fn check(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
         let mut period = Period::default();
+        let mut slack = 0u128;
         for master in chain.masters() {
             let height = master.height();
             let boundary = previous_period(height);
             if height == boundary + 1 {
-                period = period.rollover();
+                period = Period::default();
+                slack = 0;
             }
             let change = self.changes.get(&height).copied().unwrap_or_default();
             let pool = master.pool();
-            if change.migrated > migration(master) {
-                return Ok(warning(
-                    height,
-                    "known older spends exceed public migration",
-                ));
+            if pool.has_reservations() {
+                let debit = chain
+                    .spend_debit(height)
+                    .ok_or(Error("missing renewal debit"))?;
+                let known = u128::from(debit.previous).max(change.migrated);
+                slack += renewal_backing(master).saturating_sub(known);
             }
-            if pool.miner_fees().checked_add(subsidy(height)) != Some(master.reward()) {
-                return Ok(warning(
-                    height,
-                    "reward differs from subsidy plus unburned fees",
-                ));
+            if change.migrated > renewal_backing(master) {
+                return Ok(warning(height, "known older spends exceed renewal backing"));
+            }
+            if pool.fees().checked_add(subsidy(height)) != Some(master.reward()) {
+                return Ok(warning(height, "reward differs from subsidy plus fees"));
             }
             if let Some(issue) = period.check(master, change) {
                 return Ok(Some(issue));
@@ -261,21 +264,32 @@ impl Observations {
                 return Ok(Some(issue));
             }
         }
+        // The reservation debited from the older pool can exceed the
+        // actual spend. Those atoms may still back other old receipts.
+        // Count that uncertainty only on the older side, and check both
+        // sides together against the single public stock.
+        if self.live.values().sum::<u128>() > u128::from(chain.supply().remaining) {
+            return Ok(warning(
+                chain.height(),
+                "unspent wallet claims exceed live backing",
+            ));
+        }
         for (&height, &claims) in &self.live {
             let available = chain
                 .pool_balance(height)
                 .ok_or(Error("missing live pool"))?;
-            if claims > u128::from(available) {
+            let extra = if height == chain.height() { 0 } else { slack };
+            if claims > u128::from(available) + extra {
                 return Ok(warning(height, "unspent wallet claims exceed live pool"));
             }
         }
-        self.check_older_rewards(chain)
+        self.check_older_rewards(chain, slack)
     }
 
     // At a rollover the last rewards of the older period are still locked.
-    // Walk back from the tip, undoing each public migration and the subset
+    // Walk back from the tip, undoing each renewal reservation and the subset
     // of spends we saw. Add other miners' rewards as they become immature.
-    fn check_older_rewards(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
+    fn check_older_rewards(&self, chain: &Ledger, slack: u128) -> Result<Option<ScanWarning>> {
         let Some(start) = super::older_period(chain.first_height(), chain.height()) else {
             return Ok(None);
         };
@@ -284,7 +298,7 @@ impl Observations {
             // Genesis or a pool already discarded at the cutoff.
             return Ok(None);
         };
-        let mut available = u128::from(balance);
+        let mut available = u128::from(balance) + slack;
         let mut required = self.live.get(&boundary).copied().unwrap_or_default();
         let mut reward_height = boundary;
         let current = previous_period(chain.height());
@@ -317,11 +331,19 @@ impl Observations {
             if required > available {
                 return Ok(warning(
                     height,
-                    "migration leaves too little for older claims and immature rewards",
+                    "renewals leave too little for older claims and immature rewards",
                 ));
             }
-            available += migration(master);
-            required += self.changes.get(&height).map_or(0, |c| c.migrated);
+            let spent = self.changes.get(&height).map_or(0, |c| c.migrated);
+            available += if master.pool().has_reservations() {
+                let debit = chain
+                    .spend_debit(height)
+                    .ok_or(Error("missing renewal debit"))?;
+                u128::from(debit.previous).max(spent)
+            } else {
+                renewal_backing(master)
+            };
+            required += spent;
         }
         Ok(None)
     }
@@ -340,8 +362,6 @@ struct Period {
     bootstrap_inputs: usize,
     // One ceiling per height in this period, starting just after its boundary.
     unseen: Vec<u64>,
-    // Upper bounds for unopened outputs in the preceding retained period.
-    previous_unseen: Vec<u64>,
     // Minimum value in other people's payment outputs that cannot mature yet.
     locked_payments: VecDeque<u128>,
     // Two independent necessary conditions for the same payments.
@@ -352,16 +372,6 @@ struct Period {
 }
 
 impl Period {
-    // A source spent in one period cannot be used again as a migration
-    // in the next. Keep the matching and the last period’s source ceilings.
-    fn rollover(self) -> Self {
-        Self {
-            ranked: self.ranked,
-            previous_unseen: self.unseen,
-            ..Self::default()
-        }
-    }
-
     #[cfg(test)]
     fn advance_rewards(&mut self, height: u64, age: u64, reward: u64, outputs: usize, mined: u128) {
         self.advance_with_prover(height, age, reward, outputs, mined, 0)

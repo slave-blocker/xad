@@ -77,7 +77,7 @@ impl Graph<'_> {
                 slots.need_current += usize::from(!older);
                 older_only += usize::from(!current);
             }
-            slots.need_older += older_only.max(usize::from(tx.moved() > 0));
+            slots.need_older += older_only.max(usize::from(tx.is_renewal()));
         }
         slots
     }
@@ -116,9 +116,16 @@ impl Graph<'_> {
             .transpose()?
             .map(|c| c.totals(slots.inputs));
         let least = u128::from(debit.current_minimum);
-        let most = frame.groups.iter().fold(least, |sum, group| {
-            sum + u128::from(group.available - group.prepaid)
-        });
+        let mut most = least;
+        let mut older_max = moved;
+        for group in &frame.groups {
+            let slack = u128::from(group.available - group.prepaid);
+            if group.private_max > 0 {
+                older_max += slack;
+            } else {
+                most += slack;
+            }
+        }
 
         let mut floor = None;
         let mut feasible = false;
@@ -132,7 +139,7 @@ impl Graph<'_> {
             floor.get_or_insert(low.max(least));
             if prior.as_ref().is_none_or(|old| {
                 let (min, max) = old[older];
-                (min..=max).contains(&moved)
+                min <= older_max && moved <= max
             }) {
                 feasible = true;
                 break;

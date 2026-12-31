@@ -1,168 +1,98 @@
-//! A certified batch discloses a total. A solo renewal discloses the
-//! converted value of one receipt. Earlier batch tags stay retired.
+//! Current payments and renewals use the same signed fields. One byte
+//! selects the ring rules. A renewal has no public amount field.
 use super::*;
-use bls12_381::Scalar as Fr;
 
-#[derive(Clone)]
-pub(super) struct Solo {
-    moved: u64,
-    proof: Proof,
-    audit: Fr,
-}
-
-impl Solo {
-    pub(super) fn verify(&self, core: &Core) -> Result<()> {
-        core.verify_debit(self.moved, self.proof)?;
-        compact::check_aggregate(&core.outputs, core.fee, self.moved, self.audit)
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum Projection {
-    Current,
-    Registration(Vec<FerryReservation>),
-    Member(Hash),
-    Batch(Box<renewal::Seal>),
-    Solo(Box<Solo>),
-}
-
-impl Projection {
-    pub(super) fn solo(
-        core: &Core,
-        moved: u64,
-        mask: Scalar,
-        rng: &mut impl CryptoRngCore,
-    ) -> Self {
-        Self::Solo(Box::new(Solo {
-            moved,
-            proof: Proof::prove_debit(&core.projection_message(moved), mask, rng),
-            audit: compact::audit_mask(mask),
-        }))
+impl RingPolicy {
+    pub(super) fn check_rings<'a>(
+        self,
+        view: &impl View,
+        rings: impl IntoIterator<Item = &'a References>,
+    ) -> Result<()> {
+        crate::protocol::validate_rings_with(rings, view.next_height(), view.spend_ages(), self)
     }
 
-    pub(super) fn check_fee(&self, fee: u64) -> Result<()> {
+    pub(crate) fn check_fee(self, fee: u64) -> Result<()> {
+        let minimum = match self {
+            Self::Payment => PAYMENT_FEE,
+            Self::Renewal => RENEWAL_FEE,
+        };
+        check_fee_bounds(fee, minimum)
+    }
+
+    /// The signed fee leaves at least one atom for the new receipt.
+    pub(crate) fn minimum_renewal_debit(self, fee: u64) -> u64 {
         match self {
-            Self::Current => check_payment_fee(fee, 1),
-            Self::Registration(seats) => check_payment_fee(fee, seats.len()),
-            Self::Member(_) => check_fee_bounds(fee, RENEWAL_FEE),
-            Self::Batch(seal) => seal.check_fees(fee),
-            Self::Solo(solo) => {
-                check_fee_bounds(fee, RENEWAL_FEE)?;
-                require(
-                    fee < solo.moved && solo.moved <= crate::amount::CAPACITY,
-                    "invalid public renewal amount",
-                )
-            }
+            Self::Payment => 0,
+            Self::Renewal => fee + 1,
         }
     }
 
-    pub(super) fn check_counts(&self, inputs: usize, outputs: usize) -> Result<()> {
+    pub(crate) fn check_counts(self, inputs: usize, outputs: usize) -> Result<()> {
         let valid = match self {
-            Self::Current => {
-                (1..=PAYMENT_LIMIT).contains(&inputs) && (1..=PAYMENT_LIMIT).contains(&outputs)
+            Self::Payment => {
+                (1..=MAX_INPUTS).contains(&inputs) && (1..=PAYMENT_LIMIT).contains(&outputs)
             }
-            Self::Registration(seats) => {
-                (1..=BATCH_SIZE).contains(&seats.len())
-                    && (1..=PAYMENT_LIMIT).contains(&inputs)
-                    && (1..=PAYMENT_LIMIT).contains(&outputs)
-            }
-            Self::Member(_) | Self::Solo(_) => inputs == 1 && outputs == 1,
-            Self::Batch(_) => inputs == BATCH_SIZE && outputs == BATCH_SIZE,
+            Self::Renewal => (inputs, outputs) == (1, 1),
         };
         require(valid, "invalid transaction dimensions")
     }
 }
 
-impl Encode for Projection {
+impl Encode for RingPolicy {
     fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Current => out.push(0),
-            Self::Member(directory) => {
-                out.push(4);
-                directory.encode(out);
-            }
-            Self::Registration(seats) => {
-                out.push(6);
-                crate::codec::put_list(seats, out);
-            }
-            Self::Batch(seal) => {
-                out.push(8);
-                seal.encode(out);
-            }
-            Self::Solo(solo) => {
-                out.push(9);
-                solo.moved.encode(out);
-                solo.proof.encode(out);
-                solo.audit.encode(out);
-            }
-        }
+        out.push(match self {
+            Self::Payment => 0,
+            Self::Renewal => 10,
+        });
     }
 }
 
-impl Decode for Projection {
+impl Decode for RingPolicy {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         match u8::decode(input)? {
-            0 => Ok(Self::Current),
-            4 => Ok(Self::Member(input.array()?)),
-            6 => Ok(Self::Registration(input.list(BATCH_SIZE)?)),
-            8 => Ok(Self::Batch(Box::new(renewal::Seal::decode(input)?))),
-            9 => Ok(Self::Solo(Box::new(Solo {
-                moved: u64::decode(input)?,
-                proof: Proof::decode(input)?,
-                audit: Fr::decode(input)?,
-            }))),
+            0 => Ok(Self::Payment),
+            10 => Ok(Self::Renewal),
             _ => Err(Error("invalid expiry proof tag")),
         }
     }
 }
 
-impl Core {
-    pub(super) fn old(&self) -> bool {
-        previous_period(self.inputs[0].ids[0].height) != self.boundary
+/// Bound an old receipt using every ring position and the publicly
+/// checked conversion. This calculation never selects a real position.
+pub(crate) fn ring_reserve(
+    ring: &[crate::protocol::OutputId],
+    fee: u64,
+    scale: crate::amount::DecimalScale,
+    mut nominal: impl FnMut(crate::protocol::OutputId) -> Option<u64>,
+) -> Result<u64> {
+    require(ring.len() == crate::RING_SIZE, "missing renewal references")?;
+    let mut largest = 0;
+    for &id in ring {
+        let limit = nominal(id).ok_or(Error("missing renewal limit"))?;
+        require(limit <= crate::amount::CAPACITY, "invalid renewal limit")?;
+        largest = largest.max(limit);
     }
-
-    pub(super) fn projection_message(&self, moved: u64) -> Hash {
-        if self.inputs.len() == 1 {
-            // The solo proof precedes the sender stamp. The stamp covers
-            // that proof, then the owner signs the entire statement.
-            let mut statement = Vec::new();
-            self.write_with_stamp(&mut statement, Stamp::default());
-            return hash(b"renewal/solo/v1", &[&statement, &moved.to_le_bytes()]);
-        }
-        // The batch wire reconstructs these from each passenger's fee and
-        // output. Keep the individual pseudo-outputs bound by this proof
-        // even though the fee list is carried separately in the seal.
-        let mut statement = self.bytes();
-        for input in &self.inputs {
-            input.pseudo.encode(&mut statement);
-        }
-        hash(b"expiry/statement/v7", &[&statement, &moved.to_le_bytes()])
-    }
-
-    pub(super) fn verify_debit(&self, moved: u64, proof: Proof) -> Result<()> {
-        let paid = self
-            .inputs
-            .iter()
-            .fold(Point::IDENTITY, |p, i| p + i.pseudo);
-        proof.verify_debit(&self.projection_message(moved), paid - *H * scalar(moved))
-    }
+    let gross = scale.ratio().divide(largest).0;
+    require(gross > fee, "renewal cannot fund a positive output")?;
+    Ok(gross)
 }
 
 impl Transaction {
-    /// Converted value before the fee, publicly disclosed by a solo renewal.
-    pub fn public_renewal_amount(&self) -> Option<u64> {
-        match &self.projection {
-            Projection::Solo(solo) => Some(solo.moved),
-            _ => None,
+    pub(crate) fn private_reserve(&self, view: &impl View) -> Result<u64> {
+        if !self.is_renewal() {
+            return Ok(0);
         }
+        ring_reserve(self.possible_sources(0), self.fee(), self.scale(), |id| {
+            view.renewal_limit(id)
+        })
     }
 
-    pub fn migration(&self) -> u64 {
-        match self.projection {
-            Projection::Current | Projection::Registration(_) | Projection::Member(_) => 0,
-            Projection::Batch(ref seal) => seal.moved,
-            Projection::Solo(ref solo) => solo.moved,
-        }
+    pub fn is_renewal(&self) -> bool {
+        matches!(self.policy, RingPolicy::Renewal)
+    }
+
+    pub(crate) fn ring_policy(&self) -> RingPolicy {
+        self.policy
     }
 
     pub(crate) fn period_anchor(&self) -> Hash {
@@ -173,22 +103,10 @@ impl Transaction {
         self.core.boundary
     }
 
-    /// A batch is one indivisible group in storage. Each member is a
-    /// separate authorized payment for the block minimum.
-    pub(crate) fn signed_payments(&self) -> usize {
-        match self.projection {
-            Projection::Batch(_) => BATCH_SIZE,
-            _ => 1,
-        }
-    }
-
     pub(super) fn check_period(&self) -> Result<()> {
+        let source = previous_period(self.core.inputs[0].ids[0].height);
         require(
-            self.core.old()
-                == matches!(
-                    self.projection,
-                    Projection::Batch(_) | Projection::Member(_) | Projection::Solo(_)
-                ),
+            (source != self.core.boundary) == self.is_renewal(),
             "older inputs require a renewal",
         )
     }
@@ -202,15 +120,16 @@ mod tests {
     use crate::transaction::tests::Chain;
     use rand_core::OsRng;
 
-    fn disclosure(tx: &mut Transaction) -> &mut Solo {
-        let Projection::Solo(solo) = &mut tx.projection else {
-            panic!("expected solo renewal")
-        };
-        solo
+    #[test]
+    fn only_payment_and_private_renewal_tags_are_valid() {
+        for tag in 0..=u8::MAX {
+            let parsed = RingPolicy::from_bytes(&[tag]);
+            assert_eq!(parsed.is_ok(), matches!(tag, 0 | 10));
+        }
     }
 
     #[test]
-    fn public_renewal_binds_the_converted_amount_fee_and_destination() -> Result<()> {
+    fn solo_renewal_binds_the_converted_amount_fee_and_destination() -> Result<()> {
         let owner = Account::generate(&mut OsRng);
         let mut chain = Chain::new(HISTORY_LIMIT + 1, 100, &owner);
         let ring: References = chain
@@ -223,7 +142,7 @@ mod tests {
         let spend = chain.spend(&owner, ring[0], Action::Ordinary, Role::Ordinary);
         assert_eq!(spend.opening.amount, 1000);
         assert_eq!(spend.units(chain.scale)?, 999);
-        let tx = renew_public(
+        let tx = renew_solo(
             &chain,
             spend,
             ring,
@@ -232,7 +151,17 @@ mod tests {
             WorkLevel::default(),
             &mut OsRng,
         )?;
-        assert_eq!(tx.public_renewal_amount(), Some(999));
+        assert!(tx.is_renewal());
+        assert_eq!(tx.policy.bytes(), [10]);
+        println!(
+            "solo converted v{} signed={} funding={} policy={}",
+            VERSION,
+            tx.bytes().len(),
+            tx.core.proof.funding.as_bytes().len(),
+            tx.policy.bytes().len()
+        );
+        assert_eq!(tx.bytes().len(), 15_306);
+        assert_eq!(tx.core.proof.funding.as_bytes().len(), 12_498);
         assert_eq!(
             tx.outputs()[0]
                 .open(&owner, chain.strand(), Role::Ordinary)
@@ -241,36 +170,15 @@ mod tests {
             1
         );
         let tx = Transaction::from_bytes(&tx.bytes())?;
-        assert!(tx.verify(&chain)?.seats.is_empty());
-        assert!(tx.projection.check_counts(2, 1).is_err());
-        assert!(tx.projection.check_counts(1, 2).is_err());
-        assert!(tx.projection.check_counts(BATCH_SIZE, BATCH_SIZE).is_err());
-        assert!(RenewalSubmission::from_bytes(&tx.bytes()).is_err());
-
-        for moved in [0, tx.fee(), crate::amount::CAPACITY + 1] {
-            let mut bad = tx.clone();
-            disclosure(&mut bad).moved = moved;
-            assert!(bad.verify(&chain).is_err());
-            assert!(Transaction::from_bytes(&bad.bytes()).is_err());
-        }
-        let mut wrong = tx.clone();
-        disclosure(&mut wrong).moved += 1;
-        assert_eq!(
-            wrong.verify(&chain).err(),
-            Some(Error("invalid expiry debit proof"))
-        );
-        let mut wrong = tx.clone();
-        disclosure(&mut wrong).audit += Fr::from(1u64);
-        assert_eq!(
-            wrong.verify(&chain).err(),
-            Some(Error("wrong aggregate funding amount"))
-        );
+        tx.verify(&chain)?;
+        assert!(tx.policy.check_counts(2, 1).is_err());
+        assert!(tx.policy.check_counts(1, 2).is_err());
         let mut wrong = tx.clone();
         wrong.core.fee = PAYMENT_FEE;
         assert!(Transaction::from_bytes(&wrong.bytes()).is_err());
         assert!(wrong.verify(&chain).is_err());
         let mut stripped = tx.clone();
-        stripped.projection = Projection::Current;
+        stripped.policy = RingPolicy::Payment;
         assert!(stripped.verify(&chain).is_err());
         assert!(Transaction::from_bytes(&stripped.bytes()).is_err());
         let mut wrong = tx.clone();
@@ -279,7 +187,6 @@ mod tests {
         let mut altered = tx.clone();
         altered.core.outputs[0] = chain.outputs[&ring[1]].clone();
         assert!(altered.verify(&chain).is_err());
-        chain.parent = [42; 32];
         chain.height += 1;
         tx.verify(&chain)?;
         chain.anchor = [1; 32];

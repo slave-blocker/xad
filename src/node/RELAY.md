@@ -8,23 +8,17 @@ An estimate does not reserve space, contact peers or change a signed bid.
 
 | Example on an empty strand | Relay minimum | Minimum signed total |
 |---|---:|---:|
-| `relay 2 15000` | 1 atom | 1 atom for an ordinary payment or 2 for a public renewal |
-| `relay 2 16039` | 1 atom | 1 atom for a plain 1 → 2 payment |
+| `relay 2 10414` | 1 atom | 1 atom for a payment or 2 for a renewal |
+| `relay 2 14658` | 1 atom | 1 atom for a plain 1 → 2 payment |
+| `relay 2 15306` | 1 atom | 2 atoms for a renewal after a reduction |
 | `relay 2 16385` | 2 atoms | 2 atoms for a payment |
-| `relay 2 20103` | 2 atoms | 2 atoms for a [plain 2 → 2 payment](../../BENCHMARKS.md#wallet-to-block) |
-| `relay 2 712248 2` | 44 atoms | 128 atoms for a [64-member renewal batch](../transaction/RENEWALS.md#closing-a-batch) without a scale reduction |
+| `relay 2 18720` | 2 atoms | 2 atoms for a [plain 2 → 2 payment](../../BENCHMARKS.md#wallet-to-block) |
 
 One atom is 0.0001 XAD. The relay floor is one atom for every started
-16 KiB. A completed renewal batch competes as one transaction using its
-full encoded length, the sum of its signed bids and the **lowest** member
-work level. Each member still pays at least two atoms. The estimate checks
-size and price only. The node checks the actual payment type, weight,
-signed work, proofs and spend conflicts before admission.
-
-Relay compares the full signed fee, including the one atom burned per
-registered seat. The [block builder](templates.rs) ranks by the part
-payable to the miner. A minimum-bid registration can enter an empty
-block even though its miner fee is zero.
+16 KiB. A [renewal](../transaction/RENEWALS.md) must also pay at least
+two atoms. The [block builder](templates.rs) ranks by signed fee per
+byte. The estimate checks size and price only. The node checks payment
+type, weight, signed work, proofs and spend conflicts before admission.
 
 ## Space on each strand
 

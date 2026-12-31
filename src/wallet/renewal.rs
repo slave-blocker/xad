@@ -1,19 +1,10 @@
-//! The caller explicitly chooses either a ferry plan or a signed public
-//! transfer. A ferry retry reuses its exact registration payment.
+//! Renew one older receipt using the owner's keys and passive decoys.
 use super::*;
-use crate::transaction::{FerryRoster, FerrySeat, RenewalSubmission};
-
-pub struct RenewalPlan {
-    seat: FerrySeat,
-    recipient: Address,
-    fee: u64,
-    registration: Option<Transaction>,
-}
 
 impl Wallet {
-    /// Renew one receipt without a ferry. Relaying this transaction reveals
-    /// the converted receipt value, fee and net payment to anyone who sees it.
-    pub fn renew_public(
+    /// Renew privately to this wallet or another one-time destination.
+    /// The public fee and known sources can still imply the amount.
+    pub fn renew(
         &self,
         chain: &Ledger,
         id: OutputId,
@@ -32,7 +23,7 @@ impl Wallet {
             chain.next_spend_ages(),
             &mut OsRng,
         )?;
-        transaction::renew_public(
+        transaction::renew_solo(
             chain,
             spend,
             ring,
@@ -43,58 +34,25 @@ impl Wallet {
         )
     }
 
-    /// Start a self-funded or sponsored renewal. A confirmed registration
-    /// can be reused without authorizing another payment.
-    pub fn renew(
-        &self,
-        chain: &Ledger,
-        id: OutputId,
-        recipient: Address,
-        fee: u64,
-        payer: &Wallet,
-        registration_fee: u64,
-    ) -> Result<RenewalPlan> {
-        let seat = FerrySeat::for_output(chain, id)?;
-        let spend = self.renewal_spend(chain, id, fee)?;
+    fn renewal_spend(&self, chain: &Ledger, id: OutputId, fee: u64) -> Result<Spend> {
+        transaction::check_fee_bounds(fee, transaction::RENEWAL_FEE)?;
         require(
-            spend.units(chain.next_scale())? > fee,
-            "renewal does not cover fee",
+            older_period(chain.first_height(), chain.next_height())
+                == Some(previous_period(id.height)),
+            "renewal requires an output from the previous retained period",
         )?;
-        let registration = if chain.ferry_registered(id) {
-            None
-        } else {
-            require(
-                chain.can_register_for_matching(),
-                "no remaining ferry snapshot before expiry",
-            )?;
-            let pass = transaction::FerryReservation::new(chain, &spend)?;
-            Some(payer.register_ferry(chain, vec![pass], registration_fee)?)
-        };
-        Ok(RenewalPlan {
-            seat,
-            recipient,
-            fee,
-            registration,
+        let output = chain.output(id).ok_or(Error("missing renewal output"))?;
+        let opening = output
+            .open(&self.account, chain.strand(), Role::Ordinary)
+            .ok_or(Error("not a wallet receipt"))?;
+        require(
+            spent_at(chain, &opening).is_none(),
+            "already spent renewal receipt",
+        )?;
+        Ok(Spend {
+            id,
+            action: Action::Ordinary,
+            opening,
         })
-    }
-}
-
-impl RenewalPlan {
-    pub fn seat(&self) -> FerrySeat {
-        self.seat
-    }
-
-    pub fn registration(&self) -> Option<&Transaction> {
-        self.registration.as_ref()
-    }
-
-    pub fn sign(
-        &self,
-        owner: &Wallet,
-        chain: &Ledger,
-        roster: &FerryRoster,
-    ) -> Result<RenewalSubmission> {
-        self.seat.check(chain)?;
-        owner.sign_ferry(chain, roster, self.seat.output(), self.recipient, self.fee)
     }
 }

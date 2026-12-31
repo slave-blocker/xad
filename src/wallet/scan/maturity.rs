@@ -1,6 +1,6 @@
 //! Public upper bounds that survive pruning. Keep the largest mature
 //! amounts, granting that even an already spent output might be available.
-use super::{Observations, Period, ScanWarning, migration, warning};
+use super::{Observations, Period, ScanWarning, renewal_backing, warning};
 use crate::block::SignedMaster;
 use crate::ledger::Ledger;
 use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, SPEND_AGE};
@@ -124,9 +124,9 @@ impl Period {
             .ok_or(Error("missing payment outputs"))?;
         let activity = Activity {
             inputs: master.images().count(),
-            payments: master.signed_payment_count(),
+            payments: master.payment_count(),
             outputs,
-            moved: migration(master),
+            moved: renewal_backing(master),
             fees: u128::from(master.pool().fees()),
         };
         self.payment_limits(
@@ -186,7 +186,7 @@ impl Window {
     }
 
     // k outputs belong to at most k transactions. Give them every spare
-    // input slot and the whole migration, subject to the batch ceiling.
+    // input slot and the whole renewal_backing, subject to the batch ceiling.
     fn capacity(&self, k: usize) -> u128 {
         if k == 0 {
             return 0;

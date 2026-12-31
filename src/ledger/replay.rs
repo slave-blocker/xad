@@ -1,9 +1,9 @@
 //! Retained-history revalidation and transactional branch replacement.
+use super::boundary::Witness;
 use super::{Boundary, Ledger, LiveSupply, Stored};
 use crate::block::{Block, SignedMaster};
 use crate::codec::{Decode, Encode, Reader};
 use crate::difficulty::MAX_BLOCK_BYTES;
-use crate::output::RingRecord;
 use crate::protocol::{HISTORY_LIMIT, RETAIN, Strand};
 use crate::ticket::{RandomX, VerifyWork};
 use crate::{Error, Hash, Result, require};
@@ -354,7 +354,7 @@ impl Ledger {
                 .as_ref()
                 .and_then(|b| b.witnesses.get(&id))
                 .ok_or(Error("missing branch witness"))?;
-            let record = RingRecord::from_bytes(&record.bytes())?;
+            let record = Witness::from_bytes(&record.bytes())?;
             local.check_witness(id, record)?;
             Arc::make_mut(local).witnesses.insert(id, record);
         }
@@ -405,21 +405,10 @@ impl Ledger {
         self.pools = self
             .boundary()
             .map_or_else(Default::default, |b| b.pools.clone());
-        self.ferry_round.take();
-        self.seats.clear();
         self.trail = super::trail::Trail::default();
         for entry in &self.entries {
-            if entry.block.master().height().is_multiple_of(RETAIN) {
-                self.seats.clear();
-            } else {
-                super::ferries::record_changes(
-                    &mut self.seats,
-                    entry.block.master().height(),
-                    entry.block.ferry_changes(),
-                );
-            }
             self.history.record(entry.sample);
-            let trail = self.trail.prepare(&entry.block, &self.pools)?;
+            let trail = self.trail.prepare(&entry.block, self)?;
             self.pools.apply(&entry.block)?;
             self.trail.commit(trail);
         }

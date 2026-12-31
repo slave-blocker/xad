@@ -4,40 +4,16 @@ use crate::protocol::ATOMS_PER_XAD;
 
 // Inputs, outputs, v12 signed bytes, signed bytes, uncompressed proof bytes.
 const SIZES: [(usize, usize, usize, usize, usize); 4] = [
-    (
-        1,
-        1,
-        11_395,
-        by_version(11_224, 10_414),
-        by_version(8_784, 7_968),
-    ),
-    (
-        1,
-        2,
-        16_240,
-        by_version(16_039, 14_658),
-        by_version(13_200, 11_808),
-    ),
-    (
-        2,
-        1,
-        15_572,
-        by_version(15_287, 14_477),
-        by_version(11_664, 10_848),
-    ),
-    (
-        2,
-        2,
-        20_417,
-        by_version(20_103, 18_720),
-        by_version(16_080, 14_688),
-    ),
+    (1, 1, 11_395, 10_414, 7_968),
+    (1, 2, 16_240, 14_658, 11_808),
+    (2, 1, 15_572, 14_477, 10_848),
+    (2, 2, 20_417, 18_720, 14_688),
 ];
 
 // Assemble the signed prefix independently of the transaction encoder.
 fn check_size(tx: &Transaction, old: usize, total: usize, proof_bytes: usize) {
     let mut statement = tx.core.bytes();
-    tx.projection.encode(&mut statement);
+    tx.policy.encode(&mut statement);
     let wire = tx.bytes();
     assert_eq!(wire.len(), total);
     assert!(wire.starts_with(&statement));
@@ -55,10 +31,10 @@ fn check_size(tx: &Transaction, old: usize, total: usize, proof_bytes: usize) {
     assert_eq!(raw.len(), proof_bytes);
     assert_eq!(
         compact::packed::pack(&raw).unwrap().as_bytes(),
-        tx.core.proofs[0].funding.as_bytes()
+        tx.core.proof.funding.as_bytes()
     );
     // The v15 selector and range schedules also reduce the raw proof.
-    let proof_savings = by_version(0, 432 + if tx.core.outputs.len() == 1 { 384 } else { 960 });
+    let proof_savings = 432 + if tx.core.outputs.len() == 1 { 384 } else { 960 };
     assert_eq!(
         old - total,
         19 + 96 * tx.core.inputs.len() + proof_savings + proof_bytes - tx.conservation_bytes()
@@ -72,14 +48,31 @@ fn ordinary_wire_is_canonical_and_signed_without_padding() -> Result<()> {
     let id = *chain.outputs.keys().next().unwrap();
     let spend = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
     let tx = chain.pay(&[spend], vec![Payment::ordinary(owner.address(), 999)]);
-    check_size(
-        &tx,
-        11_395,
-        by_version(11_224, 10_414),
-        by_version(8_784, 7_968),
-    );
+    check_size(&tx, 11_395, 10_414, 7_968);
     let wire = tx.bytes();
-    let end = tx.core.bytes().len() + tx.projection.bytes().len();
+    let end = tx.core.bytes().len() + tx.policy.bytes().len();
+    for version in [0, 14, 16, u8::MAX] {
+        let mut bad = wire.clone();
+        bad[0] = version;
+        assert_eq!(
+            Transaction::from_bytes(&bad).err(),
+            Some(Error("unknown transaction version"))
+        );
+    }
+    for tag in [4, 6, 8, 9] {
+        let mut bad = wire.clone();
+        bad[end - 1] = tag;
+        assert_eq!(
+            Transaction::from_bytes(&bad).err(),
+            Some(Error("invalid expiry proof tag"))
+        );
+    }
+    let mut oversized = wire.clone();
+    oversized[48] = 64;
+    assert_eq!(
+        Transaction::from_bytes(&oversized).err(),
+        Some(Error("invalid input count"))
+    );
     let mut short = wire.clone();
     short.remove(end);
     assert!(Transaction::from_bytes(&short).is_err());
@@ -116,12 +109,12 @@ fn ordinary_wire_is_canonical_and_signed_without_padding() -> Result<()> {
 
     // Every declared proof byte is accounted for. There is no padding
     // budget to borrow from or spill into.
-    let proof = tx.core.proofs[0].funding.as_bytes();
+    let proof = tx.core.proof.funding.as_bytes();
     for length in [proof.len() - 1, proof.len() + 1] {
         let mut malformed = tx.clone();
         let mut bytes = proof.to_vec();
         bytes.resize(length, 0);
-        malformed.core.proofs[0].funding = FundingProof::from_bytes(&bytes)?;
+        malformed.core.proof.funding = FundingProof::from_bytes(&bytes)?;
         assert_eq!(
             Transaction::from_bytes(&malformed.bytes()).err(),
             Some(Error("wrong plain payment size"))
@@ -197,7 +190,7 @@ fn all_plain_sizes_survive_longer_rings_and_a_scale_reduction() {
 
 // A fresh verifier gets only the public reward outputs and the four
 // signed transactions. There is no shared memory or per-session setup.
-#[cfg(feature = "experimental-v15")]
+
 #[test]
 fn v15_verifies_in_a_fresh_process() -> Result<()> {
     use std::io::{Read, Write};
@@ -333,41 +326,30 @@ fn mixed_rings_and_large_bids_keep_the_reward_only_sizes() -> Result<()> {
 }
 
 #[test]
-fn split_marker_round_trips_without_amount_fields() -> Result<()> {
+fn outputs_reject_retired_tags_and_preserve_private_amounts() -> Result<()> {
     let owner = Account::generate(&mut OsRng);
     let strand = Strand::new(0)?;
     let scale = DecimalScale::default();
-    let (mut output, _) =
+    let (output, _) =
         Payment::ordinary(owner.address(), CAPACITY).seal(strand, scale, &mut OsRng)?;
     let mut plain = Vec::new();
     output.write_payment(&mut plain);
-    output.first_split = true;
-    let mut marked = Vec::new();
-    output.write_payment(&mut marked);
-    assert_eq!(marked.len(), 325);
-    assert_eq!(marked.len(), plain.len());
-    // The single position bit is part of the existing type byte.
-    plain[3 * WIDTH + 24] |= 0x80;
-    assert_eq!(plain, marked);
-    let copy = Output::read_payment(&mut Reader::new(&marked), scale)?;
-    assert!(copy.first_split);
+    assert_eq!(plain.len(), 325);
+    let copy = Output::read_payment(&mut Reader::new(&plain), scale)?;
     assert_eq!(
         copy.open(&owner, strand, Role::Ordinary).unwrap().amount,
         CAPACITY
     );
-    let stored = Output::from_bytes(&output.bytes())?;
-    assert!(stored.first_split);
-    let record = stored.record();
+    plain[3 * WIDTH + 24] |= 0x80;
+    assert!(Output::read_payment(&mut Reader::new(&plain), scale).is_err());
+    let record = Output::from_bytes(&output.bytes())?.record();
     let mut wire = record.bytes();
-    // Two Curve41417 points, record tag, debit key, binding and marker.
-    assert_eq!(wire.len(), 2 * WIDTH + 1 + 48 + 96 + 1);
+    assert_eq!(wire.len(), 2 * WIDTH + 1 + 48 + 96);
     assert!(RingRecord::from_bytes(&wire)? == record);
-    assert!(record.credit.unwrap().first_split());
-    *wire.last_mut().unwrap() = 2;
-    assert!(RingRecord::from_bytes(&wire).is_err());
-    wire[2 * WIDTH] = 2;
-    *wire.last_mut().unwrap() = 1;
-    assert!(RingRecord::from_bytes(&wire).is_err());
+    for tag in [2, 3] {
+        wire[2 * WIDTH] = tag;
+        assert!(RingRecord::from_bytes(&wire).is_err());
+    }
     Ok(())
 }
 
@@ -419,13 +401,8 @@ fn private_splits_use_the_same_proof_size_across_rings() -> Result<()> {
         let decoded = Transaction::from_bytes(&wire)?;
         decoded.verify(&chain)?;
         assert_eq!(decoded.bytes(), wire);
-        assert_eq!(decoded.conservation_bytes(), by_version(15_977, 14_594));
-        check_size(
-            &decoded,
-            20_417,
-            by_version(20_103, 18_720),
-            by_version(16_080, 14_688),
-        );
+        assert_eq!(decoded.conservation_bytes(), 14_594);
+        check_size(&decoded, 20_417, 18_720, 14_688);
         assert!(decoded.rings().all(|ring| ring == &index));
         for (account, expected) in [(&recipient, amount), (&owner, change)] {
             let received: Vec<_> = decoded
@@ -447,11 +424,11 @@ fn single_credit_has_a_mandatory_full_range_proof() -> Result<()> {
     let id = *chain.outputs.keys().next().unwrap();
     let spend = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
     let tx = chain.pay(&[spend], vec![Payment::ordinary(owner.address(), 999)]);
-    let proof = tx.core.proofs[0].funding.as_bytes();
-    assert_eq!(proof.len(), by_version(8_728, 7_918));
+    let proof = tx.core.proof.funding.as_bytes();
+    assert_eq!(proof.len(), 7_918);
     let raw = compact::packed::unpack(&tx)?;
     // The old reward-only path would have stopped after the selector.
-    for len in [by_version(3_888, 3_456), raw.len() - 48] {
+    for len in [3_456, raw.len() - 48] {
         let partial = compact::packed::pack(&raw[..len])?;
         assert!(compact::verify(&chain, &tx, &partial).is_err());
     }
@@ -511,7 +488,7 @@ fn debit_serial_and_amount_must_agree_before_trail_work() -> Result<()> {
         );
         // Check the monetary verifier directly, independently of CLSAG,
         // sender work, the range proof and any graph analysis.
-        let proof = &tx.core.proofs[0].funding;
+        let proof = &tx.core.proof.funding;
         compact::verify(&chain, &tx, proof)?;
         let mut wrong = tx.clone();
         wrong.core.fee += 1;

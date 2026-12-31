@@ -9,7 +9,7 @@ use crate::pool::{HEADER_BYTES, SLOT_BYTES};
 use crate::protocol::{
     MIN_BLOCK_OUTPUTS, STRANDS, SpendAges, coinbase_outputs, previous_period, subsidy,
 };
-use crate::transaction::{BATCH_SIZE, MAX_LEVEL, Transaction, WorkLevel};
+use crate::transaction::{MAX_LEVEL, Transaction, WorkLevel};
 use crate::{Hash, Result, require};
 
 pub const SLAVE_TARGET_BYTES: usize = 64 * 1024;
@@ -49,7 +49,6 @@ const STEPS: usize = MAX_LEVEL as usize;
 /// against every prefix. Keep only the tightest ceiling.
 #[derive(Clone, Copy, Default)]
 struct SenderBudget {
-    payload: usize,
     ceiling: Option<usize>,
 }
 
@@ -58,17 +57,11 @@ impl SenderBudget {
         let band = baseline * (STEPS + usize::from(level.level())) / STEPS;
         let prior = self.ceiling.unwrap_or(baseline);
         self.ceiling = Some(band.min(prior + bytes));
-        self.payload += bytes;
     }
 
-    fn allows(&self, weight: usize, baseline: usize, only_batch: bool) -> bool {
+    fn allows(&self, weight: usize, baseline: usize) -> bool {
         if weight > MAX_BLOCK_BYTES {
             return false;
-        }
-        // Keep a single indivisible renewal live on a quiet strand. The
-        // exception covers its payload only, never unrelated transactions.
-        if only_batch && weight <= super::BATCH_BLOCK_FLOOR {
-            return weight <= baseline + self.payload;
         }
         weight <= self.ceiling.unwrap_or(baseline)
     }
@@ -83,36 +76,36 @@ impl Block {
         for tx in self.transactions() {
             budget.add(tx.work_level(), tx.bytes().len(), baseline);
         }
-        let only_batch = self.master().payment_count() == 1 && self.master().renewal_batches() == 1;
         require(
-            budget.allows(weight, baseline, only_batch),
+            budget.allows(weight, baseline),
             "insufficient sender work for block weight",
         )
     }
 }
 
-pub(crate) struct Packing {
+pub(crate) struct Packing<'a> {
+    chain: Option<&'a crate::ledger::Ledger>,
+    pub(super) private_reserve: u64,
+    pub(crate) prover_bound: u64,
     pub(super) height: u64,
     pub(crate) ages: SpendAges,
     pub(super) scale: DecimalScale,
     pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
     fee_budget: u64,
-    has_migration: bool,
     payment_outputs: usize,
     remaining: usize,
     weight: usize,
     baseline: usize,
     budget: SenderBudget,
-    batch_extra: usize,
     priority_left: usize,
     current_bytes: usize,
     target: usize,
 }
 
-impl Packing {
+impl<'a> Packing<'a> {
     pub(crate) fn for_ticket(
-        chain: &crate::ledger::Ledger,
+        chain: &'a crate::ledger::Ledger,
         proof_bytes: usize,
         pays_prover: bool,
     ) -> Self {
@@ -121,23 +114,28 @@ impl Packing {
         let limit = chain.weight_limit().saturating_sub(extra);
         let mut packing = Self::for_chain(chain, limit);
         packing.weight += extra;
+        if pays_prover {
+            packing.prover_bound = crate::protocol::MAX_PROVER_REWARD;
+        }
         packing
     }
 
-    pub(crate) fn for_chain(chain: &crate::ledger::Ledger, limit: usize) -> Self {
+    pub(crate) fn for_chain(chain: &'a crate::ledger::Ledger, limit: usize) -> Self {
         let height = chain.next_height();
         let carry = if height - 1 == previous_period(height) {
             0
         } else {
             chain.pool_balance(chain.height()).expect("retained tip")
         };
-        Self::new(
+        let mut packing = Self::new(
             height,
             limit,
             chain.weight_baseline(),
             chain.next_scale(),
             carry,
-        )
+        );
+        packing.chain = Some(chain);
+        packing
     }
 
     #[cfg(test)]
@@ -152,11 +150,13 @@ impl Packing {
         let weight = fixed + MIN_BLOCK_OUTPUTS * reward_bytes(scale);
         let remaining = limit.min(MAX_BLOCK_BYTES).saturating_sub(weight);
         Self {
+            chain: None,
+            private_reserve: 0,
+            prover_bound: 0,
             height,
             scale,
             ages: SpendAges::default(),
             bodies: Vec::new(),
-            has_migration: false,
             payment_outputs: 0,
             carry,
             fee_budget: u64::MAX - subsidy(height),
@@ -164,7 +164,6 @@ impl Packing {
             weight,
             baseline,
             budget: SenderBudget::default(),
-            batch_extra: super::BATCH_BLOCK_FLOOR.saturating_sub(2 * baseline),
             priority_left: remaining / 4,
             current_bytes: 0,
             target: SLAVE_TARGET_BYTES,
@@ -172,19 +171,7 @@ impl Packing {
     }
 
     pub(crate) fn push_public(&mut self, tx: &Transaction, bytes: usize) -> bool {
-        if self.push(tx, bytes, self.remaining) {
-            return true;
-        }
-        // Exceed the standard limit only for an indivisible batch alone.
-        // Never spend the priority reservation or merge-mining allowance.
-        if self.batch_extra == 0 || !self.bodies.is_empty() || tx.signed_payments() != BATCH_SIZE {
-            return false;
-        }
-        let prior = self.remaining;
-        self.remaining += self.batch_extra;
-        let accepted = self.push(tx, bytes, self.remaining);
-        self.remaining = if accepted { 0 } else { prior };
-        accepted
+        self.push(tx, bytes, self.remaining)
     }
 
     /// Count a fee-ranked winner toward the local peer review limit only
@@ -206,8 +193,7 @@ impl Packing {
         {
             return false;
         }
-        let batch = tx.signed_payments() == BATCH_SIZE;
-        let additional = usize::from(!self.has_migration && tx.migration() > 0);
+        let additional = usize::from(self.private_reserve == 0 && tx.is_renewal());
         let start = self.bodies.is_empty() || self.current_bytes + bytes > self.target;
         let mut cost = bytes + WIDTH * tx.images().count() + additional * SLOT_BYTES;
         if start {
@@ -231,8 +217,23 @@ impl Packing {
         let mut budget = self.budget;
         budget.add(tx.work_level(), bytes, self.baseline);
         let weight = self.weight + cost;
-        if !budget.allows(weight, self.baseline, batch && self.bodies.is_empty()) {
+        if !budget.allows(weight, self.baseline) {
             return false;
+        }
+        if tx.is_renewal() {
+            let Some(chain) = self.chain else {
+                return false;
+            };
+            let Ok(add) = tx.private_reserve(chain) else {
+                return false;
+            };
+            let Some(total) = self.private_reserve.checked_add(add) else {
+                return false;
+            };
+            if !chain.renewals_fit(total, self.ages, self.prover_bound) {
+                return false;
+            }
+            self.private_reserve = total;
         }
         self.budget = budget;
         self.weight = weight;
@@ -247,7 +248,6 @@ impl Packing {
             self.current_bytes = SLAVE_HEADER;
         }
         let last = self.bodies.last_mut().expect("started a slave");
-        self.has_migration |= tx.migration() > 0;
         self.payment_outputs = outputs;
         last.transactions.push(tx.clone());
         self.current_bytes += bytes;

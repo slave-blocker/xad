@@ -10,43 +10,16 @@ pub(super) struct Chain {
     pub(super) ages: crate::protocol::SpendAges,
     pub(super) height: u64,
     pub(super) anchor: Hash,
-    pub(super) parent: Hash,
-    pub(super) difficulty: u64,
     pub(super) scale: DecimalScale,
     pub(super) outputs: BTreeMap<OutputId, Output>,
-    pub(super) seats: BTreeMap<OutputId, FerryState>,
-    // A sparse test parent has no historical masters. Pin the exact
-    // construction and directory instead of accepting arbitrary groups.
-    pub(super) construction: Option<(crate::ledger::FerryCertificate, Hash)>,
 }
 
 impl View for Chain {
-    fn check_construction(
-        &self,
-        proof: crate::ledger::FerryCertificate,
-        _: OutputId,
-        directory: Hash,
-    ) -> Result<()> {
-        require(
-            self.construction == Some((proof, directory)),
-            "incorrect test construction",
-        )
-    }
-
-    fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
-        self.seats.get(&id).copied()
-    }
     fn spend_ages(&self) -> crate::protocol::SpendAges {
         self.ages
     }
     fn strand(&self) -> Strand {
         Strand::new(0).unwrap()
-    }
-    fn tip(&self) -> Hash {
-        self.parent
-    }
-    fn difficulty(&self) -> Result<u64> {
-        Ok(self.difficulty)
     }
     fn period_anchor(&self) -> Hash {
         self.anchor
@@ -64,6 +37,14 @@ impl View for Chain {
             record.credit = Credit::reward(output, 1000);
         }
         Some(record)
+    }
+    fn renewal_limit(&self, id: OutputId) -> Option<u64> {
+        self.outputs.get(&id)?;
+        Some(if id.index < FIRST_PAYMENT_INDEX {
+            1000
+        } else {
+            crate::amount::CAPACITY
+        })
     }
     fn retained_output(&self, id: OutputId) -> Option<&Output> {
         self.outputs.get(&id)
@@ -86,12 +67,8 @@ impl Chain {
             ages: Default::default(),
             height,
             anchor: [0; 32],
-            parent: [0; 32],
-            difficulty: 1,
             scale,
             outputs: BTreeMap::new(),
-            seats: BTreeMap::new(),
-            construction: None,
         };
         for i in 0..RING_SIZE {
             let at = if height <= RETAIN {
@@ -155,7 +132,7 @@ fn check_unpadded(tx: &Transaction) {
     tx.encode_statement(&mut statement);
     assert_eq!(
         statement.len(),
-        tx.core.bytes().len() + tx.projection.bytes().len()
+        tx.core.bytes().len() + tx.policy.bytes().len()
     );
 }
 
@@ -205,7 +182,7 @@ fn sender_work_is_signed_and_cannot_be_upgraded() -> Result<()> {
 
     // Even a freshly solved, valid higher level changes the CLSAG message.
     let mut upgraded = tx.clone();
-    upgraded.core.stamp = Stamp::solve(&tx.core, &tx.projection, WorkLevel::new(3)?)?;
+    upgraded.core.stamp = Stamp::solve(&tx.core, &tx.policy, WorkLevel::new(3)?)?;
     upgraded.check_sender_work()?;
     assert!(upgraded.verify(&chain).is_err());
     Ok(())
@@ -234,7 +211,7 @@ fn payment_and_swap_settlement() {
             },
         ],
     );
-    assert_eq!(tx.migration(), 0);
+    assert!(!tx.is_renewal());
     assert_eq!(tx.core.stamp.bits(), 0);
     check_unpadded(&tx);
     let mut rebid = tx.clone();
@@ -270,14 +247,10 @@ fn payment_and_swap_settlement() {
         check_unpadded(&tx);
         assert_eq!(tx.core.inputs[0].action.lock(), Some(lock));
         assert_eq!(tx.possible_sources(0), &[lock]);
-        assert_eq!(tx.conservation_bytes(), by_version(4_960, 4_580));
+        assert_eq!(tx.conservation_bytes(), 4_580);
         assert_eq!(
             tx.bytes().len(),
-            if role == Role::Claim {
-                by_version(7_480, 7_100)
-            } else {
-                by_version(7_448, 7_068)
-            }
+            if role == Role::Claim { 7_100 } else { 7_068 }
         );
         let mut unknown = tx.bytes();
         // Header, then the complete ranked ring, then the action.
@@ -308,7 +281,7 @@ fn check_swap_balance(chain: &mut Chain, lock: OutputId, mask: Scalar, tx: &Tran
         );
     }
     chain.outputs.get_mut(&lock).unwrap().binding = Some(Box::new(Binding::normalized(400, mask)));
-    let proof = &tx.core.proofs[0].funding;
+    let proof = &tx.core.proof.funding;
     let bytes = compact::packed::unpack(tx).unwrap();
     let range = &bytes[..bytes.len() - 96];
     let incomplete = compact::packed::pack(range).unwrap();
@@ -382,9 +355,10 @@ fn payment_rules_stay_separate_from_one_month_renewal_rings() -> Result<()> {
         height: 1,
         index: i as u32,
     });
-    let member = Projection::Member([3; 32]);
+    let member = RingPolicy::Renewal;
     chain.height = RETAIN;
-    for payment in [Projection::Current, Projection::Registration(Vec::new())] {
+    {
+        let payment = RingPolicy::Payment;
         assert_eq!(
             payment.check_rings(&chain, [&ring]),
             Err(Error("two ring members in one month"))
@@ -401,31 +375,19 @@ fn payment_rules_stay_separate_from_one_month_renewal_rings() -> Result<()> {
         member.check_rings(&chain, [&mixed]),
         Err(Error("ring crosses an expiry period"))
     );
-    chain
-        .seats
-        .extend(ring.map(|id| (id, FerryState::Registered)));
     let spend = chain.spend(&owner, ring[0], Action::Ordinary, Role::Ordinary);
-    let net = spend.units(chain.scale)? - RENEWAL_FEE;
-    let (output, mask) =
-        Payment::ordinary(owner.address(), net).seal(chain.strand(), chain.scale, &mut OsRng)?;
-    let tx = finish(
+    let tx = renew_solo(
         &chain,
-        &[spend],
-        &[ring],
-        vec![output],
-        Zeroizing::new(vec![(net, mask)]),
-        Mode::Member {
-            directory: [3; 32],
-            commitment: [4; 32],
-        },
+        spend,
+        ring,
+        owner.address(),
         RENEWAL_FEE,
         WorkLevel::default(),
         &mut OsRng,
     )?;
     let tx = Transaction::from_bytes(&tx.bytes())?;
-    tx.verify_payment(&chain)?;
+    tx.verify(&chain)?;
     check_unpadded(&tx);
-    assert_eq!(tx.verify(&chain).err(), Some(Error("incomplete renewal")));
     Ok(())
 }
 
@@ -457,30 +419,19 @@ fn old_reward_requires_an_explicit_renewal_even_after_a_reduction() -> Result<()
         Some(Error("older inputs require a renewal"))
     );
     assert_eq!(old.units(chain.scale)?, 999);
-    // A confirmed ring still cannot be settled as an individual member.
-    chain
-        .seats
-        .extend(ring.map(|id| (id, FerryState::Registered)));
-    let (output, mask) = payment.seal(chain.strand(), chain.scale, &mut OsRng)?;
-    let tx = finish(
+    let tx = renew_solo(
         &chain,
-        &[old],
-        &[ring],
-        vec![output],
-        Zeroizing::new(vec![(net, mask)]),
-        Mode::Member {
-            directory: [7; 32],
-            commitment: [3; 32],
-        },
+        old,
+        ring,
+        owner.address(),
         RENEWAL_FEE,
         WorkLevel::default(),
         &mut OsRng,
     )?;
     let tx = Transaction::from_bytes(&tx.bytes())?;
-    tx.verify_payment(&chain)?;
-    assert_eq!(tx.verify(&chain).err(), Some(Error("incomplete renewal")));
-    assert!(Projection::from_bytes(&[1]).is_err());
-    // Simulate inclusion as one member of a verified batch.
+    tx.verify(&chain)?;
+    assert!(RingPolicy::from_bytes(&[1]).is_err());
+    // Simulate inclusion followed by a spend in the new period.
     let current_id = OutputId {
         height: chain.height,
         index: FIRST_PAYMENT_INDEX,
@@ -509,14 +460,14 @@ fn old_reward_requires_an_explicit_renewal_even_after_a_reduction() -> Result<()
         &[current],
         vec![Payment::ordinary(owner.address(), net - PAYMENT_FEE)],
     );
-    assert_eq!(second.migration(), 0);
+    assert!(!second.is_renewal());
     assert!(
         second
             .references()
             .all(|member| member.height > HISTORY_LIMIT)
     );
     let mut mixed = tx.clone();
-    mixed.projection = Projection::Current;
+    mixed.policy = RingPolicy::Payment;
     mixed.core.inputs.push(second.core.inputs[0].clone());
     mixed.auth.push(second.auth[0].clone());
     assert_eq!(
@@ -544,26 +495,15 @@ fn multi_input_payment_and_change() {
         ],
     );
     assert!(tx.outputs().iter().all(|o| o.binding.is_some()));
-    assert!(tx.outputs()[0].first_split);
-    assert!(!tx.outputs()[1].first_split);
-    for i in 0..2 {
-        let mut bad = tx.clone();
-        bad.core.outputs[i].first_split = !bad.core.outputs[i].first_split;
-        assert_eq!(
-            Transaction::from_bytes(&bad.bytes()).err(),
-            Some(Error("wrong credit split marker"))
-        );
-        assert_eq!(
-            compact::verify(&chain, &bad, &tx.core.proofs[0].funding),
-            Err(Error("wrong credit split marker"))
-        );
-    }
+    let mut reordered = tx.clone();
+    reordered.core.outputs.swap(0, 1);
+    assert!(reordered.verify(&chain).is_err());
     let mut broken = tx.clone();
-    broken.core.proofs[0].funding = FundingProof::from_bytes(&[1]).unwrap();
+    broken.core.proof.funding = FundingProof::from_bytes(&[1]).unwrap();
     assert!(broken.verify(&chain).is_err());
     let mut wrong = tx.clone();
     wrong.core.outputs[0].binding = tx.core.outputs[1].binding.clone();
-    assert!(compact::verify(&chain, &wrong, &tx.core.proofs[0].funding).is_err());
+    assert!(compact::verify(&chain, &wrong, &tx.core.proof.funding).is_err());
     let mut bad = tx.clone();
     bad.core.inputs[1].serial = tx.core.inputs[0].serial;
     assert_eq!(bad.effects(&chain).err(), Some(Error("spent debit serial")));
@@ -580,9 +520,9 @@ fn explicit_payment_dimensions_and_single_period() {
     for n in 0..=MAX_INPUTS + 1 {
         for m in 0..=MAX_OUTPUTS + 1 {
             let payment = (1..=2).contains(&n) && (1..=2).contains(&m);
-            assert_eq!(Projection::Current.check_counts(n, m).is_ok(), payment);
+            assert_eq!(RingPolicy::Payment.check_counts(n, m).is_ok(), payment);
             assert_eq!(
-                Projection::Member([0; 32]).check_counts(n, m).is_ok(),
+                RingPolicy::Renewal.check_counts(n, m).is_ok(),
                 (n, m) == (1, 1)
             );
         }

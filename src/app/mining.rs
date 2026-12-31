@@ -45,16 +45,14 @@ impl Console {
                 let seed = decode(seed, 32)?
                     .try_into()
                     .map_err(|_| Error("expected 32-byte seed"))?;
-                self.reclose_ferries();
                 let node = self.network.node(local)?;
-                let mut request = MergeRequest::new(node.tips(), seed, &mut OsRng);
+                let request = MergeRequest::new(node.tips(), seed, &mut OsRng);
                 #[cfg(feature = "paid-checkpoints")]
-                request.bind_checkpoint(node)?;
-                // Only publicly relayed batches can enter the template.
-                let groups = node.renewal_candidates([]);
-                if !groups.is_empty() {
-                    request.bind_renewals(groups)?;
-                }
+                let request = {
+                    let mut request = request;
+                    request.bind_checkpoint(node)?;
+                    request
+                };
                 println!(
                     "Aux {} {}",
                     hex(&MergeRequest::chain_id()),

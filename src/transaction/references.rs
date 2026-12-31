@@ -3,7 +3,6 @@
 use super::*;
 use crate::difficulty::MAX_BLOCK_BYTES;
 use crate::protocol::{FIRST_PAYMENT_INDEX, RETAIN};
-use renewal::LANES;
 
 // PaymentProof::read enforces this lower bound per credit, even for
 // renewals. Reserve every reward slot plus an entire block of credits.
@@ -91,50 +90,6 @@ pub(super) fn decode(input: &mut Reader<'_>, start: u64) -> Result<References> {
         ids.windows(2).all(|pair| pair[0] < pair[1]),
         "unordered or duplicate ring member",
     )?;
-    Ok(ids)
-}
-
-// A completed ferry uses four distinct rings, each exactly 16 times.
-// The directory is sorted, but the two-bit indices preserve signing order.
-const _: () = assert!(LANES == 4 && BATCH_SIZE.is_multiple_of(4));
-
-pub(super) fn encode_batch(inputs: &[Input], start: u64, out: &mut Vec<u8>) {
-    let mut rings: Vec<_> = inputs.iter().map(|input| &input.ids).collect();
-    rings.sort_unstable();
-    rings.dedup();
-    for ring in &rings {
-        encode(ring, start, out);
-    }
-    for group in inputs.chunks_exact(4) {
-        let mut byte = 0;
-        for (i, input) in group.iter().enumerate() {
-            let lane = rings
-                .binary_search_by(|ring| (*ring).cmp(&input.ids))
-                .expect("ring in directory");
-            byte |= (lane as u8) << (2 * i);
-        }
-        out.push(byte);
-    }
-}
-
-pub(super) fn decode_batch(input: &mut Reader<'_>, start: u64) -> Result<Vec<References>> {
-    let rings = (0..LANES)
-        .map(|_| decode(input, start))
-        .collect::<Result<Vec<_>>>()?;
-    require(
-        rings.windows(2).all(|p| p[0] < p[1]),
-        "unordered ferry rings",
-    )?;
-    let mut counts = [0; LANES];
-    let mut ids = Vec::with_capacity(BATCH_SIZE);
-    for &byte in input.take(BATCH_SIZE / 4)? {
-        for i in 0..4 {
-            let lane = usize::from((byte >> (2 * i)) & 3);
-            counts[lane] += 1;
-            ids.push(rings[lane]);
-        }
-    }
-    require(counts == [RING_SIZE; LANES], "incomplete renewal ring")?;
     Ok(ids)
 }
 
@@ -236,43 +191,6 @@ mod tests {
         let mut wire = Vec::new();
         encode(&ids, 0, &mut wire);
         assert_eq!(decode(&mut Reader::new(&wire), 0)?, ids);
-        Ok(())
-    }
-
-    #[test]
-    fn ferry_directory_has_one_encoding_for_each_passenger_order() -> Result<()> {
-        let inputs: Vec<_> = (0..BATCH_SIZE)
-            .map(|i| Input {
-                ids: std::array::from_fn(|j| OutputId {
-                    height: 1 + ((3 * i + 2) % LANES) as u64,
-                    index: FIRST_PAYMENT_INDEX + j as u32,
-                }),
-                action: Action::Ordinary,
-                serial: None,
-                image: Point::IDENTITY,
-                pseudo: Point::IDENTITY,
-                conversion: None,
-            })
-            .collect();
-        let mut bytes = Vec::new();
-        encode_batch(&inputs, 0, &mut bytes);
-        assert_eq!(bytes.len(), 248);
-        let decoded = decode_batch(&mut Reader::new(&bytes), 0)?;
-        assert!(decoded.iter().eq(inputs.iter().map(|input| &input.ids)));
-
-        let mut duplicate = bytes.clone();
-        let len = BYTES;
-        duplicate.copy_within(..len, len);
-        assert_eq!(
-            decode_batch(&mut Reader::new(&duplicate), 0),
-            Err(Error("unordered ferry rings"))
-        );
-        assert!(decode_batch(&mut Reader::new(&bytes[..bytes.len() - 1]), 0).is_err());
-        bytes[LANES * len] ^= 1;
-        assert_eq!(
-            decode_batch(&mut Reader::new(&bytes), 0),
-            Err(Error("incomplete renewal ring"))
-        );
         Ok(())
     }
 }

@@ -1,84 +1,18 @@
-//! The signed payment stamp pays for expansion. Ferry registration and
-//! closing work are independent of the payment's expansion level.
-use super::{Core, Projection, Transaction};
+//! The signed payment stamp pays for expansion.
+use super::{Core, RingPolicy, Transaction};
 use crate::crypto::hash;
-#[cfg(test)]
-use crate::transaction::by_version;
 use crate::{Error, Hash, Result, require};
 
-const WORK: &[u8] = if cfg!(feature = "experimental-v15") {
-    b"sender/work/v15"
-} else {
-    b"sender/work/v14"
-};
-const STATEMENT: &[u8] = if cfg!(feature = "experimental-v15") {
-    b"sender/statement/v15"
-} else {
-    b"sender/statement/v14"
-};
+const WORK: &[u8] = b"sender/work/v15";
+const STATEMENT: &[u8] = b"sender/statement/v15";
 
 pub(crate) const MAX_LEVEL: u8 = 10;
 const BASE_BITS: u32 = 12;
 const COUNTER_BITS: u32 = 28;
-const COOPERATION_BITS: u32 = 12;
-const RESERVATION_BITS: u32 = 12;
-const CLOSING_BITS: u32 = 23;
 const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < COUNTER_BITS);
-const _: () = assert!(RESERVATION_BITS < CLOSING_BITS && CLOSING_BITS < 32);
-const _: () = assert!(BASE_BITS + (MAX_LEVEL as u32) < CLOSING_BITS);
-
 fn meets_target(digest: Hash, bits: u32) -> bool {
     let prefix = u32::from_be_bytes(digest[..4].try_into().expect("four hash bytes"));
     prefix.leading_zeros() >= bits
-}
-
-/// All puzzles take a fixed-size digest so a trial never rehashes a payment.
-#[derive(Clone, Copy)]
-pub(crate) enum FerryWork {
-    // Off-chain only. Neither puzzle is accepted for a reservation or closure.
-    Proposal,
-    Receipt,
-    Reservation,
-    Close,
-}
-
-impl FerryWork {
-    pub(crate) fn check(self, seed: &Hash, nonce: u32) -> Result<Hash> {
-        let (domain, bits, error): (&[u8], _, _) = match self {
-            Self::Proposal => (
-                b"ferry/proposal-work/v1",
-                COOPERATION_BITS,
-                "invalid ferry proposal work",
-            ),
-            Self::Receipt => (
-                b"ferry/receipt-work/v1",
-                COOPERATION_BITS,
-                "invalid ferry receipt work",
-            ),
-            Self::Reservation => (
-                b"renewal/reserve-work/v1",
-                RESERVATION_BITS,
-                "invalid reservation work",
-            ),
-            Self::Close => (
-                b"renewal/close-work/v1",
-                CLOSING_BITS,
-                "invalid renewal closing work",
-            ),
-        };
-        let digest = hash(domain, &[seed, &nonce.to_le_bytes()]);
-        require(meets_target(digest, bits), error)?;
-        Ok(digest)
-    }
-
-    pub(crate) fn solve(self, seed: &Hash) -> Result<(u32, Hash)> {
-        for nonce in 0..=u32::MAX {
-            if let Ok(digest) = self.check(seed, nonce) {
-                return Ok((nonce, digest));
-            }
-        }
-        Err(Error("ferry work nonce space exhausted"))
-    }
 }
 
 /// Level zero requires no payment work. Expansion starts at 13 bits and each
@@ -125,11 +59,11 @@ impl Stamp {
         self.level().accepts(digest)
     }
 
-    pub(super) fn solve(core: &Core, projection: &Projection, level: WorkLevel) -> Result<Self> {
+    pub(super) fn solve(core: &Core, policy: &RingPolicy, level: WorkLevel) -> Result<Self> {
         if level.0 == 0 {
             return Ok(Self::default());
         }
-        let seed = challenge(core, projection);
+        let seed = challenge(core, policy);
         let tag = u32::from(level.0) << COUNTER_BITS;
         for nonce in 0..(1 << COUNTER_BITS) {
             let stamp = Self(tag | nonce);
@@ -142,32 +76,23 @@ impl Stamp {
 }
 
 // Hash the entire unsigned statement once, excluding only the work field.
-// This preserves the full attachment digest or masked-share commitment.
-fn challenge(core: &Core, projection: &Projection) -> Hash {
+fn challenge(core: &Core, policy: &RingPolicy) -> Hash {
     let mut statement = Vec::new();
-    core.write_statement(&mut statement, projection, Stamp::default());
+    core.write_statement(&mut statement, policy, Stamp::default());
     hash(STATEMENT, &[&statement])
 }
 
 impl Transaction {
-    /// An indivisible batch can only use space all its senders authorized.
     pub fn work_level(&self) -> WorkLevel {
-        match &self.projection {
-            Projection::Batch(seal) => seal.level(),
-            _ => self.core.stamp.level(),
-        }
+        self.core.stamp.level()
     }
 
     pub(crate) fn check_sender_work(&self) -> Result<()> {
-        require(
-            !matches!(self.projection, Projection::Batch(_)),
-            "expected individual payment",
-        )?;
-        self.projection.check_fee(self.fee())?;
+        self.policy.check_fee(self.fee())?;
         if self.core.stamp.bits() == 0 {
             return Ok(());
         }
-        let seed = challenge(&self.core, &self.projection);
+        let seed = challenge(&self.core, &self.policy);
         require(self.core.stamp.valid(&seed), "invalid sender work")
     }
 }
@@ -179,31 +104,11 @@ fn sender_work_hashes_the_exact_statement_with_a_zero_stamp() {
     let mut tx = super::tests::closing_payment();
     assert_eq!(tx.core.stamp.bits(), 0);
     let wire = tx.bytes();
-    assert_eq!(wire.len(), by_version(11_224, 10_414));
-    let domain = if cfg!(feature = "experimental-v15") {
-        b"sender/statement/v15"
-    } else {
-        b"sender/statement/v14"
-    };
-    let expected = hash(domain, &[&wire[..by_version(10_234, 9_424)]]);
+    assert_eq!(wire.len(), 10_414);
+    let domain = b"sender/statement/v15";
+    let expected = hash(domain, &[&wire[..9_424]]);
     tx.core.stamp = Stamp(1 << COUNTER_BITS);
-    assert_eq!(challenge(&tx.core, &tx.projection), expected);
-}
-
-#[test]
-fn ferry_work_targets() {
-    for (bits, expected) in [
-        (COOPERATION_BITS, 12),
-        (RESERVATION_BITS, 12),
-        (CLOSING_BITS, 23),
-    ] {
-        let mut digest = [0xff; 32];
-        let limit = u32::MAX >> expected;
-        digest[..4].copy_from_slice(&limit.to_be_bytes());
-        assert!(meets_target(digest, bits));
-        digest[..4].copy_from_slice(&(limit + 1).to_be_bytes());
-        assert!(!meets_target(digest, bits));
-    }
+    assert_eq!(challenge(&tx.core, &tx.policy), expected);
 }
 
 #[test]

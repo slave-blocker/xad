@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// Several amount ranks can use different prefixes of one sorted list.
-/// Store the alternatives once, including for a complete renewal batch.
+/// Store each list of alternative funding sources once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Choices {
     ids: Rc<[OutputId]>,

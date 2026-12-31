@@ -182,7 +182,7 @@ pub const fn subsidy(height: u64) -> u64 {
 }
 
 /// Every non-genesis master pays at least one reward. Count all payment
-/// outputs, including change and every member of a renewal batch.
+/// outputs, including change and renewed receipts.
 pub const fn coinbase_outputs(payment_outputs: usize) -> usize {
     if cfg!(feature = "paid-checkpoints") {
         MIN_BLOCK_OUTPUTS
@@ -393,8 +393,7 @@ pub(crate) fn monthly_rings(start: u64, at: u64) -> bool {
         > RETAIN - BLOCKS_PER_MONTH + REWARD_AGE
 }
 
-/// Ordinary payments and registration funding follow the monthly rule.
-/// Renewal rings use the older period. Only ferry participants register.
+/// Payments use current-period rings. Renewals use the older period.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RingPolicy {
     Payment,

@@ -48,12 +48,10 @@ struct BodyCaps {
 }
 
 impl BodyCaps {
-    fn include(&mut self, cap: u128, minimum: u64, payments: usize) {
+    fn include(&mut self, cap: u128, minimum: u64) {
         if cap >= u128::from(minimum) {
-            // Each batch member can pay a different buyer. In isolation
-            // each buyer can observe up to the entire group ceiling.
-            self.possible += payments as u128;
-            self.gross += cap * payments as u128;
+            self.possible += 1;
+            self.gross += cap;
         }
     }
 }
@@ -108,12 +106,7 @@ impl Limits {
             .ok_or(Error("missing retained payment records"))?
         {
             let cap = self.payment_cap(chain, tx, ceilings);
-            let payments = if tx.migration() > 0 {
-                tx.sources().len()
-            } else {
-                1
-            };
-            caps.include(cap, minimum, payments);
+            caps.include(cap, minimum);
         }
         Ok(caps)
     }
@@ -121,12 +114,14 @@ impl Limits {
     // Public ceilings dominate each buyer's private ones. Grant every
     // hidden current source its height's maximum, even if already spent.
     fn payment_cap(&self, chain: &Ledger, tx: FundingPayment<'_>, ceilings: &[u64]) -> u128 {
-        let boundary = tx.boundary;
-        let public = Observations::default();
-        let slots = tx.sources().len() - usize::from(tx.migration() > 0);
-        let ceiling = |id| public.current_ceiling(chain, id, ceilings, boundary, u64::MAX);
-        let matched = Sources::current_maximum(tx, slots, ceiling);
-        let funds = u128::from(tx.migration()) + matched.min(self.window.mature_total(slots));
+        let funds = if tx.private_max > 0 {
+            u128::from(tx.private_max)
+        } else {
+            let public = Observations::default();
+            let slots = tx.sources().len();
+            let ceiling = |id| public.current_ceiling(chain, id, ceilings, tx.boundary, u64::MAX);
+            Sources::current_maximum(tx, slots, ceiling).min(self.window.mature_total(slots))
+        };
         funds
             .saturating_sub(u128::from(tx.fee()))
             .min(u128::from(self.batch))
@@ -212,8 +207,8 @@ fn compute_bound(
             history = History::default();
         }
         require(
-            master.pool().miner_fees().checked_add(subsidy(height)) == Some(master.reward()),
-            "reward differs from subsidy plus unburned fees",
+            master.pool().fees().checked_add(subsidy(height)) == Some(master.reward()),
+            "reward differs from subsidy plus fees",
         )?;
         // Start warming up at the period boundary even for a short query.
         period.advance_with_prover(
@@ -256,7 +251,7 @@ fn compute_bound(
 mod tests {
     use super::*;
     use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId};
-    use crate::transaction::{BATCH_SIZE, MIN_BATCH_FEE};
+    use crate::transaction::RENEWAL_FEE;
     use crate::wallet::scan::maturity::Activity;
 
     #[test]
@@ -303,24 +298,27 @@ mod tests {
     }
 
     #[test]
-    fn a_renewal_batch_can_pay_64_buyers() -> Result<()> {
-        let net = BATCH_SIZE as u64 * 99;
-        let moved = net + MIN_BATCH_FEE;
-        let activity = Activity {
-            inputs: BATCH_SIZE,
-            payments: BATCH_SIZE,
-            outputs: BATCH_SIZE,
-            moved: moved.into(),
-            fees: u128::from(MIN_BATCH_FEE),
-        };
-        for buyers in [1, BATCH_SIZE as u64] {
+    fn each_solo_renewal_contributes_at_most_one_sale() -> Result<()> {
+        for count in [1, 2, 16] {
+            let net = count as u64 * 99;
+            let fees = count as u64 * RENEWAL_FEE;
+            let moved = net + fees;
+            let activity = Activity {
+                inputs: count,
+                payments: count,
+                outputs: count,
+                moved: moved.into(),
+                fees: fees.into(),
+            };
             let limits = Period::default().payment_limits(SPEND_AGE, moved, activity)?;
             let mut caps = BodyCaps::default();
-            caps.include(net.into(), 99, BATCH_SIZE);
+            for _ in 0..count {
+                caps.include(99, 99);
+            }
             let mut history = History::default();
-            history.advance(limits, buyers, 99, Some(caps));
-            assert_eq!(history.sales.total(), BATCH_SIZE as u128);
-            assert_eq!(history.gross.total(), u128::from(net * buyers));
+            history.advance(limits, count as u64, 99, Some(caps));
+            assert_eq!(history.sales.total(), count as u128);
+            assert_eq!(history.gross.total(), u128::from(net));
         }
         Ok(())
     }

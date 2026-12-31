@@ -1,7 +1,7 @@
 # Full-range payment size experiments
 
-The node defaults to [v14](../../src/transaction/WORK.md#version-14-wire-format).
-The opt-in `experimental-v15` build uses the same range schedules as the
+The node uses [v15](../../src/transaction/WORK.md#version-15-wire-format).
+It uses the same range schedules as the
 ternary trial below. Its [selector](../../src/transaction/fail_stop/funding/link/compact/tables.rs)
 also reconstructs three header points from two fresh public points
 and 257 checked triples. This saves another 238 or 239 signed bytes.

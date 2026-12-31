@@ -6,8 +6,9 @@ use crate::ledger::{Ledger, PoolLedger};
 use crate::protocol::{SpendAges, previous_period};
 use crate::{Error, Result, require};
 
-/// Gross public debits, in the units of the master that paid them.
-/// Current-period turnover can be hidden, so its debit is a minimum.
+/// Gross debit minima in the units of the master that paid them.
+/// Private renewals contribute their fee and one guaranteed net atom.
+/// Exact deductions of public backing are in the signed master.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Spend {
     pub previous: u64,
@@ -84,7 +85,7 @@ fn reduced_hold(frame: &Frame, ratio: Ratio) -> u64 {
 }
 
 impl Trail {
-    pub(super) fn spend_pool(
+    pub(in crate::ledger) fn spend_pool(
         &self,
         next_height: u64,
         ages: SpendAges,

@@ -1,7 +1,7 @@
 //! Total distance to the nearest reward multiple cannot grow when amounts
 //! are added. Fees, migration and splits have explicit allowances even if
 //! all payment bodies are gone. No positive lower bound on outputs is used.
-use super::{ScanWarning, maturity::Limits, migration, warning};
+use super::{ScanWarning, maturity::Limits, renewal_backing, warning};
 use crate::block::SignedMaster;
 use crate::protocol::{MINER_SHARE, RETAIN, subsidy};
 use crate::{Error, Result};
@@ -51,7 +51,8 @@ impl Budget {
         // A single output inherits the distances of the inputs, plus
         // at most the fee. Each extra split can add at most one unit.
         let step = u128::from(unit(height));
-        let increase = migration(master) + u128::from(master.pool().fees()) + extra as u128 * step;
+        let increase =
+            renewal_backing(master) + u128::from(master.pool().fees()) + extra as u128 * step;
         // Even a completely unknown output is at most half a step away.
         self.allowance += increase.min(outputs as u128 * (step / 2));
         self.visible = self

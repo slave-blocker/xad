@@ -12,15 +12,11 @@ use crate::{Error, Hash, Result, require};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-// Each validator has its own full and pruned snapshot formats.
-const FORMATS: (&[u8; 8], &[u8; 8]) = match (
-    cfg!(feature = "experimental-v15"),
-    cfg!(feature = "paid-checkpoints"),
-) {
-    (false, false) => (b"XADDEV19", b"XADLOC19"),
-    (false, true) => (b"XADDEV20", b"XADLOC20"),
-    (true, false) => (b"XADDEV21", b"XADLOC21"),
-    (true, true) => (b"XADDEV22", b"XADLOC22"),
+// Old snapshots do not carry the same validation rules or pruned records.
+const FORMATS: (&[u8; 8], &[u8; 8]) = if cfg!(feature = "paid-checkpoints") {
+    (b"XADDEV28", b"XADLOC28")
+} else {
+    (b"XADDEV27", b"XADLOC27")
 };
 const MAGIC: &[u8; 8] = FORMATS.0;
 const LOCAL_MAGIC: &[u8; 8] = FORMATS.1;
@@ -125,11 +121,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // Pruning removes the sender work and settlement proofs. The local pin
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
-    let domain = if cfg!(feature = "experimental-v15") {
-        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/packed/v21"
-    } else {
-        b"snapshot/compact/sender-work/swap-balance/certified-ferries/fixed-ranges/packed/v19"
-    };
+    let domain = b"snapshot/compact/private-renewals/v15/2";
     hash(domain, &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes])
 }
 
@@ -354,7 +346,7 @@ fn rejects_other_snapshot_formats_and_local_pins() -> Result<()> {
     let mut bytes = Vec::new();
     let mut local = node.snapshot(&mut bytes)?;
     let manifest = read_manifest(&mut bytes.as_slice(), &local)?;
-    for version in 17..=22 {
+    for version in 17..=28 {
         let other = format!("XADDEV{version}");
         let other_local = format!("XADLOC{version}");
         if other.as_bytes() == MAGIC {

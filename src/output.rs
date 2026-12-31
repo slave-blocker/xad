@@ -270,7 +270,6 @@ pub struct Output {
     lock: Option<Box<(Terms, Delivery)>>,
     pub(crate) invoice: Option<Hash>,
     pub(crate) binding: Option<Box<Binding>>,
-    pub(crate) first_split: bool,
     pub(crate) debit: Option<Box<G1>>,
 }
 
@@ -303,8 +302,7 @@ impl Encode for RingRecord {
         self.value.encode(out);
         self.destination.encode(out);
         if let Some(credit) = self.credit {
-            // Version 11 credits have a split marker and no amount interval.
-            3u8.encode(out);
+            4u8.encode(out);
             credit.encode(out);
         } else if let Some((terms, refund)) = self.lock {
             1u8.encode(out);
@@ -321,9 +319,9 @@ impl Decode for RingRecord {
         let value = Point::decode(input)?;
         let destination = Point::decode(input)?;
         let tag = u8::decode(input)?;
-        let credit = (tag == 3).then(|| Credit::decode(input)).transpose()?;
+        let credit = (tag == 4).then(|| Credit::decode(input)).transpose()?;
         let lock = match tag {
-            0 | 3 => None,
+            0 | 4 => None,
             1 => Some((Terms::decode(input)?, Point::decode(input)?)),
             _ => return Err(Error("invalid ring record")),
         };
@@ -384,7 +382,6 @@ impl Payment {
                 lock,
                 debit: None,
                 invoice: None,
-                first_split: false,
                 binding: Some(Box::new(Binding::normalized(self.amount, mask))),
             },
             mask,
@@ -434,7 +431,6 @@ impl Payment {
                     *keys.offset,
                 ))),
                 invoice: None,
-                first_split: false,
                 binding: Some(Box::new(Binding::normalized(self.amount, mask))),
             },
             mask,
@@ -455,23 +451,6 @@ fn reward_value(amount: u64) -> Point {
 }
 
 impl Output {
-    // Ferries keep the two positions of an ordinary split separate.
-    // Position is assigned after shuffling and is independent of ownership.
-    pub(crate) fn is_split(outputs: &[Self]) -> bool {
-        outputs.len() == 2 && outputs.iter().all(|o| o.lock.is_none())
-    }
-
-    pub(crate) fn check_split_markers(outputs: &[Self]) -> Result<()> {
-        let split = Self::is_split(outputs);
-        require(
-            outputs
-                .iter()
-                .enumerate()
-                .all(|(i, o)| o.first_split == (i == 0 && split)),
-            "wrong credit split marker",
-        )
-    }
-
     pub fn scale(&self) -> DecimalScale {
         self.scale
     }
@@ -590,7 +569,6 @@ impl Output {
             recipient,
             lock: None,
             invoice: None,
-            first_split: false,
             binding: None,
             debit: Some(Box::new(serial::destination(to.debit, offset))),
         })
@@ -601,7 +579,6 @@ impl Output {
             self.lock.is_none()
                 && self.invoice.is_none()
                 && self.binding.is_none()
-                && !self.first_split
                 && amount > 0
                 && self.value == reward_value(amount),
             "incorrect miner reward",
@@ -627,14 +604,10 @@ impl Output {
     }
 }
 
-// Keep the public coinbase encoding stable. Tags 8 through 13 belong
-// to retired payment formats. Only ordinary and invoice outputs can
-// carry the first-position bit used for ferry grouping.
 const REWARD: u8 = 7;
 const PAYMENT: u8 = 14;
 const INVOICE: u8 = 15;
 const LOCK: u8 = 16;
-const FIRST_SPLIT: u8 = 0x80;
 
 impl Encode for Output {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -652,16 +625,15 @@ impl Encode for Output {
 
 impl Output {
     fn write_details(&self, out: &mut Vec<u8>) {
-        let marker = if self.first_split { FIRST_SPLIT } else { 0 };
         if let Some(nonce) = self.invoice {
-            (INVOICE | marker).encode(out);
+            INVOICE.encode(out);
             nonce.encode(out);
         } else if let Some(lock) = &self.lock {
             LOCK.encode(out);
             lock.0.encode(out);
             lock.1.encode(out);
         } else {
-            (PAYMENT | marker).encode(out);
+            PAYMENT.encode(out);
         }
         self.binding.as_ref().expect("private payment").encode(out);
         if let Some(key) = &self.debit {
@@ -705,11 +677,9 @@ impl Output {
         recipient: Delivery,
         scale: DecimalScale,
     ) -> Result<Self> {
-        let wire = u8::decode(input)?;
-        let first_split = wire & FIRST_SPLIT != 0;
-        let tag = wire & !FIRST_SPLIT;
+        let tag = u8::decode(input)?;
         require(
-            matches!(tag, PAYMENT | INVOICE) || (!first_split && matches!(tag, REWARD | LOCK)),
+            matches!(tag, PAYMENT | INVOICE | REWARD | LOCK),
             "unsupported output format",
         )?;
         require(
@@ -736,7 +706,6 @@ impl Output {
             lock,
             invoice,
             binding,
-            first_split,
         })
     }
 }

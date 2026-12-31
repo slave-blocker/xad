@@ -6,17 +6,18 @@ use crate::transaction::Transaction;
 use crate::{Error, Result, require};
 use std::collections::BTreeMap;
 
-fn transfers<'a>(mut transactions: impl Iterator<Item = &'a Transaction>) -> Result<(u64, u64)> {
-    transactions.try_fold((0u64, 0u64), |(moved, burned), tx| {
-        Ok((
-            moved
-                .checked_add(tx.migration())
-                .ok_or(Error("migration overflow"))?,
-            burned
-                .checked_add(tx.registration_burn())
-                .ok_or(Error("registration burn overflow"))?,
-        ))
-    })
+fn check_reserve<'a>(
+    reserve: u64,
+    mut transactions: impl Iterator<Item = &'a Transaction>,
+) -> Result<()> {
+    let minimum = transactions.try_fold(0u64, |sum, tx| {
+        sum.checked_add(tx.ring_policy().minimum_renewal_debit(tx.fee()))
+            .ok_or(Error("reservation overflow"))
+    })?;
+    require(
+        (minimum == 0) == (reserve == 0) && reserve >= minimum,
+        "invalid private reservation",
+    )
 }
 
 impl MasterPool {
@@ -24,40 +25,41 @@ impl MasterPool {
         height: u64,
         carry: u64,
         fees: u64,
+        reserve: u64,
         transactions: impl Iterator<Item = &'a Transaction>,
     ) -> Result<Self> {
         let boundary = previous_period(height);
-        let (moved, burned) = transfers(transactions)?;
+        check_reserve(reserve, transactions)?;
         let mut entries = BTreeMap::new();
         if carry > 0 {
             require(height > boundary + 1, "unexpected period carry")?;
             entries.insert(height - 1, carry);
         }
-        if moved > 0 {
+        if reserve > 0 {
             require(boundary != 0, "no preceding period")?;
-            entries.insert(boundary, moved);
+            entries.insert(boundary, reserve);
         }
         let mut pool = Self {
             created: 0,
+            reserved: reserve > 0,
             prover: 0,
             entries,
             fees,
-            burned,
         };
         pool.created = pool
             .withdrawn()?
             .checked_add(subsidy(height))
-            .and_then(|n| n.checked_sub(burned))
             .ok_or(Error("pool balance overflow"))?;
         pool.check_balance(height, fees)?;
         Ok(pool)
     }
 
-    /// The transaction proofs bind the migration. Independently, the integer
+    /// The transaction proofs bind each private debit. Independently, the integer
     /// ledger checks the carry and available balance before accepting a master.
     pub(crate) fn check_migrations<'a>(
         &self,
         height: u64,
+        reserve: u64,
         transactions: impl Iterator<Item = &'a Transaction>,
     ) -> Result<()> {
         let prior = self
@@ -65,8 +67,8 @@ impl MasterPool {
             .get(&previous_period(height))
             .copied()
             .unwrap_or_default();
-        let (moved, burned) = transfers(transactions)?;
-        require(prior == moved, "incorrect period migration")?;
-        require(burned == self.burned, "incorrect registration burn")
+        check_reserve(reserve, transactions)?;
+        require(self.reserved == (reserve > 0), "incorrect reservation flag")?;
+        require(prior == reserve, "incorrect period migration")
     }
 }

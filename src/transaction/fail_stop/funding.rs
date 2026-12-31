@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock};
 mod benchmark;
 pub(crate) mod compact;
 mod link;
-#[cfg(feature = "experimental-v15")]
+
 mod parameters;
 pub(crate) mod serial;
 use serial::Serial;
@@ -294,7 +294,7 @@ impl FundingProof {
     // before recording any result or forwarding the payment.
     pub(crate) fn verify(&self, chain: &Ledger, tx: &Transaction) -> Result<()> {
         require(
-            tx.core.proofs.len() == 1 && tx.core.proofs[0].nonce == self.nonce(),
+            tx.core.proof.nonce == self.nonce(),
             "different funding attachment",
         )?;
         require(
@@ -312,7 +312,11 @@ impl FundingProof {
         };
         let mut reader = Reader::new(&self.0);
         let mut balance = Binding::public(0) - Binding::public(tx.fee());
-        let mut prior = Binding::public(0) - Binding::public(tx.migration());
+        require(
+            !tx.is_renewal(),
+            "unsupported funding attachment on private renewal",
+        )?;
+        let mut prior = Binding::public(0);
         for item in &tx.core.inputs {
             let debit = Debit::read(&mut reader, &item.ids, &context)?;
             let serial = item.serial.ok_or(Error("missing funding serial"))?;
@@ -463,7 +467,8 @@ pub(crate) fn pay(
         &rings,
         outputs,
         openings,
-        Mode::Payment(extra.nonce()),
+        RingPolicy::Payment,
+        Some(extra.nonce()),
         fee,
         level,
         rng,

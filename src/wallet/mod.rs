@@ -1,12 +1,7 @@
 //! A wallet has one set of private keys, but separate balances, inputs,
 //! change and settlement transactions for each of the eight strands.
-mod ferries;
-pub use ferries::FerryCandidate;
 mod funding;
-mod readiness;
-pub use readiness::{FerryReadiness, READINESS_TTL_MS};
 mod renewal;
-pub use renewal::RenewalPlan;
 mod scan;
 pub use scan::{SaleBound, ScanReport, ScanWarning, sale_bound};
 pub mod swap;
@@ -56,7 +51,7 @@ pub struct Coin {
     pub last_spend_height: u64,
     /// Available for an ordinary payment in the current period.
     pub spendable: bool,
-    /// Mature older receipt that can cover a public renewal or a ferry settlement.
+    /// Mature older receipt that can cover a private renewal.
     pub renewable: bool,
 }
 
@@ -429,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_batch_period_uses_retained_labels_on_each_pass() {
+    fn previous_renewal_period_uses_retained_labels_on_each_pass() {
         let at = LOOP_START + 1;
         for (end, other) in [(LOOP_START, MAX_HEIGHT), (MAX_HEIGHT, LOOP_START)] {
             let first = end - RETAIN + 1;

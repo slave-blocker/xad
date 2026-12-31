@@ -3,10 +3,6 @@
 mod admission;
 pub use admission::RelayQuote;
 pub(crate) mod choice;
-mod ferries;
-pub(crate) use ferries::FerryReceipt;
-pub use ferries::{FerryProposal, FerryReputation, FerryService};
-mod ferry_evidence;
 mod funding;
 mod history;
 pub(crate) mod maturity;
@@ -206,30 +202,6 @@ impl Node {
         self.router.strand_reputation(peer, strand)
     }
 
-    /// Fill unused ticket slots by public fee rate across all strands.
-    /// Closed groups collected locally can be supplied before the search.
-    pub fn renewal_candidates(&self, local: impl IntoIterator<Item = Hash>) -> Vec<Hash> {
-        let mut ids = std::collections::BTreeSet::new();
-        let mut bids: Vec<_> = self
-            .pools
-            .iter()
-            .flat_map(|pool| pool.entries.values())
-            .filter(|entry| entry.embargo.is_none())
-            .filter_map(|entry| {
-                let id = entry.tx.renewal_commitment()?;
-                Some((id, (entry.tx.fee(), entry.bytes)))
-            })
-            .collect();
-        bids.sort_by(|a, b| templates::bid_order(a.1, b.1));
-        for id in local.into_iter().chain(bids.into_iter().map(|(id, _)| id)) {
-            ids.insert(id);
-            if ids.len() == crate::ticket::MAX_RENEWALS {
-                break;
-            }
-        }
-        ids.into_iter().collect()
-    }
-
     pub fn inventory(&self, strand: Strand) -> Inventory {
         let pool = &self.pools[strand.index()];
         Inventory::new(
@@ -388,16 +360,11 @@ impl Node {
         };
         let ages = self.history.ticket_ages(strand, chain.next_height(), tips);
         #[cfg(feature = "paid-checkpoints")]
-        let pays_prover = solution.candidate.prover_reward > 0;
+        let prover = solution.candidate.prover_reward;
         #[cfg(not(feature = "paid-checkpoints"))]
-        let pays_prover = false;
-        let (packing, _) = self.pools[strand.index()].select(
-            chain,
-            solution.extra_bytes(),
-            pays_prover,
-            solution.ticket().renewals(),
-            ages,
-        );
+        let prover = 0;
+        let (packing, _) =
+            self.pools[strand.index()].select(chain, solution.extra_bytes(), prover, ages);
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
         #[cfg(feature = "paid-checkpoints")]
         chain.resolve_checkpoint(block.master(), block.checkpoint_statement())?;
@@ -411,7 +378,7 @@ impl Node {
         let bytes = block.bytes().len();
         block.check_sender_budget(bytes, chain.weight_baseline())?;
         require(
-            bytes <= block.master().weight_limit(chain.weight_limit()),
+            bytes <= chain.weight_limit(),
             "assembled block exceeds weight",
         )?;
         Ok(block)

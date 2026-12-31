@@ -5,10 +5,12 @@ A serial answers **can this source pay twice?** The amount equations answer
 survives this master?** All three checks matter. A graph of possible
 sources cannot establish the amount of a private receipt by itself.
 
-The [illustrated report](../../research/serial-conservation/XAD-Serial-Conservation.pdf)
-walks through the argument. The [Lean package](../../research/serial-conservation/README.md)
-includes the [main theorem](../../research/serial-conservation/Xad.lean),
-its assumptions and instructions for replaying the proofs.
+The [earlier report](../../research/serial-conservation/XAD-Serial-Conservation.pdf)
+and [Lean package](../../research/serial-conservation/README.md) cover
+the original serial accounting model. The [reservation model](../../research/renewal-inference/Reservation.lean)
+separates the public backing in v15 from the exact hidden transfers.
+These models assume checked equations and records. They do not certify
+the Rust implementation or every cryptographic assumption.
 
 ## Claim and assumptions
 
@@ -19,20 +21,18 @@ Assume the miner and checkpoint rewards are the amounts authorized by
 the issuance rules. For a node starting after a cut, this includes a
 correctly validated boundary and its source records.
 
-Under these conditions, the total value of outstanding monetary credits
-on each strand is bounded by the sum of its two public balances. This
-argument permits a spender who knows every secret. It does not use
-computational difficulty, CLSAG unforgeability, Bulletproofs+ soundness
-or the secrecy of any setup value to establish the amount equations.
-It says nothing about who can authorize a spend, privacy or availability.
+Also assume the monetary equations bind each accepted credit to one
+integer value, each debit consumes a distinct valid source, and the
+public limit for every ring position covers its true value. Under these
+conditions the total outstanding credits on a strand are bounded by the
+sum of the public budgets. Who can authorize a spend, privacy and renewal
+availability are separate questions.
 
-In particular, knowing the scalar relationships between the Bulletproofs+
-generators does not change this supply bound. For ordinary payments,
-[`verify_payment`](../transaction.rs) checks the [range proof](../crypto/range.rs)
+The [payment verifier](../transaction.rs) checks the [range proof](../crypto/range.rs)
 and the [monetary proof](../transaction/fail_stop/funding/compact.rs)
-separately. The Lean model uses the monetary equations. It still requires
-the fixed, nondegenerate [monetary encoding](../../research/serial-conservation/Xad/Encoding.lean)
-described below. The theorem does not establish Bulletproofs+ soundness.
+separately. The earlier theorem uses a fixed, nondegenerate
+[monetary encoding](../../research/serial-conservation/Xad/Encoding.lean).
+The reservation argument below assumes valid funding relations.
 
 There is a separate, unconditional integer identity **for the public
 accounts** given the public inputs. If history can be substituted, an
@@ -152,18 +152,15 @@ kept × old = before × (new + fee) + remainder
 ```
 
 This is exact floor division. Each amount, fee and ratio component is
-bounded by strand capacity `C`. Even `2 C² + C < 2^78` and a ferry sum
-of 64 credits plus its fee is at most `65 C`. The scalar modulus exceeds
-`2^254`. The equalities above cannot wrap around that modulus.
-[Solo renewals](../transaction/expiry.rs) and [ferries](../transaction/renewal.rs)
-also check the aggregate binding against the public gross migration.
-Every ferry member has its own payment proof and serial.
+bounded by strand capacity `C`. The intermediate values satisfy
+`2 C² + C < 2^78`. The scalar modulus exceeds `2^254`.
 
 ## 3. Induct over the public accounts
 
-Let `P,Q` be the previous and current balances, `M` gross renewals,
-`F` all transaction fees, `B` registration burns and `J` authorized
-issuance. The [miner schedule](../protocol.rs) pays 264,000 atoms at
+Let `P,Q` be the previous and current public budgets, `D` the sum of
+renewal reservations, `M` the actual converted amounts spent in those
+renewals, `F` all transaction fees and `J` authorized issuance.
+The [miner schedule](../protocol.rs) pays 264,000 atoms at
 heights 1 through 691,200 and 6,000 per master thereafter. On the paid
 network, [coverage](../zerosync/consensus.rs) is recomputed against the
 ticket's eight histories and the prior settled checkpoint. The
@@ -172,35 +169,39 @@ eligible new coverage, at one atom per master. A public balance replay
 checks the numerical bounds and reserve. Authenticating checkpoint
 history and eligibility also requires the consensus checks.
 
-[Block validation](../block.rs) recomputes fees, migrations
-and burns from the payment bodies and checks the coinbase. The
-[pool transition](pools.rs) requires the full current carry, ordered
-positive deductions, sufficient mature backing, `M ≤ P`, `B ≤ Q` and
-`B ≤ F ≤ Q + M`. A missing deduction is zero.
+[Block validation](../block.rs) recomputes the signed fees and each
+[reservation](../transaction/expiry.rs) from the payment bodies and
+authenticated sources. For an eligible source, conversion rounds down
+and is monotonic. Taking the maximum over its ring therefore ensures
+`M ≤ D` under the source-limit assumption. The [pool transition](pools.rs)
+checks ordered positive deductions, the full current carry, maturity
+holds, `D ≤ P` and `F ≤ Q + D`.
 
 ```text
-P' = P − M
-Q' = Q + M + J − B
+P' = P − D
+Q' = Q + D + J
 ```
 
-For the induction, count each unconsumed source at its effective value
-even if nobody can spend it. Genesis has none. Remove each selected
-source once. Ordinary payments replace current inputs by outputs less
-their fees. Renewals remove exactly `M` from the previous period and
-create current outputs less their fees. The miner receives its subsidy
-plus `F − B`. Any authorized prover subsidy is counted once in `J`.
-Thus the credit totals in each period remain bounded by `P',Q'`.
+Count each unconsumed credit at its effective value, even if nobody can
+spend it. Ordinary payments replace current inputs by outputs less their
+fees. Renewals remove `M` from the old claims and create current claims
+less their fees. The miner receives the subsidy plus `F`. This changes
+the total by precisely `J` and the current claims by `M + J`. Hence
+current claims remain bounded by `Q'` and all claims by `P' + Q'`.
+**Old claims can exceed `P'`.** The excess reservation `D − M` has
+moved to the current budget. The node never issues it to a wallet.
 
-At a seal let `E = P'` expire. At the first seal `E = 0` and reduction
-`R = 0`. At subsequent seals `R = max(0, Q' − RETAINED_LIMIT)`.
-The new pair is `(Q' − R, 0)`. When reduced, each surviving amount
-rounds down separately. The sum of floors is at most the floor of the
-sum, so the backing bound survives. Residue can remain unspendable.
-Between seals `E = R = 0`. The independent stock check uses u128 atoms
-and the losses of **this step** only.
+At a cut, old claims cease to be spendable and `E = P'` of public backing
+expires. Only current credits survive. A period containing reservations
+must leave room for every scheduled miner subsidy up to the cut. Its
+reduction `R` is zero. In the general transition `R = max(0, Q' − RETAINED_LIMIT)`.
+If a reduction applies, individual conversions round down, so the sum of
+floors is at most the floor of the sum. The new budgets are `(Q' − R, 0)`.
+At the first seal and between cuts, `E = R = 0`. The public stock check
+uses u128 atoms and this step’s losses.
 
 ```text
-old backing + J = new backing + B + E + R
+old backing + J = new backing + E + R
 ```
 
 All changes are staged. An invalid debit, credit, reserve or arithmetic

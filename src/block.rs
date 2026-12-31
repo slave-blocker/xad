@@ -21,17 +21,12 @@ use crate::protocol::{
 };
 use crate::ticket::{Solution, Ticket, VerifyWork, monero::ParentProof};
 use crate::transaction::{
-    BATCH_SIZE, Effects, MAX_INPUTS, MIN_BATCH_FEE, MIN_SIGNED_INPUT_BYTES, PAYMENT_FEE,
-    PAYMENT_LIMIT, RENEWAL_FEE, Transaction, View, check_fee_bounds,
+    Effects, MAX_INPUTS, MIN_SIGNED_INPUT_BYTES, PAYMENT_FEE, PAYMENT_LIMIT, RENEWAL_FEE,
+    Transaction, View, check_fee_bounds,
 };
 use crate::{Error, Hash, Result, require};
 use rand_core::CryptoRngCore;
 
-// A complete group cannot be split among masters. Allow up to 32 KiB
-// per member including its share of header and coinbase overhead. A
-// single group may need two extra range proofs after a supply reduction.
-pub(crate) const BATCH_BLOCK_FLOOR: usize = BATCH_SIZE * 32 * 1024;
-const _: () = assert!(BATCH_BLOCK_FLOOR <= MAX_BLOCK_BYTES);
 const MAX_SLAVES: usize = 2048;
 const MINER_SLAVE: u16 = 1 << 15;
 #[cfg(feature = "paid-checkpoints")]
@@ -44,19 +39,12 @@ const MASTER_FORMAT: u8 = if cfg!(feature = "paid-checkpoints") {
 } else {
     0x78
 };
-const RENEWAL_FORMAT: u8 = if cfg!(feature = "paid-checkpoints") {
-    0x48
-} else {
-    0x68
-};
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
-const MAX_SLAVE_IMAGES: usize = BATCH_SIZE;
+const MAX_SLAVE_IMAGES: usize = MAX_SLAVE_PAYMENTS;
 const _: () = assert!(MAX_SLAVE_PAYMENTS <= u8::MAX as usize);
-const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_SLAVE_PAYMENTS);
 const _: () = assert!(MAX_SLAVE_IMAGES >= MAX_INPUTS);
-const _: () = assert!(BATCH_SIZE * MIN_SIGNED_INPUT_BYTES > SLAVE_TARGET_BYTES);
 const _: () = assert!(MAX_SLAVE_IMAGES * crate::RING_SIZE <= u16::MAX as usize);
 
 #[derive(Clone)]
@@ -95,7 +83,7 @@ impl Slave {
             solos: self
                 .transactions
                 .iter()
-                .filter(|tx| tx.public_renewal_amount().is_some())
+                .filter(|tx| tx.is_renewal())
                 .count() as u8,
             advance: 0,
             reward_advance: if proof { CHECKPOINT_SUMMARY } else { 0 },
@@ -227,12 +215,6 @@ impl Summary {
             && self.solos == 0
     }
 
-    // A batch is always larger than a normal slave. The authenticated body
-    // must contain exactly one group with 64 independent authorizations.
-    fn is_batch(&self) -> bool {
-        self.payments == 1 && self.images.len() == BATCH_SIZE
-    }
-
     fn signed_payments(&self) -> Result<usize> {
         require(
             self.extra_rewards == 0 && self.advance == 0 && self.reward_advance == 0,
@@ -240,10 +222,6 @@ impl Summary {
         )?;
         let groups = usize::from(self.payments);
         let solos = usize::from(self.solos);
-        if self.is_batch() {
-            require(solos == 0, "solo count on a ferry")?;
-            return Ok(BATCH_SIZE);
-        }
         require(
             (1..=MAX_SLAVE_PAYMENTS).contains(&groups)
                 && solos <= groups
@@ -299,7 +277,7 @@ impl Decode for Summary {
 #[test]
 fn earlier_signed_summaries_keep_their_bytes() -> Result<()> {
     // Both the bootstrap and single-output coinbases used the zero count.
-    for (payments, inputs) in [(0u16, 0), (1, 1), (1, BATCH_SIZE), (2, 3)] {
+    for (payments, inputs) in [(0u16, 0), (1, 1), (1, 2), (2, 3)] {
         let mut original = [9u8; 32].bytes();
         payments.encode(&mut original);
         put_list(
@@ -325,7 +303,7 @@ fn public_renewal_counts_are_bounded_by_signed_payments_and_images() -> Result<(
         (1, 1, 1, true),
         (1, 1, 2, false),
         (1, 2, 1, false),
-        (1, BATCH_SIZE, 1, false),
+        (1, 3, 0, false),
         (2, 2, 2, true),
         (2, 3, 1, true),
         (2, 3, 2, false),
@@ -367,6 +345,10 @@ impl Master {
 
     fn check_layout(&self) -> Result<()> {
         require(self.slaves.len() <= MAX_SLAVES, "too many slave blocks")?;
+        require(
+            self.pool.has_reservations() == self.slaves.iter().any(|slave| slave.solos != 0),
+            "wrong solo reservation flag",
+        )?;
         let (last, payments) = self
             .slaves
             .split_last()
@@ -401,25 +383,12 @@ impl Master {
         let count = payments
             .iter()
             .try_fold(0usize, |n, s| -> Result<_> { Ok(n + s.signed_payments()?) })?;
-        let batches = payments.iter().filter(|s| s.is_batch()).count();
         let solos = payments.iter().map(|s| usize::from(s.solos)).sum::<usize>();
-        require(
-            batches <= self.ticket.renewals().len(),
-            "missing renewal ticket commitments",
-        )?;
         let fees = self.pool.fees();
         if count == 0 {
             require(fees == 0, "fees without payments")?;
         } else {
-            // Each batch already contributes BATCH_SIZE signed payments to count.
-            let ordinary = count - batches * BATCH_SIZE - solos;
-            require(
-                self.pool.burned() <= (ordinary * BATCH_SIZE) as u64,
-                "too many registered seats for master",
-            )?;
-            let minimum = (ordinary as u64 * PAYMENT_FEE).max(self.pool.burned())
-                + solos as u64 * RENEWAL_FEE
-                + batches as u64 * MIN_BATCH_FEE;
+            let minimum = (count - solos) as u64 * PAYMENT_FEE + solos as u64 * RENEWAL_FEE;
             check_fee_bounds(fees, minimum)?;
         }
         if self.height <= BOOTSTRAP_HEIGHTS {
@@ -441,7 +410,7 @@ impl Master {
         )?;
         self.pool.check_balance(self.height, fees)?;
         require(
-            self.reward == miner::reward_total(self.height, self.pool.miner_fees())?,
+            self.reward == miner::reward_total(self.height, self.pool.fees())?,
             "incorrect miner reward",
         )
     }
@@ -455,12 +424,8 @@ impl Encode for Master {
     fn encode(&self, out: &mut Vec<u8>) {
         // Paid masters use a distinct format from the former inline receipts.
         // Bit 7 selects a parent proof. The low three bits select a strand.
-        let format = if self.ticket.renewals().is_empty() {
-            MASTER_FORMAT
-        } else {
-            RENEWAL_FORMAT
-        };
-        (format | self.strand.index() as u8 | (u8::from(self.merged.is_some()) << 7)).encode(out);
+        (MASTER_FORMAT | self.strand.index() as u8 | (u8::from(self.merged.is_some()) << 7))
+            .encode(out);
         crate::protocol::write_position(self.height, out);
         self.timestamp.encode(out);
         self.ticket.encode(out);
@@ -477,15 +442,12 @@ impl Decode for Master {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let tag = u8::decode(input)?;
         let format = tag & 0x78;
-        require(
-            matches!(format, MASTER_FORMAT | RENEWAL_FORMAT),
-            "unsupported master format",
-        )?;
+        require(format == MASTER_FORMAT, "unsupported master format")?;
         let master = Self {
             strand: Strand::new(tag & 7)?,
             height: crate::protocol::read_position(input)?,
             timestamp: u64::decode(input)?,
-            ticket: Ticket::read(input, format == RENEWAL_FORMAT)?,
+            ticket: Ticket::read(input)?,
             merged: if tag & 0x80 != 0 {
                 Some(Box::new(ParentProof::decode(input)?))
             } else {
@@ -549,10 +511,6 @@ impl SignedMaster {
         self.master.merged.is_some()
     }
 
-    pub(crate) fn renewals(&self) -> &[Hash] {
-        self.master.ticket.renewals()
-    }
-
     pub fn strand(&self) -> Strand {
         self.master.strand
     }
@@ -582,14 +540,6 @@ impl SignedMaster {
         self.master.slaves.len()
     }
 
-    pub(crate) fn weight_limit(&self, standard: usize) -> usize {
-        if self.payment_count() == 1 && self.renewal_batches() == 1 {
-            standard.max(BATCH_BLOCK_FLOOR)
-        } else {
-            standard
-        }
-    }
-
     pub(crate) fn payment_count(&self) -> usize {
         self.master
             .slaves
@@ -598,21 +548,13 @@ impl SignedMaster {
             .sum()
     }
 
-    pub(crate) fn renewal_batches(&self) -> usize {
-        self.master.slaves.iter().filter(|s| s.is_batch()).count()
-    }
-
-    pub fn public_renewals(&self) -> usize {
+    /// The renewal count is visible even though the amounts are hidden.
+    pub fn renewal_count(&self) -> usize {
         self.master
             .slaves
             .iter()
             .map(|s| usize::from(s.solos))
             .sum()
-    }
-
-    /// Count each signed payment even when a batch occupies a single group.
-    pub(crate) fn signed_payment_count(&self) -> usize {
-        self.payment_count() + self.renewal_batches() * (BATCH_SIZE - 1)
     }
 
     pub fn slave_hash(&self, index: usize) -> Option<Hash> {
@@ -724,14 +666,6 @@ impl SignedMaster {
                 .all(|tx| tx.strand() == self.strand()),
             "wrong slave strand",
         )?;
-        for tx in &body.transactions {
-            if let Some(id) = tx.renewal_commitment() {
-                require(
-                    self.renewals().binary_search(&id).is_ok(),
-                    "renewal missing from ticket",
-                )?;
-            }
-        }
         let mut actual = body.summary()?;
         // Both ages belong to the signed master.
         if index + 1 == self.slave_count() {
@@ -803,7 +737,6 @@ impl Block {
         let extra = 0;
         let master = &self.signed.master;
         extra
-            + master.ticket.extra_bytes()
             + master
                 .merged
                 .as_ref()
@@ -896,7 +829,7 @@ impl Block {
         solution: Solution,
         timestamp: u64,
         miner: Address,
-        packing: Packing,
+        packing: Packing<'_>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self> {
         let strand = solution.strand();
@@ -908,8 +841,14 @@ impl Block {
         )?;
         let fees = total_fees(transactions.clone())?;
         let rewards = coinbase_outputs(transactions.clone().map(|tx| tx.outputs().len()).sum());
-        let pool = MasterPool::rollover(packing.height, packing.carry, fees, transactions)?;
-        let reward = miner::reward_total(packing.height, pool.miner_fees())?;
+        let pool = MasterPool::rollover(
+            packing.height,
+            packing.carry,
+            fees,
+            packing.private_reserve,
+            transactions,
+        )?;
+        let reward = miner::reward_total(packing.height, pool.fees())?;
         #[cfg(feature = "paid-checkpoints")]
         if let Some(receipt) = solution.attachment() {
             bodies.push(Slave::proof(packing.height, receipt.clone()));
@@ -1003,7 +942,11 @@ impl Block {
         pool.check_balance(self.height(), fees)?;
         self.miner_slave()
             .add_coinbase_outputs(view, &mut effects)?;
-        pool.check_migrations(self.height(), self.transactions())?;
+        let reserve = self.transactions().try_fold(0u64, |sum, tx| {
+            sum.checked_add(tx.private_reserve(view)?)
+                .ok_or(Error("reservation overflow"))
+        })?;
+        pool.check_migrations(self.height(), reserve, self.transactions())?;
         Ok(effects)
     }
 }

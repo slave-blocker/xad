@@ -4,7 +4,7 @@ use crate::{
     codec::{Decode, Encode},
     network::Network,
     node::Node,
-    protocol::{INITIAL_SUBSIDY, Strand, coinbase_outputs},
+    protocol::{INITIAL_SUBSIDY, RingPolicy, Strand, coinbase_outputs},
     ticket::{VerifyWork, test_solution},
     wallet::{SaleBound, Wallet},
 };
@@ -236,7 +236,7 @@ fn immature_reward_slots_round_individually_across_wrap() -> Result<()> {
     let pools = crate::ledger::PoolLedger::test_snapshot(MAX_HEIGHT, RETAINED_LIMIT, 0, 1, prover)?;
     let payments = [1, 2, 2].map(|outputs| Transfer {
         fee: 1,
-        moved: 0,
+        policy: RingPolicy::Payment,
         outputs,
         rows: vec![],
     });
@@ -286,7 +286,7 @@ fn fees_need_distinct_sources_that_can_actually_pay_them() {
     ];
     let transfer = |fee| Transfer {
         fee,
-        moved: 0,
+        policy: RingPolicy::Payment,
         outputs: 1,
         rows: vec![ring.clone()],
     };
@@ -330,7 +330,7 @@ fn separate_receipts_can_exceed_backing_without_a_public_contradiction() {
             .collect();
         let payment = Transfer {
             fee: 0,
-            moved: 0,
+            policy: RingPolicy::Payment,
             outputs: 2,
             rows: vec![ring.clone()],
         };
@@ -346,104 +346,168 @@ fn separate_receipts_can_exceed_backing_without_a_public_contradiction() {
 }
 
 #[test]
-fn a_migration_can_require_more_than_one_old_source() {
+fn a_renewal_needs_one_old_source_that_covers_the_fee_and_the_receipt() -> Result<()> {
     let boundary = crate::protocol::RETAIN;
     let height = boundary + 90;
-    let id = |height| OutputId { height, index: 0 };
-    let previous = [10, 20, 2, 3, 90]
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| Arc::new(reward(boundary - 3 + i as u64, v)))
+    let id = |share| OutputId {
+        height: boundary - 16 + share,
+        index: 0,
+    };
+    let previous = (1..=16)
+        .map(|share| Arc::new(reward(id(share).height, share)))
         .collect();
-    let candidate = payment_frame(
+    let mut candidate = payment_frame(
         height,
         vec![Transfer {
-            fee: 0,
-            moved: 23,
+            fee: 4,
+            policy: RingPolicy::Renewal,
             outputs: 1,
-            rows: vec![
-                vec![id(boundary - 3), id(boundary - 2), id(boundary + 1)],
-                vec![id(boundary - 1), id(boundary), id(boundary + 1)],
-            ],
+            rows: vec![(1..=16).map(id).collect()],
         }],
     );
-    let graph = Graph {
-        previous: &previous,
-        candidate: &candidate,
-        scale: DecimalScale::at_height(height),
-        held: &BTreeMap::new(),
-        receipts: &BTreeMap::new(),
-    };
-    let choices = |index| {
+    let scale = DecimalScale::at_height(height);
+    candidate.limits(scale, |id| Some(id.height + 16 - boundary))?;
+    let choices = |receipts: &BTreeMap<_, _>| {
+        let graph = Graph {
+            previous: &previous,
+            candidate: &candidate,
+            scale,
+            held: &BTreeMap::new(),
+            receipts,
+        };
         graph
             .funding_choices(Input {
                 payment: Origin::payment(height, 0),
-                index,
+                index: 0,
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(choices(0), [id(boundary - 2)]);
-    assert_eq!(choices(1), [id(boundary)]);
+    assert_eq!(
+        choices(&BTreeMap::new()),
+        (5..=16).map(id).collect::<Vec<_>>()
+    );
+    let receipt = OutputId {
+        height,
+        index: FIRST_PAYMENT_INDEX,
+    };
+    assert_eq!(choices(&BTreeMap::from([(receipt, 6)])), [id(10)]);
+    assert!(choices(&BTreeMap::from([(receipt, 13)])).is_empty());
+    Ok(())
 }
 
 #[test]
-fn full_batch_needs_64_distinct_sources_and_exact_backing() -> Result<()> {
-    use crate::{
-        RING_SIZE,
-        protocol::RETAIN,
-        transaction::{BATCH_SIZE, MIN_BATCH_FEE},
+fn renewal_trail_only_accepts_a_single_ring_and_the_minimum_debit() -> Result<()> {
+    use crate::codec::{Decode, Encode};
+    use crate::transaction::RENEWAL_FEE;
+    let mut tx = Transfer {
+        fee: RENEWAL_FEE,
+        policy: RingPolicy::Renewal,
+        outputs: 1,
+        rows: vec![
+            (0..crate::RING_SIZE)
+                .map(|i| OutputId {
+                    height: 1,
+                    index: i as u32,
+                })
+                .collect(),
+        ],
     };
-    let mut trail = Trail::default();
-    let mut rows = Vec::new();
-    for lane in 0..BATCH_SIZE / RING_SIZE {
-        let mut ring = Vec::new();
-        for j in 0..RING_SIZE {
-            let height = RETAIN + 1 - BATCH_SIZE as u64 + (lane * RING_SIZE + j) as u64;
-            trail.frames.push_back(Arc::new(reward(height, 100)));
-            ring.push(OutputId { height, index: 0 });
-        }
-        rows.extend(std::iter::repeat_n(ring, RING_SIZE));
+    let bytes = tx.bytes();
+    // Fee, policy, output and input counts, ring length and references.
+    assert_eq!(bytes.len(), 8 + 1 + 2 + 4 + 12 * crate::RING_SIZE);
+    assert_eq!(bytes[8], 10);
+    let restored = Transfer::from_bytes(&bytes)?;
+    assert_eq!(restored.bytes(), bytes);
+    assert_eq!(
+        records::Payment::Local(&restored).minimum_renewal_debit(),
+        RENEWAL_FEE + 1
+    );
+    for tag in [1, 8, 9, 11, 255] {
+        let mut invalid = bytes.clone();
+        invalid[8] = tag;
+        assert!(Transfer::from_bytes(&invalid).is_err());
     }
-    let transfer = Transfer {
-        fee: MIN_BATCH_FEE,
-        moved: 100 * BATCH_SIZE as u64,
-        outputs: BATCH_SIZE as u8,
-        rows,
+    let mut redundant = bytes.clone();
+    redundant.extend_from_slice(&(RENEWAL_FEE + 1).to_le_bytes());
+    assert!(Transfer::from_bytes(&redundant).is_err());
+    tx.rows.push(tx.rows[0].clone());
+    assert!(Transfer::from_bytes(&tx.bytes()).is_err());
+    tx.rows.pop();
+    tx.outputs = 2;
+    assert!(Transfer::from_bytes(&tx.bytes()).is_err());
+    tx.outputs = 1;
+    tx.fee = RENEWAL_FEE - 1;
+    assert!(Transfer::from_bytes(&tx.bytes()).is_err());
+    tx.fee = RENEWAL_FEE;
+    tx.rows[0].truncate(1);
+    assert!(Transfer::from_bytes(&tx.bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn private_reservations_do_not_create_exact_receipts_or_extra_slots() -> Result<()> {
+    let boundary = crate::protocol::RETAIN;
+    let height = boundary + 90;
+    let scale = DecimalScale::at_height(height);
+    let mut trail = Trail::default();
+    // Sixteen mature slots from one frame. Each of the two first
+    // positions has a known share. The others cannot be used twice.
+    let mut previous = reward(boundary, 100);
+    previous.reward += 1;
+    trail.frames.push_back(Arc::new(previous));
+    let ring = (0..crate::RING_SIZE)
+        .map(|i| OutputId {
+            height: boundary,
+            index: i as u32,
+        })
+        .collect::<Vec<_>>();
+    let solo = |fee| Transfer {
+        fee,
+        policy: RingPolicy::Renewal,
+        outputs: 1,
+        rows: vec![ring.clone()],
     };
-    let check = |tx: &Transfer| -> Result<()> {
-        let tx = Transfer::from_bytes(&tx.bytes())?;
-        let frame = payment_frame(RETAIN + 61, vec![tx]);
-        trail.stage(frame, DecimalScale::default(), &BTreeMap::new())?;
-        Ok(())
+    let mut frame = payment_frame(height, vec![solo(2), solo(5)]);
+    frame.limits(scale, |id| trail.frames[0].miner(id.index))?;
+    assert_eq!(frame.reserved()?, 202);
+    let public = trail.stage(frame.clone(), scale, &BTreeMap::new())?;
+    assert_eq!(public.frame.debit.previous, 9);
+    assert_eq!(public.frame.debit.current_minimum, 0);
+    assert_eq!(public.frame.groups[0].available, 99);
+    assert_eq!(public.frame.groups[0].prepaid, 1);
+    let first = OutputId {
+        height,
+        index: FIRST_PAYMENT_INDEX,
     };
-    check(&transfer)?;
-    let mut invalid = Transfer::from_bytes(&transfer.bytes())?;
-    invalid.fee -= 1;
-    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
-    invalid.fee += 1;
-    invalid.moved += 1;
-    assert!(check(&invalid).is_err());
-    invalid.moved -= 1;
-    invalid.rows[0] = invalid.rows[BATCH_SIZE - 1].clone();
-    assert!(check(&invalid).is_err());
-    invalid.rows.truncate(1);
-    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
-    // A one-input, one-output record now has the shape of a solo renewal.
-    // Its single source still cannot fund the original 64-receipt debit.
-    invalid.outputs = 1;
-    assert!(check(&invalid).is_err());
-    invalid.fee = crate::transaction::RENEWAL_FEE;
-    invalid.moved = 100;
-    check(&invalid)?;
-    invalid.moved += 1;
-    assert!(check(&invalid).is_err());
-    invalid.moved -= 1;
-    invalid.fee -= 1;
-    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
-    invalid.fee = invalid.moved;
-    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
-    invalid.fee = crate::transaction::RENEWAL_FEE;
-    invalid.rows[0].truncate(1);
-    assert!(Transfer::from_bytes(&invalid.bytes()).is_err());
+    let second = OutputId {
+        height,
+        index: FIRST_PAYMENT_INDEX + 1,
+    };
+    let held = BTreeMap::from([(first, 99), (second, 95)]);
+    let private = trail.stage(frame.clone(), scale, &held)?;
+    assert_eq!(private.frame.debit.previous, 201);
+    assert_eq!(private.frame.groups[0].available, 0);
+    assert_eq!(private.frame.groups[1].available, 0);
+    // One 101-atom source cannot back both 101-atom claims.
+    assert!(
+        trail
+            .stage(
+                frame.clone(),
+                scale,
+                &BTreeMap::from([(first, 99), (second, 96)])
+            )
+            .is_err()
+    );
+    assert!(
+        trail
+            .stage(frame.clone(), scale, &BTreeMap::from([(first, 100)]))
+            .is_err()
+    );
+    assert!(
+        trail
+            .stage(frame.clone(), scale, &BTreeMap::from([(first, 0)]))
+            .is_err()
+    );
+    assert!(frame.limits(scale, |_| None).is_err());
     Ok(())
 }

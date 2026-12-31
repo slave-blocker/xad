@@ -1,4 +1,4 @@
-//! Schnorr proofs for expiry accounting, tickets and off-chain templates.
+//! Schnorr proofs for tickets and off-chain templates.
 //! A Chaum-Pedersen proof identifies the conditional output a swap key
 //! image consumes. Every transaction input still requires CLSAG.
 use super::{
@@ -66,21 +66,6 @@ impl Proof {
             && self.c == challenge(domain, &[message, &public.compress(), &a.compress()])
     }
 
-    pub(crate) fn prove_debit(
-        message: &Hash,
-        secret: Scalar,
-        rng: &mut impl CryptoRngCore,
-    ) -> Self {
-        Self::sign(b"expiry/debit/v1", message, secret, rng)
-    }
-
-    pub(crate) fn verify_debit(&self, message: &Hash, public: Point) -> Result<()> {
-        require(
-            self.valid(b"expiry/debit/v1", message, public),
-            "invalid expiry debit proof",
-        )
-    }
-
     pub fn sign_ticket(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
         Self::sign(b"ticket/owner", message, secret, rng)
     }
@@ -92,33 +77,6 @@ impl Proof {
         )
     }
 
-    // Off-chain proof of control of a proposed seat. Never a spend authorization.
-    pub(crate) fn reserve(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
-        Self::sign(b"renewal/reserve/v1", message, secret, rng)
-    }
-
-    pub(crate) fn verify_reservation(&self, message: &Hash, public: Point) -> Result<()> {
-        require(
-            self.valid(b"renewal/reserve/v1", message, public),
-            "invalid seat reservation",
-        )
-    }
-
-    pub(crate) fn sign_readiness(
-        message: &Hash,
-        secret: Scalar,
-        rng: &mut impl CryptoRngCore,
-    ) -> Self {
-        Self::sign(b"renewal/ready-owner/v1", message, secret, rng)
-    }
-
-    pub(crate) fn verify_readiness(&self, message: &Hash, public: Point) -> Result<()> {
-        require(
-            self.valid(b"renewal/ready-owner/v1", message, public),
-            "invalid ferry readiness signature",
-        )
-    }
-
     pub fn sign_template(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
         Self::sign(b"relay/subtemplate", message, secret, rng)
     }
@@ -127,17 +85,6 @@ impl Proof {
         require(
             self.valid(b"relay/subtemplate", message, public),
             "invalid template signature",
-        )
-    }
-
-    pub(crate) fn sign_ferry(message: &Hash, secret: Scalar, rng: &mut impl CryptoRngCore) -> Self {
-        Self::sign(b"renewal/coordinator/v1", message, secret, rng)
-    }
-
-    pub(crate) fn verify_ferry(&self, message: &Hash, public: Point) -> Result<()> {
-        require(
-            self.valid(b"renewal/coordinator/v1", message, public),
-            "invalid ferry proposal signature",
         )
     }
 

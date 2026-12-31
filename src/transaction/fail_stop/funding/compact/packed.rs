@@ -27,23 +27,12 @@ impl Layout {
     }
 
     fn selector(&mut self, inputs: usize) {
-        // The single-ring proof groups its shared and local header by
-        // point kind. The two-ring proof writes the common header first.
-        if cfg!(feature = "experimental-v15") {
-            self.g1(2);
-            self.g2(2);
-        } else if inputs == 1 {
-            self.g1(7);
-            self.g2(8);
-        } else {
-            self.g1(3);
-            self.g2(6);
-        }
+        // Each ring follows the same shared header.
+        self.g1(2);
+        self.g2(2);
         for _ in 0..inputs {
-            if inputs == 2 || cfg!(feature = "experimental-v15") {
-                self.g1(4);
-                self.g2(2);
-            }
+            self.g1(4);
+            self.g2(2);
             for _ in 1..RING_SIZE {
                 self.g2(1);
                 self.g1(1);
@@ -147,7 +136,7 @@ pub(in crate::transaction) fn unpack(tx: &Transaction) -> Result<Vec<u8>> {
             .map(|_| tx.scale().ratio());
         Layout::payment(tx.core.inputs.len(), tx.outputs().len(), reduction)?
     };
-    layout.unpack(&tx.core.proofs[0].funding)
+    layout.unpack(&tx.core.proof.funding)
 }
 
 #[cfg(test)]

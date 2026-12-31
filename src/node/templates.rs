@@ -34,10 +34,6 @@ impl Signer {
             secret,
         }
     }
-
-    pub(super) fn sign_ferry(&self, message: &Hash) -> Proof {
-        Proof::sign_ferry(message, *self.secret, &mut OsRng)
-    }
 }
 
 /// One verified ballot per direct peer, strand and window. The public key
@@ -189,15 +185,15 @@ fn fee_rate_bids_use_exact_integer_comparisons() {
 impl Pool {
     /// Assembly and short-lived omission review agree on the same winners.
     /// A peer endorsement breaks ties, never overrides a higher fee rate.
-    pub(super) fn select(
+    pub(super) fn select<'a>(
         &self,
-        chain: &Ledger,
+        chain: &'a Ledger,
         proof_bytes: usize,
-        pays_prover: bool,
-        renewals: &[Hash],
+        prover: u64,
         ages: crate::protocol::SpendAges,
-    ) -> (Packing, BTreeSet<Hash>) {
-        let mut selected = Packing::for_ticket(chain, proof_bytes, pays_prover);
+    ) -> (Packing<'a>, BTreeSet<Hash>) {
+        let mut selected = Packing::for_ticket(chain, proof_bytes, prover > 0);
+        selected.prover_bound = prover;
         selected.ages = ages;
         let ranks: BTreeMap<_, _> = self
             .agreement
@@ -217,7 +213,7 @@ impl Pool {
             .collect();
         // The map and stable sort preserve transaction ID order on a tie.
         public.sort_by(|(_, a, ra), (_, b, rb)| {
-            bid_order((a.tx.miner_fee(), a.bytes), (b.tx.miner_fee(), b.bytes))
+            bid_order((a.tx.fee(), a.bytes), (b.tx.fee(), b.bytes))
                 .then_with(|| ra.cmp(rb))
                 .then_with(|| {
                     a.advertised
@@ -228,11 +224,6 @@ impl Pool {
 
         let mut reviewed = BTreeSet::new();
         for (id, pending, rank) in public {
-            if let Some(commitment) = pending.tx.renewal_commitment() {
-                if renewals.binary_search(&commitment).is_err() {
-                    continue;
-                }
-            }
             // Both placement paths check the same work requirement. A
             // rejected bid leaves room for the next eligible candidate.
             if rank != usize::MAX && selected.push_priority(&pending.tx, pending.bytes) {
@@ -288,10 +279,8 @@ impl Node {
     /// Latest window, qualifying peers and reviewed payments for native work.
     pub fn template_status(&self, strand: Strand) -> (u64, usize, usize) {
         let pool = &self.pools[strand.index()];
-        let renewals = self.renewal_candidates([]);
-        let extra = crate::ticket::renewal_bytes(&renewals);
         #[cfg(feature = "paid-checkpoints")]
-        let (extra, pays_prover) = {
+        let (extra, prover) = {
             let terms = self.paid_terms().ok();
             let proof = self.zerosync().filter(|_| terms.is_some());
             let attachment = proof.filter(|proof| {
@@ -299,17 +288,19 @@ impl Node {
                     .active_checkpoint()
                     .is_none_or(|old| old.id() != proof.id())
             });
-            let pays = proof.is_some_and(|p| p.paying_strand() == strand)
-                && terms.is_some_and(|(_, reward)| reward > 0);
-            (extra + crate::block::checkpoint_bytes(attachment), pays)
+            let pays = if proof.is_some_and(|p| p.paying_strand() == strand) {
+                terms.map_or(0, |(_, reward)| reward)
+            } else {
+                0
+            };
+            (crate::block::checkpoint_bytes(attachment), pays)
         };
         #[cfg(not(feature = "paid-checkpoints"))]
-        let pays_prover = false;
+        let (extra, prover) = (0, 0);
         let (_, ids) = pool.select(
             self.ledger(strand),
             extra,
-            pays_prover,
-            &renewals,
+            prover,
             self.ledger(strand).next_spend_ages(),
         );
         (pool.agreement.round, pool.agreement.voters, ids.len())
@@ -328,8 +319,7 @@ impl Node {
         let (_, mut required) = pool.select(
             chain,
             block.extra_bytes(),
-            block.master().prover_reward() > 0,
-            block.master().renewals(),
+            block.master().prover_reward(),
             block.master().spend_ages(),
         );
         for tx in block.transactions() {
@@ -367,21 +357,4 @@ impl Node {
             "payment omitted, retry after the next template round",
         ))
     }
-}
-
-#[test]
-fn renewal_candidates_deduplicate_and_stop_at_the_ticket_limit() {
-    let node = Node::new();
-    let limit = crate::ticket::MAX_RENEWALS;
-    let duplicates = (0..limit + 10).rev().flat_map(|i| {
-        let mut id = [0; 32];
-        id[..8].copy_from_slice(&i.to_be_bytes());
-        [id, id]
-    });
-    let groups = node.renewal_candidates(duplicates);
-    assert_eq!(groups.len(), limit);
-    assert!(groups.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(&groups[0][..8], &10usize.to_be_bytes());
-    assert_eq!(crate::ticket::renewal_bytes(&groups), 4 + 32 * limit);
-    assert_eq!(crate::ticket::renewal_bytes(&[]), 0);
 }

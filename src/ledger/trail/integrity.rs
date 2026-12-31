@@ -16,6 +16,7 @@ fn same_totals(a: &Frame, b: &Frame) -> bool {
     // It may change when the old evidence is gone. It is never a limit.
     a.groups.iter().zip(&b.groups).all(|(left, right)| {
         left.end == right.end
+            && left.private_max == right.private_max
             && left.prepaid == right.prepaid
             && left.available == right.available
             && left.unreserved == right.unreserved

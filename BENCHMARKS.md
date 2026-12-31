@@ -13,83 +13,58 @@ export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 ## Wallet to block
 
 The [wallet-to-block test](src/node/payment_tests.rs) checks the exact
-signed sizes on the paid network. All four v14 payments keep the v12
-ring size, serial possession proofs, independent conservation checks
-and Bulletproofs+. The [v14 encoding](src/transaction/WORK.md#version-14-wire-format)
-saves 26–48 additional bytes per plain payment compared with v13.
-All four lengths include the complete signed transaction.
+signed sizes on the paid network. [Version 15](src/transaction/WORK.md#version-15-wire-format)
+retains 16-member rings, serial possession proofs, conservation checks
+and Bulletproofs+. The funding proof is included in each total.
 
-| Inputs → outputs | v12 total | v13 total | Packed proof | Other v14 bytes | v14 total | Saved vs v13 |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 → 1 | 11,395 | 11,250 | 8,728 | 2,496 | **11,224** | 26 |
-| 1 → 2 | 16,240 | 16,076 | 13,114 | 2,925 | **16,039** | 37 |
-| 2 → 1 | 15,572 | 15,325 | 11,590 | 3,697 | **15,287** | 38 |
-| 2 → 2 | 20,417 | 20,151 | 15,977 | 4,126 | **20,103** | 48 |
+| Inputs → outputs | Packed proof | Other bytes | Signed v15 | Saved vs v14 | Empty queue bid |
+|---|---:|---:|---:|---:|---:|
+| 1 → 1 | 7,918 | 2,496 | **10,414** | 810 | 1 atom |
+| 1 → 2 | 11,733 | 2,925 | **14,658** | 1,381 | 1 atom |
+| 2 → 1 | 10,780 | 3,697 | **14,477** | 810 | 1 atom |
+| 2 → 2 | 14,594 | 4,126 | **18,720** | 1,383 | 2 atoms |
 
-| Inputs → outputs | Work level | Bid in atoms | Create | Validate |
-|---|---:|---:|---:|---:|
-| 1 → 1 | 0 | 1 | 2,674 ms | 497 ms |
-| 1 → 2 | 0 | 1 | 1,127 ms | 736 ms |
-| 2 → 1 | 0 | 1 | 766 ms | 672 ms |
-| 2 → 2 | 1 | 2 | 1,229 ms | 913 ms |
+Total bytes cover the serialized transaction in its payment slave.
+Slave headers, checkpoint receipts and coinbase outputs are separate
+block data. The optional detached proof travels separately. The
+2 → 2 transaction exceeds the 16 KiB [relay band](src/node/RELAY.md).
+The consensus minimum for an ordinary payment remains one atom.
 
-- **Total bytes** cover the serialized transaction in its payment slave.
-  Other bytes include ring references, authorizations, Bulletproofs+,
-  outputs and the period anchor. Slave headers, checkpoint receipts
-  and coinbase outputs are separate block data.
-- **Proof bytes** count only the mandatory conservation evidence. In
-  the 2 → 2 case, the verifier expands 15,977 bytes back into 16,080
-  bytes of compressed BLS12-381 points. The optional detached proof
-  travels separately.
-- **Bids** match the [empty relay queue](src/node/RELAY.md) for each
-  payment. The 2 → 2 wire exceeds 16 KiB, so its sender bids two atoms.
-  The consensus minimum for an ordinary payment remains one atom.
-- **Create** covers input selection, proof generation, sender work and
-  signing. **Validate** checks a decoded payment against the ledger.
-  Both timers exclude relay, mining, block acceptance and synchronization.
-  The timings are individual samples from a release run of the isolated
-  all-features test with one test thread, rounded to milliseconds.
-  The 1 → 1 payment ran first and includes first-use setup.
-- **Setup** replays the 20-master checkpoint batch on seven strands,
-  then mines 60 RandomX masters on strand 1. Each row starts from
-  that same ledger and spends mature rewards in its own block at height 61.
-  The 2 → 2 case also exercises checkpoint settlement and block expansion.
-  The work levels in the table describe these particular blocks.
+The test replays the 20-master checkpoint batch on seven strands,
+then mines 60 RandomX masters on strand 1. Each row starts from
+the same ledger and spends mature rewards in its own block at height 61.
+The 2 → 2 case also exercises checkpoint settlement and block expansion.
+The timers printed by the test measure wallet creation and validation
+of the decoded transaction. They exclude relay, mining, block acceptance
+and synchronization. The 1 → 1 payment includes first-use setup.
 
-The test checks the block's fees and reward outputs. After the two nodes
-synchronize, it checks balances, key images, prover issuance and mempool
-removal on both nodes. Both ledgers reject a second spend of the inputs.
+After the two nodes synchronize, the test checks balances, key images,
+prover issuance and mempool removal. Both nodes reject a second spend
+of the inputs.
 
 ```sh
-cargo test --release --locked --offline --features experimental-fail-stop,zerosync-prover --lib wallet_to_block -- --ignored --nocapture --test-threads=1
+cargo test --release --jobs 1 --locked --offline --lib wallet_to_block -- --ignored --nocapture --test-threads=1
 ```
 
 ### Where the remaining bytes go
 
-The two-input, two-output case costs 20,103 bytes. Here is the full
-breakdown before and after packing the mandatory proof.
+The [independent layout test](src/transaction/tests/privacy.rs) checks
+the following components of a two-input, two-output payment.
 
 | Component | Bytes |
 |---|---:|
-| [Two input selections, serial and balance equations](src/transaction/fail_stop/funding/link/compact/total.rs) | 6,768 |
-| [Full-range proof](src/transaction/fail_stop/funding/compact/digits.rs), shared elements | 480 |
-| Full-range proof, two outputs at 4,416 each | 8,832 |
-| [Proof prefix packing](src/transaction/fail_stop/funding/compact/packed.rs) | −103 |
-| **Packed conservation proof** | **15,977** |
-| Header and counts, ring references, input fields, outputs, nonce, Bulletproofs+, length and projection | 2,146 |
+| Conservation evidence, compressed points before packing | 14,688 |
+| [Proof prefix packing](src/transaction/fail_stop/funding/compact/packed.rs) | −94 |
+| **Packed conservation proof** | **14,594** |
+| Header and counts, ring references, input fields, outputs, nonce, Bulletproofs+, length and policy tag | 2,146 |
 | Two CLSAGs and two serial possession proofs | 1,980 |
-| **Signed transaction** | **20,103** |
+| **Signed transaction** | **18,720** |
 
 With the other 4,126 bytes unchanged, the 16 KiB relay band leaves
 12,258 bytes for conservation. Reaching it would require saving another
-3,719 bytes in that proof. All comparisons include the mandatory
-evidence in the transaction. [Payment privacy requirements](src/transaction/WORK.md#payment-privacy-requirements)
-apply to every row.
-
-The [test-only experiments](research/tx-sizes/README.md) measure
-the effect of changing proof parameters separately. The smallest
-fixtures are 10,652 bytes for 1 → 1 and 14,896 bytes for 1 → 2.
-The v14 node keeps the original parameters.
+2,336 bytes. The [payment privacy requirements](src/transaction/WORK.md#payment-privacy-requirements)
+apply to every row. See the [earlier measurements](research/tx-sizes/README.md)
+for historical proof parameters.
 
 ### Same inputs and change
 
@@ -99,20 +74,20 @@ payment starts from that same balance. Both versions spend the 8,250
 and 16,499 atom receipts in all four cases, including the first where
 the final receipt alone could cover the payment and fee.
 
-| Sent in atoms | Fee | Change in atoms | v12 bytes | v14 bytes |
+| Sent in atoms | Fee | Change in atoms | v12 bytes | v15 bytes |
 |---:|---:|---:|---:|---:|
-| 16,497 | 2 | 8,250 | 20,417 | 20,103 |
-| 16,496 | 2 | 8,251 | 20,417 | 20,103 |
-| 16,997 | 2 | 7,750 | 20,417 | 20,103 |
-| 16,998 | 2 | 7,749 | 20,417 | 20,103 |
+| 16,497 | 2 | 8,250 | 20,417 | 18,720 |
+| 16,496 | 2 | 8,251 | 20,417 | 18,720 |
+| 16,997 | 2 | 7,750 | 20,417 | 18,720 |
+| 16,998 | 2 | 7,749 | 20,417 | 18,720 |
 
-The v12 measurements use the same four requests at `12dad73`. The v14
+The v12 measurements use the same four requests at `12dad73`. The v15
 test confirms each transaction on a separate branch, checks that the
 two original 500-atom receipts remain unspent and verifies the new change.
-Each payment saves **314 bytes** from v12 and **48 bytes** from v13 at `8581d66`.
+Each payment saves **1,697 bytes** from v12 and **1,383 bytes** from v14.
 
 ```sh
-cargo test --release --locked --offline --features experimental-fail-stop,zerosync-prover --lib compact_payments_include_their_proofs_in_slaves
+cargo test --release --jobs 1 --locked --offline --lib compact_payments_include_their_proofs_in_slaves
 ```
 
 ### Same-size payments in month eight
@@ -122,8 +97,8 @@ two 2 → 2 payments against a synthetic ledger. Both pay a two-atom fee.
 
 | Sent | Change | Packed conservation proof | Signed payment |
 |---|---|---:|---:|
-| 1,000 XAD | 1 XAD | 15,977 bytes | 20,103 bytes |
-| 1 XAD | 1 atom | 15,977 bytes | 20,103 bytes |
+| 1,000 XAD | 1 XAD | 14,594 bytes | 18,720 bytes |
+| 1 XAD | 1 atom | 14,594 bytes | 18,720 bytes |
 
 Both examples use private receipts. Ring references occupy 58 bytes per
 input for these payments and for mature rewards at height 61. The same
@@ -131,7 +106,7 @@ test module covers all four sizes at the final height with a nonzero
 scale shortfall. In every case the shortfall field takes four bytes.
 
 ```sh
-cargo test --release --locked --offline --lib transaction::tests::privacy
+cargo test --release --jobs 1 --locked --offline --lib transaction::tests::privacy -- --test-threads=1
 ```
 
 For the format limits, see [Transaction sizes](README.md#transaction-sizes).
@@ -140,21 +115,19 @@ For the rule that determines the work level, see [Sender work and fees](README.m
 ### Other transaction types
 
 These are signed sizes for specific fixtures. The invoice row excludes
-the optional detached attachment. Both ferries use one-byte bids with
-no scale reduction. Their v12 ring lengths varied with the heights of
-the inputs. In v14 both use a [248-byte directory](src/transaction/RENEWALS.md#closing-a-batch).
+the optional detached attachment. Both solo renewals use ordinary mining
+tickets and spend one old receipt with a 16-member ring.
 
-| Fixture | v12 bytes | v14 bytes | Saved |
-|---|---:|---:|---:|
-| [Invoice with change](src/node/funding/tests.rs) | 16,152 | 16,071 | 81 |
-| [Swap claim](src/transaction/tests.rs) | 7,520 | 7,480 | 40 |
-| [Swap refund](src/transaction/tests.rs) | 7,488 | 7,448 | 40 |
-| [64 renewals at the first rollover](src/transaction/renewal/tests.rs) | 724,503 | 712,248 | 12,255 |
-| [64 renewals after height wrap](src/transaction/renewal/tests.rs) | 722,711 | 712,248 | 10,463 |
+| Fixture | Signed v15 bytes |
+|---|---:|
+| [Invoice with change](src/node/funding/tests.rs) | 14,690 |
+| [Swap claim](src/transaction/tests.rs) | 7,100 |
+| [Swap refund](src/transaction/tests.rs) | 7,068 |
+| [Solo renewal](src/transaction/renewal.rs) | 10,414 |
+| [Solo renewal with conversion after a reduction](src/transaction/renewal.rs) | 15,306 |
 
 ```sh
-cargo test --release --locked --offline --features experimental-fail-stop,zerosync-prover --lib -- full_history_optional_attachment_and_respend payment_and_swap_settlement
-cargo test --release --locked --offline --features experimental-fail-stop,zerosync-prover --lib signed_renewal_batch -- --ignored --test-threads=2
+cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_history_optional_attachment_and_respend payment_and_swap_settlement transaction::renewal
 ```
 
 ## ZeroSync
@@ -243,14 +216,14 @@ cargo test --release --locked --offline --all-targets --features experimental-fa
 
 | Checks | Coverage |
 |---|---|
-| [Payment privacy](src/transaction/tests/privacy.rs) | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory ranges and ferry marker encoding |
+| [Payment privacy](src/transaction/tests/privacy.rs) | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory range proofs and rejection of obsolete encodings |
 | [Relay](src/node/admission/tests.rs) | Signed payments with reserved bytes to simulate full queues |
 | [Block packing](src/block/packing/tests.rs) | The work level at each payment's last byte |
 | [Swap settlement](src/transaction/tests.rs) | A one-atom change in either direction to the lock binding with the signed claim or refund intact |
 | [Two wallets](src/wallet/swap/settlement_tests.rs) | Claims, timeout refunds, immediate pruning and snapshot restore with simulated ticket hashes |
-| [Renewals](src/transaction/renewal/tests.rs) | Reconstruction of every signed member, pruning and rollover at a synthetic period boundary with a simulated ticket hash |
+| [Renewals](src/transaction/renewal.rs) | All 16 source positions, two independent renewals on a RandomX ticket, conversion, backup recovery and pruning at a synthetic boundary |
 | [Public accounting](src/ledger/trail/tests.rs) | Funding constraints and the limits of separate observers' information |
 
 Synthetic boundaries exercise cutoff rules without mining years of
-history. Passing these checks leaves the [security assumptions](README.md#security-disclaimer)
+history. Passing these checks leaves the [security assumptions](README.md#security-and-privacy-limits)
 and [discarded-history trust requirement](README.md#what-happens-at-a-cut) in place.

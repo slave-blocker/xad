@@ -28,7 +28,8 @@ pub struct TrailReport {
     pub payments: u64,
     pub inputs: u64,
     pub fee_atoms: u128,
-    pub migrated_atoms: u128,
+    /// Minimum renewal debit implied by the signed fees and positive credits.
+    pub minimum_renewal_atoms: u128,
     pub widened_payments: u64,
 }
 
@@ -112,12 +113,37 @@ fn prior_units(moved: u64, scale: DecimalScale) -> Result<u64> {
 }
 
 impl Trail {
-    pub fn prepare(&self, stored: &Stored, pools: &super::PoolLedger) -> Result<Changes> {
-        self.check_frame(Frame::read(stored)?, pools)
+    pub(super) fn source_limit(&self, ledger: &Ledger, id: OutputId) -> Option<u64> {
+        if let Some(frame) = frame_at(&self.frames, id.height) {
+            if let Some(reward) = frame.miner(id.index) {
+                return Some(reward);
+            }
+            let group = frame.group(id.index)?;
+            return Some(frame.groups[group].available.min(crate::amount::CAPACITY));
+        }
+        // Historical replay keeps only authenticated records of referenced
+        // old slots. Sparse test parents also use this path.
+        if let Some(amount) = ledger
+            .master(id.height)
+            .and_then(|m| m.reward_amount(id.index))
+        {
+            return Some(amount);
+        }
+        ledger.boundary()?.witnesses.get(&id).map(|w| w.limit)
+    }
+
+    pub fn prepare(&self, stored: &Stored, ledger: &Ledger) -> Result<Changes> {
+        let scale = ledger.pools.scale(stored.master().height());
+        let frame = Frame::read(stored, scale, |id| self.source_limit(ledger, id))?;
+        self.check_frame(frame, &ledger.pools)
     }
 
     fn check_frame(&self, frame: Frame, pools: &super::PoolLedger) -> Result<Changes> {
         let pool = self.spend_pool(frame.height, frame.ages, pools)?;
+        require(
+            frame.reserved()? <= pool.previous_ceiling,
+            "reservation exceeds previous spend pool",
+        )?;
         let changes = self.stage(frame, pools.scale(pool.next_height), &BTreeMap::new())?;
         pool.check(changes.frame.debit)?;
         Ok(changes)
@@ -203,12 +229,19 @@ impl Trail {
             // All outputs from a payment can jointly draw at most its
             // remaining limit. Its own fee and any held receipts have
             // priority over all downstream uses of those same funds.
-            if tx.moved() > 0 && graph.includes(previous_period(height)) {
+            let moved = if frame.groups[ordinal].private_max > 0 {
+                tx.fee()
+                    .checked_add(claims.known.max(1))
+                    .ok_or(Error("private debit overflow"))?
+            } else {
+                0
+            };
+            if moved > 0 && graph.includes(previous_period(height)) {
                 funding.require(
                     &self.funding,
                     &graph,
                     Vertex::Withdraw(payment),
-                    prior_units(tx.moved(), scale)?,
+                    prior_units(moved, scale)?,
                 )?;
             }
             funding.require(
@@ -221,7 +254,7 @@ impl Trail {
                 .reserved
                 .checked_add(budget.prepaid)
                 .ok_or(Error("payment minimum overflow"))?;
-            frame.debit.include(tx.moved(), tx.fee(), minimum)?;
+            frame.debit.include(moved, tx.fee(), minimum)?;
             let group = &mut frame.groups[ordinal];
             group.available = budget.available;
             group.prepaid = budget.prepaid;
@@ -287,22 +320,18 @@ impl Trail {
     }
 }
 
-/// Public facts available both before and after pruning. The master fixes
-/// the period, and its retained coinbase records the scale at that height.
+/// Public facts available both before and after pruning.
 #[derive(Clone, Copy)]
 pub(crate) struct FundingPayment<'a> {
     payment: records::Payment<'a>,
     pub boundary: u64,
-    pub scale: DecimalScale,
     pub outputs: usize,
+    pub private_max: u64,
 }
 
 impl<'a> FundingPayment<'a> {
     pub fn fee(self) -> u64 {
         self.payment.fee()
-    }
-    pub fn migration(self) -> u64 {
-        self.payment.moved()
     }
 
     // Swap settlement names exactly one source. Ordinary rows keep all 16.
@@ -317,7 +346,6 @@ impl Ledger {
         height: u64,
     ) -> Option<impl Iterator<Item = FundingPayment<'_>>> {
         let frame = frame_at(&self.trail.frames, height)?;
-        let scale = self.output(OutputId { height, index: 0 })?.scale();
         let boundary = previous_period(height);
         let mut start = FIRST_PAYMENT_INDEX;
         Some(
@@ -331,8 +359,8 @@ impl Ledger {
                     FundingPayment {
                         payment: frame.payment(ordinal),
                         boundary,
-                        scale,
                         outputs,
+                        private_max: group.private_max,
                     }
                 }),
         )
@@ -352,7 +380,12 @@ impl Ledger {
         txs: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
         ages: crate::protocol::SpendAges,
     ) -> Result<()> {
-        let frame = Frame::pending(self.next_height(), ages, txs)?;
+        let mut frame = Frame::pending(self.next_height(), ages, txs)?;
+        frame.limits(self.next_scale(), |id| self.trail.source_limit(self, id))?;
+        require(
+            self.renewals_fit(frame.reserved()?, ages, 0),
+            "insufficient private renewal room",
+        )?;
         self.trail.check_frame(frame, &self.pools).map(|_| ())
     }
 
@@ -379,14 +412,22 @@ impl Ledger {
             let block = &entry.block;
             let height = block.master().height();
             let scale = pools.scale(height);
-            let frame = Frame::read(block).map_err(|e| (height, e))?;
+            // A wallet's observations may tighten a local bound, but never
+            // alter the public reservation checked against a signed master.
+            let public = if held.is_empty() && receipts.is_empty() {
+                &trail
+            } else {
+                &self.trail
+            };
+            let frame = Frame::read(block, scale, |id| public.source_limit(self, id))
+                .map_err(|e| (height, e))?;
             report.masters += 1;
             report.payments += frame.groups.len() as u64;
             for ordinal in 0..frame.groups.len() {
                 let tx = frame.payment(ordinal);
                 report.inputs += tx.count() as u64;
                 report.fee_atoms += u128::from(tx.fee());
-                report.migrated_atoms += u128::from(tx.moved());
+                report.minimum_renewal_atoms += u128::from(tx.minimum_renewal_debit());
             }
             let changes = trail
                 .stage_observed(frame, scale, held, receipts)

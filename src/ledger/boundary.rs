@@ -10,7 +10,42 @@ use crate::protocol::{OutputId, RETAIN, REWARD_AGE, SPEND_AGE, SpendAges, Strand
 use crate::{Error, Hash, Result, require};
 use std::collections::BTreeMap;
 
-fn member_digest(id: OutputId, member: RingRecord) -> Hash {
+// Only boundary witnesses carry this metadata. Ordinary outputs, ring
+// statements and signatures keep their existing encodings.
+#[derive(Clone, Copy)]
+pub(super) struct Witness {
+    pub member: RingRecord,
+    pub limit: u64,
+}
+
+impl Encode for Witness {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.member.encode(out);
+        self.limit.encode(out);
+    }
+}
+
+impl Decode for Witness {
+    fn decode(input: &mut Reader<'_>) -> Result<Self> {
+        let member = RingRecord::decode(input)?;
+        let limit = u64::decode(input)?;
+        require(limit <= crate::amount::CAPACITY, "invalid nominal limit")?;
+        Ok(Self { member, limit })
+    }
+}
+
+impl Ledger {
+    pub(super) fn witness(&self, id: OutputId, output: &crate::output::Output) -> Witness {
+        let member = self.ring_record(id, output);
+        let limit = self
+            .trail
+            .source_limit(self, id)
+            .unwrap_or(crate::amount::CAPACITY);
+        Witness { member, limit }
+    }
+}
+
+fn member_digest(id: OutputId, member: Witness) -> Hash {
     hash(b"boundary/member", &[&id.bytes(), &member.bytes()])
 }
 
@@ -47,14 +82,14 @@ pub(super) struct Boundary {
     raw_tip: Hash,
     // A sorted authenticated set allows both inclusion and absence checks.
     hashes: Vec<Hash>,
-    pub witnesses: BTreeMap<OutputId, RingRecord>,
+    pub witnesses: BTreeMap<OutputId, Witness>,
 }
 
 impl Boundary {
     pub fn capture(ledger: &Ledger, raw_tip: Hash) -> Self {
         let mut hashes = Vec::new();
         for (id, output) in ledger.outputs() {
-            hashes.push(member_digest(id, ledger.ring_record(id, output)));
+            hashes.push(member_digest(id, ledger.witness(id, output)));
         }
         hashes.extend(ledger.keys.keys().map(used_digest));
         hashes.extend(ledger.images.keys().map(spend_digest));
@@ -105,7 +140,10 @@ impl Boundary {
     pub fn seal(&self) -> Hash {
         let mut header = Vec::new();
         self.header(&mut header);
-        hash(b"boundary/v9", &[&header, self.hashes.as_flattened()])
+        hash(
+            b"boundary/private-renewals/v15/2",
+            &[&header, self.hashes.as_flattened()],
+        )
     }
 
     pub fn spent(&self, image: &Compressed) -> bool {
@@ -128,7 +166,7 @@ impl Boundary {
         self.hashes.binary_search(&side_marker()).is_ok()
     }
 
-    pub fn check_witness(&self, id: OutputId, record: RingRecord) -> Result<()> {
+    pub fn check_witness(&self, id: OutputId, record: Witness) -> Result<()> {
         require(
             (first_retained(self.height)..=self.height).contains(&id.height),
             "witness outside boundary",
@@ -222,7 +260,7 @@ impl Decode for Boundary {
             {
                 return Err(Error("unordered boundary witnesses"));
             }
-            let record = RingRecord::decode(input)?;
+            let record = Witness::decode(input)?;
             result.check_witness(id, record)?;
             result.witnesses.insert(id, record);
         }
@@ -258,11 +296,15 @@ impl Ledger {
         strand: Strand,
         height: u64,
         imported: u64,
-        witnesses: BTreeMap<OutputId, RingRecord>,
+        witnesses: BTreeMap<OutputId, (RingRecord, u64)>,
     ) -> Result<Self> {
         use crate::protocol::subsidy;
         let remaining = RETAIN * subsidy(height) + imported;
         let expired = RETAIN * subsidy(height - RETAIN);
+        let witnesses: BTreeMap<_, _> = witnesses
+            .into_iter()
+            .map(|(id, (member, limit))| (id, Witness { member, limit }))
+            .collect();
         let mut hashes = witnesses
             .iter()
             .map(|(&id, &record)| member_digest(id, record))
@@ -367,4 +409,77 @@ fn paid_boundary_commits_to_the_verified_watermark() -> Result<()> {
     boundary.settled = None;
     assert_ne!(boundary.seal(), seal);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn private_renewal_limit_is_bound_to_the_sealed_slot_only() -> Result<()> {
+    use crate::amount::{CAPACITY, DecimalScale};
+    use crate::output::{Account, Output};
+    use crate::protocol::MAX_HEIGHT;
+    use rand_core::OsRng;
+    let strand = Strand::new(0)?;
+    let owner = Account::generate(&mut OsRng);
+    let id = OutputId {
+        height: MAX_HEIGHT,
+        index: 0,
+    };
+    let output = Output::reward(
+        owner.address(),
+        strand,
+        375,
+        DecimalScale::at_height(id.height),
+        &mut OsRng,
+    )?;
+    let member = output.record();
+    let chain =
+        Ledger::test_parent_at_cut(strand, MAX_HEIGHT, 0, BTreeMap::from([(id, (member, 375))]))?;
+    let boundary = chain.pending.as_deref().unwrap();
+    let mut header = Vec::new();
+    boundary.header(&mut header);
+    assert_ne!(
+        boundary.seal(),
+        hash(b"boundary/v9", &[&header, boundary.hashes.as_flattened()])
+    );
+    let mut witness = boundary.witnesses[&id];
+    assert_eq!(witness.bytes().len(), member.bytes().len() + 8);
+    assert_eq!(witness.limit, 375);
+    boundary.check_witness(id, witness)?;
+    witness.limit = 374;
+    assert_eq!(
+        boundary.check_witness(id, witness),
+        Err(Error("unauthenticated historical member"))
+    );
+    witness.limit = CAPACITY + 1;
+    assert_eq!(
+        Witness::from_bytes(&witness.bytes()).err(),
+        Some(Error("invalid nominal limit"))
+    );
+    let mut replaced = boundary.clone();
+    replaced.witnesses.get_mut(&id).unwrap().limit = 376;
+    assert_eq!(
+        Boundary::from_bytes(&replaced.bytes()).err(),
+        Some(Error("unauthenticated historical member"))
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+impl Ledger {
+    // Advance only the integer ledger from a sparse sealed test parent.
+    // The following, final master will still validate its actual payments,
+    // execute truncation, seal the new records and retire all older outputs.
+    pub(crate) fn test_before_renewal_cut(&mut self) -> Result<()> {
+        assert!(self.replaying && self.entries.is_empty());
+        let first = self.next_height();
+        let boundary = crate::protocol::previous_period(first);
+        let mut carry = 0;
+        for height in first..boundary + RETAIN {
+            let from = (carry > 0).then_some((height - 1, carry));
+            carry += crate::protocol::subsidy(height);
+            self.pools.apply_amounts(height, carry, 0, from)?;
+            self.height = height;
+        }
+        Ok(())
+    }
 }

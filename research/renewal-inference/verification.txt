@@ -1,0 +1,104 @@
+Lean (version 4.12.0, x86_64-unknown-linux-gnu, commit dc2533473114, Release)
+559 explicit theorems across 69 local proof files.
+Initial inference 373, availability 69, overlapping rings 73, reservations 19, wallet recovery 10, recurring budgets 15.
+XAD reference e5a540d1d4c307d283b739b1473c3b0bbe02555a
+Previous serial model 4e0821810548f4f624eca4c72ed1f8dec85d3cfd
+Reference modules checked
+Checking Bounds
+Checking Quotation
+Checking Payments
+Checking Counts
+Checking FloorSum
+Checking Prices
+Checking Scanner
+Checking Evidence
+Checking Refinement
+Checking History
+Checking Dominance
+Checking Progress
+Checking Uniform
+Checking Packing
+Checking Greedy
+Checking Column
+Checking Offers
+Checking FixedOffers
+Checking Disclosure
+Checking Cutoff
+Checking Efficiency
+Checking Tables
+Checking Index
+Checking Fast
+Checking Families/Path
+Checking Families/Calendar
+Checking Families/Fill
+Checking Families/Close
+Checking Families/Initial
+Checking Families/Renew
+Checking Families/Linked
+Checking Rings
+Checking Separation
+Checking Larger
+Checking Limits
+Checking Fixtures
+Checking SoloOnly
+Checking Serials
+Checking Offsets
+Checking Payable
+Checking Single
+Checking Stored
+Checking Ceiling
+Checking Availability/Initial
+Checking Availability/Rows
+Checking Availability/Masters
+Checking Availability/Path
+Checking Availability/Calendar
+Checking Availability/Decision
+Checking Availability/Failure
+Checking Availability/Room
+Checking Availability/Information
+Checking Exposure/Amounts
+Checking Exposure/Rows
+Checking Exposure/Book
+Checking Exposure/Gate
+Checking Exposure/Sound
+Checking Exposure/History
+Checking Exposure/Reach
+Checking Exposure/Limits
+Checking Exposure/Extrema
+Checking Exposure/Example
+Checking Exposure/Selections
+Checking Exposure/Choices
+Checking Exposure/Hidden
+Checking Reservation
+Checking Recovery
+Checking Recurring
+Checking Results
+Confirmed all 559 indexed local theorem names after replay.
+Kernel replay passed on 4049 safe declarations including the reference.
+Excluded 2547 unsafe/partial compiler declarations. Checked 107 named results.
+Transitive logical dependencies #[Classical.choice, propext, Quot.sound]
+Numerical execution has no reference payment, opening, selector, stock or proof-witness dependencies.
+Reservation execution uses public pool arithmetic and no private ledger or receipt witnesses.
+Wallet restore requires opened records, spend markers and the public price only.
+The supply proof uses checked payment equations, selection, exact debits, pricing and reference stock conservation.
+Checked nine reservation decisions, 240 distinct pairs and five restore prices.
+Located the exact common deduction ceiling independently for 10,004 reduction levels.
+Compared 6,000 fee-aware deduction decisions to exhaustive positive payments.
+Checked 7,200 deduction intervals, a 16-member ring with 16 different offsets and rejection cases.
+Checked 327 blocked positions and all 16,496 amounts in the cutoff family.
+Checked all 240 position pairs and 1,050 exhaustive minimum/maximum problems.
+Reconciled the eight recorded v14 signed-size breakdowns. Run wire.sh to sign again.
+Compared both Lean evaluators with Python on 12 cases and pruned replay.
+The 10-atom solo quote passed. A straddling unquoted interval failed.
+Full clearance gave 150 atoms of exact reduction and no expiry in the stress fixture.
+Checked 7,793 floor sums or price-stability decisions by direct enumeration.
+Checked 18,392 hidden surviving sublists plus all homogeneous groups up to 64.
+Compared 181,200 linked starting values to the exact inverse bounds.
+12 solo renewals, 4,492,800 master heights, 16,474 distinct final stocks.
+Last public stock (2073600003, 2073616480), realized subset 2073600003..2073616476.
+All 12 compressed closing checks passed. Last reservation budget 2,073,616,480.
+All 16 positions matched the same local numerical sheets for 371 input values each.
+Checked all 2,419,201 physical tips, the height wrap and three merge budgets.
+Checked 16,182 digit plans and 15 Lean layout vectors.
+Funding fields in bytes: one column 8,728, with prior conversion 13,689, dual 13,114.
+All independent integer checks passed.

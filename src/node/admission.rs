@@ -1,7 +1,6 @@
 //! Per-strand relay policy. Only public occupancy can affect a public bid.
 //! Block acceptance and historical replay never consult these limits.
 use super::{MAX_INVENTORY, Node, Pending, Pool, templates::bid_order};
-use crate::block::BATCH_BLOCK_FLOOR;
 use crate::codec::Encode;
 use crate::ledger::Ledger;
 use crate::protocol::Strand;
@@ -10,6 +9,8 @@ use crate::{Error, Hash, Result, require};
 use std::collections::BTreeSet;
 
 const STEPS: usize = MAX_LEVEL as usize;
+// Preserve the existing relay capacity on quiet strands.
+const MIN_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const POOL_BYTES: usize = 64 * 1024 * 1024;
 const BYTES_PER_ATOM: usize = 16 * 1024;
 
@@ -35,7 +36,7 @@ impl Limits {
         // a visible eviction before it becomes public.
         let share = if private { 1 } else { 7 };
         let maximum = POOL_BYTES / 8 * share;
-        let base = (2 * chain.weight_baseline()).clamp(BATCH_BLOCK_FLOOR, maximum / 2);
+        let base = (2 * chain.weight_baseline()).clamp(MIN_QUEUE_BYTES, maximum / 2);
         Self {
             base,
             count: MAX_INVENTORY / 8 * share,
@@ -152,7 +153,7 @@ impl Plan {
             require(!usage.over(limits, tier), "relay capacity exhausted")?;
         }
         // Some resident rates would require an impossible total bid.
-        crate::transaction::check_payment_fee(plan.fee, 1)?;
+        crate::transaction::check_fee_bounds(plan.fee, crate::transaction::PAYMENT_FEE)?;
         Ok(plan)
     }
 }
@@ -174,12 +175,7 @@ impl Pool {
         tx: &Transaction,
         bytes: usize,
     ) -> Result<BTreeSet<Hash>> {
-        let limit = if tx.signed_payments() == crate::transaction::BATCH_SIZE {
-            chain.weight_limit().max(BATCH_BLOCK_FLOOR)
-        } else {
-            chain.weight_limit()
-        };
-        require(bytes <= limit, "transaction too heavy")?;
+        require(bytes <= chain.weight_limit(), "transaction too heavy")?;
         let plan = self.public_plan(Limits::for_chain(chain, false), bytes, tx.work_level())?;
         require(
             tx.fee() >= plan.fee,
@@ -295,7 +291,7 @@ impl Pool {
 
 impl Node {
     /// Estimate the public relay floor for a complete serialized transaction
-    /// at this tip. A batch must additionally cover every member's minimum.
+    /// at this tip. Renewals also have a two-atom minimum.
     pub fn relay_quote(
         &self,
         strand: Strand,
@@ -304,10 +300,7 @@ impl Node {
     ) -> Result<RelayQuote> {
         let pool = &self.pools[strand.index()];
         let chain = self.ledger(strand);
-        require(
-            bytes <= chain.weight_limit().max(BATCH_BLOCK_FLOOR),
-            "transaction too heavy",
-        )?;
+        require(bytes <= chain.weight_limit(), "transaction too heavy")?;
         let limits = Limits::for_chain(chain, false);
         let plan = pool.public_plan(limits, bytes, level)?;
         Ok(RelayQuote {

@@ -1,16 +1,13 @@
 //! Experimental full-interval proof using two complementary factors per
-//! digit. Check every coefficient of their product. The output count and
-//! build determine the public parameters. No amount or ring selects them.
+//! digit. Check every coefficient of their product. The output count
+//! determines the public parameters. No amount or ring selects them.
 use super::*;
 use crate::transaction::fail_stop::setup::Element;
 use std::sync::OnceLock;
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 
-#[cfg(not(feature = "experimental-v15"))]
-mod classic;
-#[cfg(feature = "experimental-v15")]
 mod single;
-#[cfg(feature = "experimental-v15")]
+
 mod split;
 
 type Places = Vec<(usize, u64)>;
@@ -28,11 +25,8 @@ struct Schedule {
 
 fn schedule(columns: usize) -> Result<&'static Schedule> {
     match columns {
-        #[cfg(not(feature = "experimental-v15"))]
-        1 | 2 => Ok(&classic::PARAMETERS),
-        #[cfg(feature = "experimental-v15")]
         1 => Ok(&single::PARAMETERS),
-        #[cfg(feature = "experimental-v15")]
+
         2 => Ok(&split::PARAMETERS),
         _ => Err(Error("invalid credit count")),
     }
@@ -571,10 +565,6 @@ fn check_alphabet(raw: &[u64], table: &Alphabet, symmetric: bool) {
 fn digit_tables_require_the_exact_format_and_consistent_points() -> Result<()> {
     for columns in 1..=2 {
         let spec = schedule(columns)?;
-        // v14 uses the same public table for both shapes.
-        if columns == 2 && std::ptr::eq(spec, schedule(1)?) {
-            continue;
-        }
         let raw = spec.bytes;
         assert!(Keys::read_setup(spec, &raw[..raw.len() - 1]).is_err());
         let mut wrong = raw.to_vec();
@@ -607,9 +597,6 @@ fn write_candidate(name: &str, data: &[u8]) -> Result<()> {
 #[test]
 #[ignore = "generate local candidate public parameters for review"]
 fn generate_radix_parameters() -> Result<()> {
-    #[cfg(not(feature = "experimental-v15"))]
-    let candidates = [(1, "radix-candidate.bin")];
-    #[cfg(feature = "experimental-v15")]
     let candidates = [(1, "single-candidate.bin"), (2, "split-candidate.bin")];
     for (columns, file) in candidates {
         let spec = schedule(columns)?;

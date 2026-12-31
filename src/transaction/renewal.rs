@@ -1,652 +1,398 @@
-//! A batch is one atomic payment in the pool and in a slave. Its 64
-//! component signatures are independent. Each sender can leave
-//! after submitting one signed payment and its masked contribution.
-//! Only a complete, registered batch can be included in a block.
-use super::work::FerryWork;
 use super::*;
-use crate::ledger::{FerryCertificate, Ledger};
-use crate::output::Address;
-use crate::protocol::{FIRST_PAYMENT_INDEX, RETAIN};
-use bls12_381::Scalar as Fr;
+use crate::block::{Block, Packing};
+use crate::ledger::Ledger;
+use crate::output::Account;
+use crate::protocol::RETAIN;
+use crate::protocol::{
+    BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, LOOP_START, MAX_HEIGHT, next_height, subsidy,
+};
+use crate::ticket::{VerifyWork, test_solution};
+use crate::transaction::tests::Chain;
+use crate::wallet::Wallet;
 use rand_core::OsRng;
-use std::collections::BTreeMap;
 
-mod booking;
-mod ferry;
-mod masks;
-pub use booking::FerryReservation;
-pub use ferry::{FerryRoster, FerrySeat};
-use masks::Share;
-
-pub(super) const LANES: usize = 4;
-pub const BATCH_SIZE: usize = LANES * RING_SIZE;
-const _: () = assert!(BATCH_SIZE == 64);
-
-// Never pair both sides of the same split in a group. Keep public
-// rewards separate so they cannot disclose a private residual.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Reward,
-    First,
-    Other,
+struct Work;
+impl VerifyWork for Work {
+    fn digest(&mut self, _: Option<Hash>, _: &[u8]) -> Hash {
+        [0; 32]
+    }
 }
 
-impl Source {
-    fn new(id: OutputId, first: bool) -> Self {
-        if id.index < FIRST_PAYMENT_INDEX {
-            Self::Reward
-        } else if first {
-            Self::First
+// A sparse parent view with independent receipts, not an assertion that
+// all intervening masters or the historical issuance were replayed.
+fn parents(start: u64, reduced: bool) -> Result<(Chain, References, Vec<Spend>)> {
+    let owner = Account::generate(&mut OsRng);
+    let mut chain = Chain::new(61, 0, &owner);
+    chain.outputs.clear();
+    chain.height = next_height(start + RETAIN);
+    chain.scale =
+        DecimalScale::at_height(chain.height).with_shortfall(if reduced { 100 } else { 0 });
+    let mut participants = vec![];
+    // At the first rollover, include a payment from the very last master.
+    // It needs the ticket's nine side confirmations even as a decoy.
+    if start == 0 {
+        chain.ages.payment = 1;
+    }
+    let ring = std::array::from_fn(|m| OutputId {
+        height: if start == 0 && m == RING_SIZE - 1 {
+            RETAIN
+        } else if start == MAX_HEIGHT - RETAIN {
+            // Exercise a complete renewal ring from a single month across label wrap.
+            start + 61 + m as u64
         } else {
-            Self::Other
-        }
-    }
-
-    fn from_record(view: &impl View, id: OutputId) -> Result<Self> {
-        let record = view.record(id).ok_or(Error("missing renewal member"))?;
-        let credit = record.credit.ok_or(Error("missing renewal credit"))?;
-        Ok(Self::new(id, credit.first_split()))
-    }
-}
-
-struct Directory {
-    id: Hash,
-    rings: Vec<References>,
-    keys: Vec<Point>,
-}
-
-impl Directory {
-    fn check_registered(&self, view: &impl View) -> Result<()> {
-        require(
-            self.rings
-                .iter()
-                .flatten()
-                .all(|&id| view.ferry_state(id) == Some(FerryState::Registered)),
-            "unconfirmed or redeemed ferry seat",
-        )
-    }
-
-    fn checked(view: &impl View, rings: Vec<References>, plan: Hash) -> Result<Self> {
-        let at = view.next_height();
-        let boundary = previous_period(at);
-        require(
-            rings.len() == LANES && rings.windows(2).all(|p| p[0] < p[1]),
-            "invalid renewal directory",
-        )?;
-        crate::protocol::validate_rings_with(&rings, at, view.spend_ages(), RingPolicy::Renewal)?;
-        let mut statement = Vec::new();
-        view.strand().encode(&mut statement);
-        view.next_scale().encode(&mut statement);
-        boundary.encode(&mut statement);
-        view.period_anchor().encode(&mut statement);
-        let source = Source::from_record(view, rings[0][0])?;
-        let mut keys = Vec::with_capacity(BATCH_SIZE);
-        let mut seen = BTreeSet::new();
-        for ring in &rings {
-            for &id in ring {
-                let record = view.record(id).ok_or(Error("missing renewal member"))?;
-                let credit = record.credit.ok_or(Error("missing renewal credit"))?;
-                require(
-                    Source::new(id, credit.first_split()) == source,
-                    "mixed renewal sources",
-                )?;
-                let key = record.public(Role::Ordinary)?;
-                require(seen.insert(key.compress()), "duplicate renewal key")?;
-                keys.push(key);
-                id.encode(&mut statement);
-                record.encode(&mut statement);
-            }
-        }
-        Ok(Self {
-            id: hash(b"renewal/certified-directory/v1", &[&plan, &statement]),
-            rings,
-            keys,
-        })
-    }
-}
-
-// The collector orders all 64 independently stamped submissions.
-fn link(tip: Hash, row: Hash) -> Hash {
-    hash(b"renewal/link/v11", &[&tip, &row])
-}
-
-fn closing_statement(
-    view: &impl View,
-    directory: Hash,
-    prefix: Hash,
-    construction: FerryCertificate,
-) -> Result<Hash> {
-    let difficulty = view.difficulty()?;
-    require(difficulty > 0, "zero renewal difficulty")?;
-    Ok(hash(
-        b"renewal/close/v3",
-        &[
-            &directory,
-            &prefix,
-            &construction.bytes(),
-            &view.tip(),
-            &difficulty.to_le_bytes(),
-        ],
-    ))
-}
-
-#[derive(Clone)]
-pub struct RenewalSubmission {
-    member: Transaction,
-    share: Share,
-    construction: FerryCertificate,
-}
-
-impl Encode for RenewalSubmission {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.member.encode(out);
-        self.share.encode(out);
-        self.construction.encode(out);
-    }
-}
-
-impl Decode for RenewalSubmission {
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        let member = Transaction::decode(r)?;
-        member.member_directory()?;
-        member.check_sender_work()?;
-        let share = Share::decode(r)?;
-        require(
-            share.commitment() == member.core.proofs[0].nonce,
-            "wrong renewal contribution",
-        )?;
-        let construction = FerryCertificate::decode(r)?;
-        Ok(Self {
-            member,
-            share,
-            construction,
-        })
-    }
-}
-
-impl RenewalSubmission {
-    pub(crate) fn for_roster(
-        chain: &Ledger,
-        roster: &FerryRoster,
-        spend: Spend,
-        to: Address,
-        fee: u64,
-        level: WorkLevel,
-    ) -> Result<Self> {
-        let construction = chain.check_assignment(spend.id, roster)?;
-        Self::make(
-            chain,
-            &roster.checked(chain)?,
-            spend,
-            to,
-            fee,
-            level,
-            construction,
-        )
-    }
-
-    fn make(
-        view: &impl View,
-        directory: &Directory,
-        spend: Spend,
-        to: Address,
-        fee: u64,
-        level: WorkLevel,
-        construction: FerryCertificate,
-    ) -> Result<Self> {
-        directory.check_registered(view)?;
-        let slot = directory
-            .rings
-            .iter()
-            .flatten()
-            .position(|&id| id == spend.id)
-            .ok_or(Error("missing renewal slot"))?;
-        let value = spend.units(view.next_scale())?;
-        check_fee_bounds(fee, RENEWAL_FEE)?;
-        require(value > fee, "renewal does not cover fee")?;
-        let amount = value - fee;
-        let (output, mask) =
-            Payment::ordinary(to, amount).seal(view.strand(), view.next_scale(), &mut OsRng)?;
-        let share = Share::masked(directory, slot, spend.opening.secret, value, mask)?;
-        let mode = Mode::Member {
-            directory: directory.id,
-            commitment: share.commitment(),
-        };
-        let member = finish(
-            view,
-            &[spend],
-            &[directory.rings[slot / RING_SIZE]],
-            vec![output],
-            Zeroizing::new(vec![(amount, mask)]),
-            mode,
-            fee,
-            level,
+            start + 61 + m as u64 * BLOCKS_PER_MONTH
+        },
+        index: FIRST_PAYMENT_INDEX,
+    });
+    for id in ring {
+        let recipient = Account::generate(&mut OsRng);
+        let value = 100 + participants.len() as u64;
+        let (output, _) = Payment::ordinary(recipient.address(), value).seal(
+            chain.strand(),
+            DecimalScale::at_height(id.height),
             &mut OsRng,
         )?;
-        Ok(Self {
-            member,
-            share,
-            construction,
-        })
+        let record = output.record();
+        assert!(RingRecord::from_bytes(&record.bytes())? == record);
+        chain.outputs.insert(id, output);
+        participants.push(chain.spend(&recipient, id, Action::Ordinary, Role::Ordinary));
     }
-
-    pub fn id(&self) -> Hash {
-        self.member.id()
-    }
-
-    pub fn directory(&self) -> Hash {
-        self.member.member_directory().expect("checked member")
-    }
-
-    pub fn ferry_certificate(&self) -> FerryCertificate {
-        self.construction
-    }
-
-    pub fn strand(&self) -> Strand {
-        self.member.strand()
-    }
+    Ok((chain, ring, participants))
 }
 
-impl Transaction {
-    pub fn ferry_certificate(&self) -> Option<FerryCertificate> {
-        match &self.projection {
-            Projection::Batch(seal) => Some(seal.construction),
-            _ => None,
-        }
-    }
-
-    pub fn renewal_commitment(&self) -> Option<Hash> {
-        match &self.projection {
-            Projection::Batch(seal) => Some(seal.tip),
-            _ => None,
-        }
-    }
-
-    fn member_directory(&self) -> Result<Hash> {
-        let Projection::Member(id) = self.projection else {
-            return Err(Error("expected renewal submission"));
-        };
-        require(
-            self.core.inputs.len() == 1
-                && self.outputs().len() == 1
-                && self.core.old()
-                && self.core.proofs.len() == 1
-                && matches!(self.core.inputs[0].action, Action::Ordinary),
-            "invalid renewal dimensions",
-        )?;
-        Ok(id)
-    }
-
-    fn member(&self, i: usize, directory: Hash, fee: u64, stamp: Stamp) -> Self {
-        Self {
-            core: Core {
-                strand: self.strand(),
-                scale: self.scale(),
-                fee,
-                boundary: self.expiry_boundary(),
-                stamp,
-                anchor: self.core.anchor,
-                inputs: vec![self.core.inputs[i].clone()],
-                outputs: vec![self.outputs()[i].clone()],
-                proofs: vec![self.core.proofs[i].clone()],
-            },
-            projection: Projection::Member(directory),
-            auth: vec![self.auth[i].clone()],
-        }
-    }
-}
-
-/// Miner-local, one instance per candidate directory. A failed submission
-/// leaves the prior work and all counters intact.
-pub struct RenewalBatch {
-    directory: Hash,
-    // The verified seed commits to the entire snapshot on this branch.
-    // Checking its ID on a new tip avoids rebuilding an older plan per row.
-    seed_id: Option<Hash>,
-    closed: Option<Box<Seal>>,
-    prefix: Hash,
-    members: Vec<RenewalSubmission>,
-    effects: Effects,
-    counts: BTreeMap<References, usize>,
-}
-
-impl RenewalBatch {
-    pub fn new(directory: Hash) -> Self {
-        Self {
-            directory,
-            seed_id: None,
-            closed: None,
-            prefix: directory,
-            members: Vec::new(),
-            effects: Effects::default(),
-            counts: BTreeMap::new(),
-        }
-    }
-
-    pub fn count(&self) -> usize {
-        self.members.len()
-    }
-
-    pub fn append(&mut self, chain: &Ledger, submission: RenewalSubmission) -> Result<()> {
-        let seed = chain
-            .block_id(submission.construction.seed_height)
-            .ok_or(Error("missing ferry seed"))?;
-        if let Some(expected) = self.seed_id {
-            require(seed == expected, "replaced ferry seed")?;
-        } else {
-            chain.check_construction(
-                submission.construction,
-                submission.member.core.inputs[0].ids[0],
-                self.directory,
-            )?;
-        }
-        self.push(chain, submission)?;
-        self.seed_id = Some(seed);
-        Ok(())
-    }
-
-    fn push(&mut self, view: &impl View, submission: RenewalSubmission) -> Result<()> {
-        require(
-            self.count() < BATCH_SIZE && submission.directory() == self.directory,
-            "wrong or completed directory",
-        )?;
-        require(
-            self.members
-                .first()
-                .is_none_or(|row| row.construction == submission.construction),
-            "mixed ferry certificates",
-        )?;
-        submission.member.check_sender_work()?;
-        let tx = &submission.member;
-        let ring = tx.core.inputs[0].ids;
-        let count = self.counts.get(&ring).copied().unwrap_or(0);
-        require(
-            count < RING_SIZE && (count > 0 || self.counts.len() < LANES),
-            "full renewal ring",
-        )?;
-        let mut effects = self.effects.clone();
-        effects.merge(tx.effects(view)?)?;
-        tx.verify_payment(view)?;
-        self.effects = effects;
-        self.counts.insert(ring, count + 1);
-        self.prefix = link(self.prefix, submission.id());
-        self.members.push(submission);
-        Ok(())
-    }
-
-    pub fn close(&mut self, chain: &Ledger) -> Result<()> {
-        self.close_with(chain)
-    }
-
-    fn close_with(&mut self, view: &impl View) -> Result<()> {
-        self.expire(view.tip());
-        require(self.closed.is_none(), "batch already closed")?;
-        require(self.count() == BATCH_SIZE, "need 64 renewal submissions")?;
-        let construction = self.members[0].construction;
-        let directory = Directory::checked(
-            view,
-            self.counts.keys().copied().collect(),
-            construction.plan,
-        )?;
-        require(
-            directory.id == self.directory,
-            "different renewal directory",
-        )?;
-        directory.check_registered(view)?;
-        view.check_construction(construction, directory.rings[0][0], directory.id)?;
-        // A reorganization can remove a registration or invalidate an input.
-        let mut effects = Effects::default();
-        for row in &self.members {
-            effects.merge(row.member.effects(view)?)?;
-        }
-        // A signed share digest does not establish that the shares cancel.
-        // Check both aggregate openings before spending the miner's work.
-        let fees = std::array::from_fn(|i| self.members[i].member.fee());
-        let core = self.batch_core(view, &fees)?;
-        let mut total = self.members[0].share.clone();
-        for row in &self.members[1..] {
-            total.add(&row.share);
-        }
-        let moved = total.value;
-        compact::check_aggregate(&core.outputs, core.fee, moved, total.audit)?;
-        let proof = Proof::prove_debit(&core.projection_message(moved), total.ordinary, &mut OsRng);
-        core.verify_debit(moved, proof)?;
-        let statement = closing_statement(view, self.directory, self.prefix, construction)?;
-        let (closing_nonce, tip) = FerryWork::Close.solve(&statement)?;
-        self.closed = Some(Box::new(Seal {
-            moved,
-            proof,
-            audit: total.audit,
-            parent: view.tip(),
-            construction,
-            fees,
-            stamps: std::array::from_fn(|i| self.members[i].member.core.stamp),
-            closing_nonce,
-            tip,
-        }));
-        Ok(())
-    }
-
-    fn expire(&mut self, parent: Hash) {
-        if self.closed.as_ref().is_some_and(|c| c.parent != parent) {
-            self.closed = None;
-        }
-    }
-
-    /// Keep confirmed submissions across missed blocks. The collector can
-    /// close again without asking any passenger to come back online.
-    pub fn refresh(&mut self, chain: &Ledger) -> bool {
-        self.expire(chain.tip());
-        !self.effects.images.iter().any(|image| chain.spent(image))
-            && self
-                .counts
-                .keys()
-                .flatten()
-                .all(|&id| chain.ferry_registered(id))
-            && self.members.first().is_none_or(|row| {
-                chain.block_id(row.construction.seed_height) == self.seed_id
-                    && row.member.period_anchor() == chain.period_anchor()
-                    && row.member.scale() == chain.next_scale()
-                    && row.member.strand() == chain.strand()
-            })
-    }
-
-    fn closed(&self) -> Result<&Seal> {
-        self.closed
-            .as_deref()
-            .ok_or(Error("missing renewal closure"))
-    }
-
-    pub fn commitment(&self) -> Result<Hash> {
-        Ok(self.closed()?.tip)
-    }
-
-    pub fn commitment_at(&self, chain: &Ledger) -> Result<Hash> {
-        let closed = self.closed()?;
-        require(closed.parent == chain.tip(), "stale renewal closure")?;
-        Ok(closed.tip)
-    }
-
-    /// Build a complete transaction and recheck every member at the current
-    /// tip before giving it to the ordinary relay and miner packing code.
-    pub fn settle(&self, chain: &Ledger) -> Result<Transaction> {
-        let tx = self.combine(chain)?;
-        chain.validate_transaction(&tx)?;
-        Ok(tx)
-    }
-
-    fn combine(&self, view: &impl View) -> Result<Transaction> {
-        let closed = self.closed()?;
-        require(closed.parent == view.tip(), "stale renewal closure")?;
-        Ok(Transaction {
-            core: self.batch_core(view, &closed.fees)?,
-            projection: Projection::Batch(Box::new(closed.clone())),
-            auth: self
-                .members
-                .iter()
-                .map(|row| row.member.auth[0].clone())
-                .collect(),
-        })
-    }
-
-    fn batch_core(&self, view: &impl View, fees: &[u64; BATCH_SIZE]) -> Result<Core> {
-        Ok(Core {
-            strand: view.strand(),
-            scale: view.next_scale(),
-            boundary: previous_period(view.next_height()),
-            stamp: Stamp::default(),
-            anchor: view.period_anchor(),
-            fee: batch_fee(fees)?,
-            inputs: self
-                .members
-                .iter()
-                .map(|row| row.member.core.inputs[0].clone())
-                .collect(),
-            outputs: self
-                .members
-                .iter()
-                .map(|row| row.member.outputs()[0].clone())
-                .collect(),
-            proofs: self
-                .members
-                .iter()
-                .map(|row| row.member.core.proofs[0].clone())
-                .collect(),
-        })
-    }
-}
-
-fn batch_fee(fees: &[u64; BATCH_SIZE]) -> Result<u64> {
-    let mut total = 0u64;
-    for &fee in fees {
-        // A higher bid from another passenger cannot cover a shortfall.
-        check_fee_bounds(fee, RENEWAL_FEE)?;
-        total = total
-            .checked_add(fee)
-            .ok_or(Error("renewal fee overflow"))?;
-    }
-    check_fee_bounds(total, MIN_BATCH_FEE)?;
-    Ok(total)
-}
-
-#[derive(Clone)]
-pub(super) struct Seal {
-    pub moved: u64,
-    proof: Proof,
-    audit: Fr,
-    pub(super) parent: Hash,
-    construction: FerryCertificate,
-    pub(super) fees: [u64; BATCH_SIZE],
-    stamps: [Stamp; BATCH_SIZE],
-    closing_nonce: u32,
-    tip: Hash,
-}
-
-impl Encode for Seal {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.moved.encode(out);
-        self.proof.encode(out);
-        self.audit.encode(out);
-        self.parent.encode(out);
-        self.construction.encode(out);
-        for fee in self.fees {
-            crate::codec::write_varint(fee, out);
-        }
-        for stamp in self.stamps {
-            stamp.bits().encode(out);
-        }
-        self.closing_nonce.encode(out);
-        self.tip.encode(out);
-    }
-}
-
-impl Decode for Seal {
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        let moved = u64::decode(r)?;
-        let proof = Proof::decode(r)?;
-        let audit = Fr::decode(r)?;
-        let parent = r.array()?;
-        let construction = FerryCertificate::decode(r)?;
-        let mut fees = [0; BATCH_SIZE];
-        for fee in &mut fees {
-            *fee = crate::codec::read_varint(r)?;
-        }
-        let mut stamps = [Stamp::default(); BATCH_SIZE];
-        for stamp in &mut stamps {
-            *stamp = Stamp::from_bits(u32::decode(r)?)?;
-        }
-        let closing_nonce = u32::decode(r)?;
-        let tip = r.array()?;
-        Ok(Self {
-            moved,
-            proof,
-            audit,
-            parent,
-            construction,
-            fees,
-            stamps,
-            closing_nonce,
-            tip,
-        })
-    }
-}
-
-impl Seal {
-    pub(super) fn check_fees(&self, claimed: u64) -> Result<()> {
-        require(batch_fee(&self.fees)? == claimed, "wrong renewal fee total")
-    }
-
-    pub(super) fn level(&self) -> WorkLevel {
-        self.stamps
+fn renewal_node(chain: &Chain) -> Result<crate::node::Node> {
+    let strand = chain.strand();
+    let mut node = crate::node::Node::new();
+    *node.history.ledger_mut(strand) = Ledger::test_parent_at_cut(
+        strand,
+        MAX_HEIGHT,
+        40_000,
+        chain
+            .outputs
             .iter()
-            .map(|s| s.level())
-            .min()
-            .expect("fixed batch")
-    }
-
-    pub(super) fn verify(&self, tx: &Transaction, view: &impl View) -> Result<()> {
-        self.check_fees(tx.fee())?;
-        require(
-            tx.core.proofs.len() == BATCH_SIZE
-                && self.moved > tx.fee()
-                && self.moved <= crate::amount::CAPACITY,
-            "invalid renewal total or fees",
-        )?;
-        let mut counts = BTreeMap::new();
-        for ring in tx.rings() {
-            *counts.entry(*ring).or_insert(0usize) += 1;
-        }
-        require(
-            counts.values().all(|&n| n == RING_SIZE),
-            "incomplete renewal ring",
-        )?;
-        let directory =
-            Directory::checked(view, counts.into_keys().collect(), self.construction.plan)?;
-        // Reject even a bad final stamp or link before checking the
-        // aggregate opening and the 64 individual payment proofs.
-        let mut members = Vec::with_capacity(BATCH_SIZE);
-        let mut tip = directory.id;
-        for (i, &stamp) in self.stamps.iter().enumerate() {
-            let member = tx.member(i, directory.id, self.fees[i], stamp);
-            member.member_directory()?;
-            member.check_sender_work()?;
-            tip = link(tip, member.id());
-            members.push(member);
-        }
-        let statement = closing_statement(view, directory.id, tip, self.construction)?;
-        let tip = FerryWork::Close.check(&statement, self.closing_nonce)?;
-        require(tip == self.tip, "invalid renewal work chain")?;
-        // Check the cheap proof of work before reconstructing a potentially
-        // historical snapshot. A valid nonce alone cannot choose the list.
-        view.check_construction(self.construction, directory.rings[0][0], directory.id)?;
-        tx.core.verify_debit(self.moved, self.proof)?;
-        compact::check_aggregate(tx.outputs(), tx.fee(), self.moved, self.audit)?;
-        for member in members {
-            member.verify_payment(view)?;
-        }
-        Ok(())
-    }
+            // The synthetic parent covers all 16 inputs. Their real
+            // values are 100 through 115, below this public limit.
+            .map(|(&id, out)| (id, (out.record(), 200)))
+            .collect(),
+    )?;
+    Ok(node)
+}
+#[test]
+fn solo_renewal_of_a_private_receipt_can_confirm_at_the_last_height() -> Result<()> {
+    let (mut chain, ring, mut people) = parents(RETAIN, true)?;
+    let spend = people.pop().unwrap();
+    let recipient = Account::generate(&mut OsRng);
+    chain.height = crate::protocol::expiry(spend.id.height)?;
+    let gross = spend.units(chain.next_scale())?;
+    assert_eq!(gross + 1, spend.opening.amount);
+    let tx = renew_solo(
+        &chain,
+        spend,
+        ring,
+        recipient.address(),
+        5,
+        WorkLevel::default(),
+        &mut OsRng,
+    )?;
+    let tx = Transaction::from_bytes(&tx.bytes())?;
+    tx.verify(&chain)?;
+    assert!(tx.is_renewal());
+    assert_eq!(
+        tx.outputs()[0]
+            .open(&recipient, chain.strand(), Role::Ordinary)
+            .unwrap()
+            .amount,
+        gross - 5
+    );
+    assert!(tx.core.inputs[0].conversion.is_some());
+    let proof = tx.core.proof.funding.as_bytes();
+    let truncated = FundingProof::from_bytes(&proof[..proof.len() - 1])?;
+    assert!(compact::verify(&chain, &tx, &truncated).is_err());
+    chain.height = next_height(chain.height);
+    assert!(tx.verify(&chain).is_err());
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests;
+#[test]
+fn reduced_private_receipt_requires_both_remainder_and_credit_proofs() -> Result<()> {
+    let (chain, ring, mut people) = parents(RETAIN, true)?;
+    let spend = people.pop().unwrap();
+    let receiver = Account::generate(&mut OsRng);
+    let amount = spend.units(chain.next_scale())?;
+    assert_eq!(amount + 1, spend.opening.amount);
+    let tx = renew_solo(
+        &chain,
+        spend,
+        ring,
+        receiver.address(),
+        RENEWAL_FEE,
+        WorkLevel::default(),
+        &mut OsRng,
+    )?;
+    let tx = Transaction::from_bytes(&tx.bytes())?;
+    tx.verify(&chain)?;
+    let mut weak = tx.clone();
+    for nonce in 0..256 {
+        weak.core.stamp = Stamp::from_bits((1 << 28) | nonce)?;
+        if weak.check_sender_work().is_err() {
+            break;
+        }
+    }
+    assert_eq!(
+        weak.verify(&chain).err(),
+        Some(Error("invalid sender work"))
+    );
+    let [output] = tx.outputs() else {
+        panic!("expected exactly one renewal output")
+    };
+    let received = output
+        .open(&receiver, chain.strand(), Role::Ordinary)
+        .unwrap();
+    assert_eq!(received.amount, amount - RENEWAL_FEE);
+    let proof = &tx.core.proof.funding;
+    let raw = compact::packed::unpack(&tx)?;
+    let without_prior = compact::packed::pack(&raw[96..])?;
+    assert!(compact::verify(&chain, &tx, &without_prior).is_err());
+    let truncated = &proof.as_bytes()[..proof.as_bytes().len() - 1];
+    assert!(compact::verify(&chain, &tx, &FundingProof::from_bytes(truncated)?).is_err());
+    Ok(())
+}
+
+fn win_ticket(
+    mut candidate: crate::ticket::Candidate,
+    view: &Ledger,
+    engine: &mut crate::ticket::RandomX,
+) -> Result<crate::ticket::Solution> {
+    let mut targets = [0; crate::protocol::STRANDS];
+    targets[view.strand().index()] = view.difficulty()?;
+    for nonce in 0..512 {
+        match candidate.attempt(nonce, &targets, engine) {
+            Err(next) => candidate = next,
+            Ok(solution) => return Ok(solution),
+        }
+    }
+    Err(Error("no ticket selected the test strand"))
+}
+
+#[test]
+fn two_solo_renewals_share_one_pool_debit_on_an_ordinary_randomx_ticket() -> Result<()> {
+    use crate::ticket::{Candidate, RandomX};
+    let (chain, ring, people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let strand = chain.strand();
+    let mut node = renewal_node(&chain)?;
+    let receiver = Wallet::new();
+    let miner = Wallet::new();
+    let mut gross = 0;
+    let mut fees = 0;
+    // Both independent owners happen to use the same set of passive decoys.
+    for (spend, fee) in people.into_iter().zip([2, 5]) {
+        gross += spend.units(node.ledger(strand).next_scale())?;
+        let tx = renew_solo(
+            node.ledger(strand),
+            spend,
+            ring,
+            receiver.address(),
+            fee,
+            WorkLevel::default(),
+            &mut OsRng,
+        )?;
+        assert!(tx.is_renewal());
+        assert_eq!(tx.private_reserve(node.ledger(strand))?, 200);
+        let proof = tx.core.proof.funding.as_bytes().len();
+        assert_eq!(proof, 7_918);
+        assert_eq!(tx.bytes().len(), 10_414);
+        println!(
+            "solo v{} signed={} funding={proof} policy=1",
+            VERSION,
+            tx.bytes().len()
+        );
+        fees += tx.fee();
+        node.submit(tx, 0)?;
+    }
+    node.tick(600_000);
+    let view = node.ledger(strand);
+    let mut engine = RandomX::new()?;
+    let solution = win_ticket(Candidate::new(node.tips(), &mut OsRng), view, &mut engine)?;
+    let now = view.next_height() * 120;
+    let block = node.assemble(solution, now, &miner)?;
+    assert_eq!(block.master().renewal_count(), 2);
+    assert_eq!(
+        block.master().pool().deductions().collect::<Vec<_>>(),
+        [(LOOP_START, 400)]
+    );
+    assert_eq!(block.reward(), subsidy(block.height()) + fees);
+    assert_eq!(gross, 201);
+    let pool = block.master().pool();
+    assert!(pool.has_reservations());
+    let mut bytes = pool.bytes();
+    bytes[7] ^= 0x80;
+    let stripped = crate::pool::MasterPool::from_bytes(&bytes)?;
+    assert!(!stripped.has_reservations());
+    assert_eq!(stripped.created(), pool.created());
+    assert_eq!(
+        stripped.check_migrations(block.height(), 400, block.transactions()),
+        Err(Error("incorrect reservation flag"))
+    );
+    assert!(
+        block
+            .master()
+            .pool()
+            .check_migrations(block.height(), gross, block.transactions())
+            .is_err()
+    );
+    crate::ledger::check_pruned_solo(&block, view, &mut engine)?;
+    node.accept(Block::from_bytes(&block.bytes())?, &mut engine, now)?;
+    assert_eq!(
+        receiver.balance(node.ledger(strand))?.total,
+        u128::from(gross - fees)
+    );
+    Ok(())
+}
+
+#[test]
+fn private_renewal_all_sixteen_positions_share_the_same_public_budget() -> Result<()> {
+    let (parent, ring, people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let strand = parent.strand();
+    let receiver = Wallet::new();
+    let other = Wallet::new();
+    let miner = Wallet::new();
+    let fee = RENEWAL_FEE;
+    let mut observation = None;
+    let mut receipts = std::collections::BTreeSet::new();
+    for (slot, spend) in people.into_iter().enumerate() {
+        let mut node = renewal_node(&parent)?;
+        let view = node.ledger(strand);
+        assert_eq!(spend.id, ring[slot]);
+        let gross = spend.units(view.next_scale())?;
+        let tx = renew_solo(
+            view,
+            spend,
+            ring,
+            receiver.address(),
+            fee,
+            WorkLevel::default(),
+            &mut OsRng,
+        )?;
+        let wire = tx.bytes();
+        let tx = Transaction::from_bytes(&wire)?;
+        assert_eq!(tx.policy.bytes(), [10]);
+        assert_eq!(tx.possible_sources(0), ring);
+        assert_eq!(tx.private_reserve(view)?, 200);
+        let now = view.next_height() * 120;
+        node.submit(tx, 0)?;
+        node.tick(600_000);
+        let block = node.assemble(test_solution(node.tips()), now, &miner)?;
+        assert_eq!(block.transactions().count(), 1);
+        let facts = (
+            block.master().parent(),
+            block.height(),
+            block.reward(),
+            block.master().pool().bytes(),
+            wire.len(),
+            block.bytes().len(),
+            block.transactions().next().unwrap().fee(),
+        );
+        assert_eq!(observation.get_or_insert(facts.clone()), &facts);
+        node.accept_with(Block::from_bytes(&block.bytes())?, &mut Work, now)?;
+        node.set_slave_window(strand, 0)?;
+        let view = node.ledger(strand);
+        let received = receiver.balance(view)?.total;
+        assert_eq!(received, u128::from(gross - fee));
+        assert_eq!(other.balance(view)?.total, 0);
+        assert!(receipts.insert(received));
+        assert_eq!(view.spend_debit(block.height()).unwrap().previous, fee + 1);
+    }
+    assert_eq!(receipts, (98..=113).collect());
+    Ok(())
+}
+
+#[test]
+fn private_renewal_backup_before_payment_recovers_after_the_cut() -> Result<()> {
+    use crate::protocol::REWARD_AGE;
+    let (parent, ring, people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let strand = parent.strand();
+    let mut node = renewal_node(&parent)?;
+    node.history.ledger_mut(strand).test_before_renewal_cut()?;
+    let miner = Wallet::new();
+    let receiver = Wallet::new();
+    let backup = receiver.encrypt(b"disposable test keys")?;
+    let spend = people.into_iter().next().unwrap();
+    let original = spend.id;
+    let chain = node.ledger(strand);
+    let at = chain.next_height();
+    assert!(at.is_multiple_of(RETAIN));
+    let tx = renew_solo(
+        chain,
+        spend,
+        ring,
+        receiver.address(),
+        RENEWAL_FEE,
+        WorkLevel::default(),
+        &mut OsRng,
+    )?;
+    let size = tx.bytes().len();
+    drop(receiver);
+    node.submit(tx.clone(), 0)?;
+    node.tick(600_000);
+    let time = at * 120;
+    let block = node.assemble(test_solution(node.tips()), time, &miner)?;
+    assert_eq!(block.transactions().count(), 1);
+    let chain = node.history.ledger_mut(strand);
+    chain.test_close_sparse_period(Block::from_bytes(&block.bytes())?, &mut Work)?;
+    chain.set_slave_window(0)?;
+    assert!(chain.block(at).is_none());
+    assert!(chain.record(original).is_none());
+    assert!(chain.validate_transaction(&tx).is_err());
+    let restored = Wallet::decrypt(&backup, b"disposable test keys")?;
+    let fresh = OutputId {
+        height: at,
+        index: FIRST_PAYMENT_INDEX,
+    };
+    assert_eq!(restored.balance(chain)?.total, 98);
+    assert_eq!(chain.renewal_limit(fresh), Some(198));
+    assert_ne!(chain.renewal_limit(fresh), Some(98));
+
+    // Let the new receipt and all fifteen passive decoys mature, then
+    // authorize a second renewal without access to the first sender.
+    for i in 1..REWARD_AGE {
+        let chain = node.ledger(strand);
+        let packing = Packing::for_chain(chain, chain.weight_limit());
+        let now = time + i * 120;
+        let block = Block::assemble(
+            test_solution(node.tips()),
+            now,
+            miner.address(),
+            packing,
+            &mut OsRng,
+        )?;
+        node.history
+            .ledger_mut(strand)
+            .append(block, &mut Work, now)?;
+    }
+    let chain = node.ledger(strand);
+    let final_owner = Wallet::new();
+    let next = restored.renew(chain, fresh, final_owner.address(), RENEWAL_FEE)?;
+    chain.validate_transaction(&next)?;
+    assert_eq!(next.bytes().len(), size);
+    assert!(next.is_renewal());
+    assert_ne!(tx.images().next(), next.images().next());
+    assert_ne!(
+        tx.serials().next().unwrap().marker(),
+        next.serials().next().unwrap().marker()
+    );
+    let mut packing = Packing::for_chain(chain, chain.weight_limit());
+    assert!(packing.push_public(&next, size));
+    let now = time + REWARD_AGE * 120;
+    let block = Block::assemble(
+        test_solution(node.tips()),
+        now,
+        miner.address(),
+        packing,
+        &mut OsRng,
+    )?;
+    let chain = node.history.ledger_mut(strand);
+    chain.append(block, &mut Work, now)?;
+    assert_eq!(restored.balance(chain)?.total, 0);
+    assert_eq!(final_owner.balance(chain)?.total, 96);
+    Ok(())
+}

@@ -18,14 +18,12 @@ const CREDIT_MAX_OFFSET: u64 = CAPACITY - 1;
 pub(crate) struct Credit {
     pub(super) key: G1,
     pub(super) amount: Binding,
-    first_split: bool,
 }
 
 impl Encode for Credit {
     fn encode(&self, out: &mut Vec<u8>) {
         self.key.encode(out);
         self.amount.encode(out);
-        u8::from(self.first_split).encode(out);
     }
 }
 
@@ -36,11 +34,6 @@ impl Decode for Credit {
         Ok(Self {
             key,
             amount: Binding::decode(input)?,
-            first_split: match u8::decode(input)? {
-                0 => false,
-                1 => true,
-                _ => return Err(Error("invalid credit split marker")),
-            },
         })
     }
 }
@@ -48,7 +41,6 @@ impl Decode for Credit {
 impl Credit {
     pub(crate) fn from_output(o: &Output) -> Option<Self> {
         Some(Self {
-            first_split: o.first_split,
             key: *o.debit.as_deref()?,
             amount: *o.binding.as_deref()?,
         })
@@ -61,12 +53,7 @@ impl Credit {
         Some(Self {
             key: *output.debit.as_deref()?,
             amount: Binding::public(value),
-            first_split: false,
         })
-    }
-
-    pub(crate) fn first_split(self) -> bool {
-        self.first_split
     }
 }
 
@@ -129,7 +116,6 @@ impl Plan {
     }
 
     fn targets(outputs: &[Output], fee: u64) -> Result<[Debit; 2]> {
-        Output::check_split_markers(outputs)?;
         let mut sum = Binding::public(fee);
         for output in outputs {
             sum = sum + *output.binding.as_deref().ok_or(Error("unbound credit"))?;
@@ -147,7 +133,7 @@ pub(in crate::transaction) fn prove(
     view: &impl View,
     spends: &[Spend],
     rings: &[References],
-    outputs: &mut [Output],
+    outputs: &[Output],
     openings: &[(u64, Scalar)],
     fee: u64,
     rng: &mut impl CryptoRngCore,
@@ -159,13 +145,11 @@ pub(in crate::transaction) fn prove(
     )?;
     let mut blind = Zeroizing::new(Fr::zero());
     let mut values = Zeroizing::new(Vec::new());
-    let split = Output::is_split(outputs);
-    for (i, (out, &(value, mask))) in outputs.iter_mut().zip(openings).enumerate() {
+    for &(value, mask) in openings {
         require(
             (1..=CAPACITY).contains(&value),
             "payment outside credit range",
         )?;
-        out.first_split = i == 0 && split;
         let b = audit_mask(mask);
         *blind += b;
         values.push((value - 1, b));
@@ -223,24 +207,14 @@ pub(in crate::transaction) fn verify(
 ) -> Result<()> {
     if let Some(lock) = tx.actions().find_map(|a| a.lock()) {
         require(
-            tx.core.inputs.len() == 1 && matches!(tx.projection, Projection::Current),
+            tx.core.inputs.len() == 1 && matches!(tx.policy, RingPolicy::Payment),
             "invalid swap settlement",
         )?;
         return verify_swap(view, lock, tx, proof);
     }
-    require(
-        matches!(
-            tx.projection,
-            Projection::Current
-                | Projection::Registration(_)
-                | Projection::Member(_)
-                | Projection::Solo(_)
-        ) && tx.actions().all(|a| matches!(a, Action::Ordinary)),
-        "wrong compact transfer mode",
-    )?;
     let rings = tx.rings().copied().collect::<Vec<_>>();
-    tx.projection.check_rings(view, &rings)?;
-    if matches!(tx.projection, Projection::Member(_) | Projection::Solo(_)) {
+    tx.policy.check_rings(view, &rings)?;
+    if tx.is_renewal() {
         require(
             tx.outputs()
                 .iter()
@@ -277,25 +251,6 @@ pub(in crate::transaction) fn verify(
     require(r.remaining() == 0, "trailing compact proof")
 }
 
-pub(in crate::transaction) fn check_aggregate(
-    outputs: &[Output],
-    fee: u64,
-    moved: u64,
-    mask: Fr,
-) -> Result<()> {
-    let mut total = Binding::public(fee);
-    for o in outputs {
-        total = total
-            + *o.binding
-                .as_deref()
-                .ok_or(Error("missing renewal binding"))?;
-    }
-    require(
-        total == Binding::public(moved) + Binding::hidden([mask; 2]),
-        "wrong aggregate funding amount",
-    )
-}
-
 // Both parties can open the same lock. Send only the difference of the
 // normalized masks multiplied by the range proof's fresh public point.
 pub(in crate::transaction) fn settle_swap(
@@ -308,10 +263,7 @@ pub(in crate::transaction) fn settle_swap(
         return Err(Error("one swap credit required"));
     };
     require(
-        value <= CAPACITY
-            && !output.first_split
-            && output.terms().is_none()
-            && output.invoice.is_none(),
+        value <= CAPACITY && output.terms().is_none() && output.invoice.is_none(),
         "invalid swap credit",
     )?;
     let mut wire = Vec::new();
@@ -329,7 +281,7 @@ fn verify_swap(
 ) -> Result<()> {
     let locked = view
         .retained_output(lock)
-        .filter(|o| o.terms().is_some() && !o.first_split)
+        .filter(|o| o.terms().is_some())
         .and_then(|o| o.binding.as_deref())
         .ok_or(Error("missing swap lock binding"))?;
     let output = swap_credit(tx)?;
@@ -356,7 +308,7 @@ fn swap_credit(tx: &Transaction) -> Result<Binding> {
         return Err(Error("one swap credit required"));
     };
     require(
-        !output.first_split && output.terms().is_none() && output.invoice.is_none(),
+        output.terms().is_none() && output.invoice.is_none(),
         "invalid swap credit",
     )?;
     output

@@ -6,7 +6,6 @@ use crate::codec::{Decode, Encode};
 use crate::network::Network;
 use crate::protocol::{INITIAL_SUBSIDY, MINER_SHARE, Strand};
 use crate::ticket::{Candidate, RandomX, Solution};
-use crate::transaction::by_version;
 use crate::transaction::{Transaction, WorkLevel};
 use crate::wallet::Wallet;
 use crate::zerosync::{MIN_CHECKPOINT_MASTERS, fixture};
@@ -55,10 +54,10 @@ fn wallet_to_block() -> Result<()> {
     );
     // The full 2 -> 2 wire crosses the first 16 KiB relay band.
     for (inputs, outputs, amount, fee, size) in [
-        (1, 1, MINER_SHARE - 1, 1, by_version(11_224, 10_414)),
-        (2, 1, 2 * MINER_SHARE - 1, 1, by_version(15_287, 14_477)),
-        (1, 2, MINER_SHARE / 2, 1, by_version(16_039, 14_658)),
-        (2, 2, MINER_SHARE + 1, 2, by_version(20_103, 18_720)),
+        (1, 1, MINER_SHARE - 1, 1, 10_414),
+        (2, 1, 2 * MINER_SHARE - 1, 1, 14_477),
+        (1, 2, MINER_SHARE / 2, 1, 14_658),
+        (2, 2, MINER_SHARE + 1, 2, 18_720),
     ] {
         let recipient = Wallet::new();
         let pay = inputs == 2 && outputs == 2;

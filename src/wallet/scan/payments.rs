@@ -1,10 +1,11 @@
 //! A single receipt may be impossible even when it fits the entire pool.
-use super::{Changes, Observations, Period, ScanWarning, migration, ranked::Sources, warning};
-use crate::amount::DecimalScale;
+use super::{Changes, Observations, Period, ScanWarning, ranked::Sources, warning};
 use crate::block::SignedMaster;
 use crate::ledger::{FundingPayment, Ledger};
+#[cfg(test)]
+use crate::protocol::RETAIN;
 use crate::protocol::{
-    BOOTSTRAP_HEIGHTS, BOOTSTRAP_OUTPUTS, FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId, RETAIN,
+    BOOTSTRAP_HEIGHTS, BOOTSTRAP_OUTPUTS, FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId,
     previous_period,
 };
 use crate::transaction::MAX_INPUTS;
@@ -94,8 +95,7 @@ impl Observations {
         let ages = master.spend_ages();
         let age = ages.payment;
         let early = height.saturating_sub(ages.youngest()) <= BOOTSTRAP_HEIGHTS;
-        let moved = migration(master);
-        if !early && change.payment_receipts == 0 && fees == 0 && moved == 0 {
+        if !early && change.payment_receipts == 0 && master.payment_count() == 0 {
             return period.reserve_unseen(height, age, 0);
         }
         let first = OutputId {
@@ -144,13 +144,19 @@ impl Observations {
                 opened += 1;
             }
             let complete = opened == tx.outputs;
-            minimum += u128::from(tx.migration()).saturating_sub(required);
-            if required > 0 || complete {
-                if let Some(issue) =
-                    self.check_funding(chain, height, tx, period, required, complete)
+            if tx.private_max > 0 {
+                // A renewal has one positive output. Reserve only the minimum
+                // for an unseen receipt. A recipient can check the exact debit.
+                if required > u128::from(tx.private_max)
+                    || (complete && required <= u128::from(tx.fee()))
                 {
-                    return Some(issue);
+                    return warning(height, "renewal receipt outside public funding limits");
                 }
+                minimum += u128::from(!complete);
+            } else if let Some(issue) =
+                self.check_funding(chain, height, tx, period, required, complete)
+            {
+                return Some(issue);
             }
         }
         period.reserve_unseen(height, age, minimum)
@@ -165,15 +171,11 @@ impl Observations {
         required: u128,
         complete: bool,
     ) -> Option<ScanWarning> {
-        let boundary = previous_period(height);
-        let moved = u128::from(tx.migration());
-        // With no hidden change the wallet knows the exact sum of current
-        // inputs. A known larger value cannot be one of them.
+        // Ordinary payments can only use sources from this period. If
+        // every output is known, no input may exceed the exact total.
+        let boundary = tx.boundary;
         let cap = if complete {
-            let Some(room) = required.checked_sub(moved) else {
-                return warning(height, "migration exceeds all payment outputs and fee");
-            };
-            u64::try_from(room).unwrap_or(u64::MAX)
+            u64::try_from(required).unwrap_or(u64::MAX)
         } else {
             u64::MAX
         };
@@ -181,12 +183,16 @@ impl Observations {
         let limits: Vec<_> = tx
             .sources()
             .map(|ring| {
-                let old = ring.partition_point(|id| previous_period(id.height) != boundary);
-                let maximum = ring[old..].iter().map(|&id| ceiling(id)).max().unwrap_or(0);
-                (maximum, old != 0)
+                ring.iter()
+                    .copied()
+                    .filter(|id| previous_period(id.height) == boundary)
+                    .map(ceiling)
+                    .max()
+                    .unwrap_or(0)
             })
             .collect();
-        if required > payment_ceiling(tx.migration(), limits.iter().copied()) {
+        let generous = limits.iter().map(|&v| u128::from(v)).sum::<u128>();
+        if required > generous {
             if complete {
                 return warning(height, "payment total cannot match the available inputs");
             }
@@ -201,10 +207,9 @@ impl Observations {
         if required == u128::from(tx.fee()) {
             return None;
         }
-        let generous = moved + limits.iter().map(|&(v, _)| u128::from(v)).sum::<u128>();
-        for (ring, (maximum, _)) in tx.sources().zip(limits) {
-            // Give every other ring its full maximum and also allow the
-            // entire older subtotal. Any gap must come from this ring.
+        for (ring, maximum) in tx.sources().zip(limits) {
+            // Give every other ring its full maximum. Any gap must
+            // come from this ring.
             let others = generous - u128::from(maximum);
             if required <= others {
                 continue;
@@ -224,55 +229,16 @@ impl Observations {
                 );
             }
         }
-        let current = required.saturating_sub(moved);
-        if !self.cover_amounts(chain, tx, period, cap, current) {
+        // A large input may come from any ring. Match the amounts
+        // independently so that a source cannot be counted twice.
+        let sources = Sources::current(tx, ceiling);
+        if !sources.require(required, tx.sources().len(), &mut period.ranked) {
             return warning(
                 height,
                 "payments lack distinct sources large enough for their totals",
             );
         }
         None
-    }
-
-    // The large input a payment needs may come from any of its rings.
-    // Do not charge a payment twice in the same matching.
-    fn cover_amounts(
-        &self,
-        chain: &Ledger,
-        tx: FundingPayment<'_>,
-        period: &mut Period,
-        cap: u64,
-        current: u128,
-    ) -> bool {
-        let boundary = tx.boundary;
-        let moved = u128::from(tx.migration());
-        let inputs = tx.sources().len();
-        if current > 0 {
-            let recent = Sources::current(tx, |id| {
-                self.current_ceiling(chain, id, &period.unseen, boundary, cap)
-            });
-            if !recent.require(current, inputs - usize::from(moved > 0), &mut period.ranked) {
-                return false;
-            }
-        }
-        if moved == 0 {
-            return true;
-        }
-        let mut older = Sources::default();
-        for ring in tx.sources() {
-            older.add_ring(
-                ring.iter()
-                    .copied()
-                    .filter(|id| previous_period(id.height) != boundary)
-                    .map(|id| {
-                        (
-                            id,
-                            self.older_ceiling(chain, tx, id, &period.previous_unseen),
-                        )
-                    }),
-            );
-        }
-        older.require(moved, inputs - usize::from(current > 0), &mut period.ranked)
     }
 
     fn known_amount(&self, chain: &Ledger, id: OutputId) -> Option<u64> {
@@ -283,25 +249,6 @@ impl Observations {
         } else {
             chain.master(id.height)?.reward_amount(id.index)
         }
-    }
-
-    // Older amounts are rounded per output into the spending transaction's
-    // units. A hidden amount can be smaller than its ceiling. A discarded
-    // history supplies no such ceiling, so grant the entire migration.
-    fn older_ceiling(
-        &self,
-        chain: &Ledger,
-        tx: FundingPayment<'_>,
-        id: OutputId,
-        unseen: &[u64],
-    ) -> u64 {
-        let moved = tx.migration();
-        let scale = DecimalScale::at_height(id.height);
-        if let Some(amount) = self.known_amount(chain, id) {
-            let adjusted = scale.value_at(amount, tx.scale).unwrap_or(moved);
-            return if adjusted <= moved { adjusted } else { 0 };
-        }
-        hidden_older_ceiling(id, unseen, moved, tx.scale)
     }
 
     // Same-period amounts are already in the units of the spending master,
@@ -321,28 +268,4 @@ impl Observations {
         let position = (id.height - boundary - 1) as usize;
         unseen.get(position).copied().unwrap_or(u64::MAX).min(cap)
     }
-}
-
-fn hidden_older_ceiling(id: OutputId, unseen: &[u64], moved: u64, target: DecimalScale) -> u64 {
-    let scale = DecimalScale::at_height(id.height);
-    let position = ((id.height - 1) % RETAIN) as usize;
-    unseen
-        .get(position)
-        .and_then(|&amount| scale.value_at(amount, target).ok())
-        .unwrap_or(moved)
-        .min(moved)
-}
-
-// Relax distinctness across rings. A positive older subtotal occupies at
-// least one ring, so remove the cheapest eligible current-period maximum.
-fn payment_ceiling(moved: u64, limits: impl Iterator<Item = (u64, bool)>) -> u128 {
-    let mut total = u128::from(moved);
-    let mut smallest = None;
-    for (maximum, has_old) in limits {
-        total += u128::from(maximum);
-        if has_old && moved > 0 {
-            smallest = Some(maximum.min(smallest.unwrap_or(u64::MAX)));
-        }
-    }
-    total - u128::from(smallest.unwrap_or(0))
 }

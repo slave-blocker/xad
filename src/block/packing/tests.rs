@@ -25,14 +25,14 @@ fn sender_work_exact_tier_edges() -> Result<()> {
             let ceiling = baseline * (10 + usize::from(level)) / 10;
             let mut budget = SenderBudget::default();
             budget.add(WorkLevel::new(level)?, ceiling - 4000, baseline);
-            assert!(budget.allows(ceiling, baseline, false));
-            assert!(!budget.allows(ceiling + 1, baseline, false));
+            assert!(budget.allows(ceiling, baseline));
+            assert!(!budget.allows(ceiling + 1, baseline));
         }
     }
     let mut budget = SenderBudget::default();
     budget.add(WorkLevel::new(10)?, MAX_BLOCK_BYTES / 2, 20_000_000);
-    assert!(budget.allows(MAX_BLOCK_BYTES, 20_000_000, false));
-    assert!(!budget.allows(MAX_BLOCK_BYTES + 1, 20_000_000, false));
+    assert!(budget.allows(MAX_BLOCK_BYTES, 20_000_000));
+    assert!(!budget.allows(MAX_BLOCK_BYTES + 1, 20_000_000));
     Ok(())
 }
 
@@ -46,14 +46,14 @@ fn sender_work_covers_the_last_byte_of_each_payment() -> Result<()> {
     budget.add(low, 296_000, base);
     budget.add(middle, 60_000, base);
     budget.add(high, 1_000, base);
-    assert!(budget.allows(361_000, base, false));
-    assert!(!budget.allows(361_001, base, false));
+    assert!(budget.allows(361_000, base));
+    assert!(!budget.allows(361_001, base));
     // Early excess work cannot sponsor a later payment in the expansion zone.
     let mut reversed = SenderBudget::default();
     reversed.add(high, 1_000, base);
     reversed.add(low, 296_000, base);
     reversed.add(middle, 60_000, base);
-    assert!(!reversed.allows(361_000, base, false));
+    assert!(!reversed.allows(361_000, base));
     // A higher level never restricts a later eligible bid. Compare the
     // running ceiling to a direct prefix check with varying header sizes.
     for a in 0..=MAX_LEVEL {
@@ -64,22 +64,11 @@ fn sender_work_covers_the_last_byte_of_each_payment() -> Result<()> {
             for overhead in [3_999, 4_000, 4_001, 34_000] {
                 let allowed = overhead + 296_000 <= base * (10 + usize::from(a)) / 10
                     && overhead + 356_000 <= base * (10 + usize::from(b)) / 10;
-                assert_eq!(budget.allows(overhead + 356_000, base, false), allowed);
+                assert_eq!(budget.allows(overhead + 356_000, base), allowed);
             }
         }
     }
     Ok(())
-}
-
-#[test]
-fn sender_work_solo_batch_exception_is_limited() {
-    let mut budget = SenderBudget::default();
-    let limit = crate::block::BATCH_BLOCK_FLOOR;
-    budget.add(WorkLevel::default(), limit - 4000, 300_000);
-    assert!(budget.allows(limit, 300_000, true));
-    assert!(!budget.allows(limit, 300_000, false));
-    assert!(!budget.allows(limit + 1, 300_000, true));
-    assert!(!budget.allows(limit, 3999, true));
 }
 
 #[test]
@@ -114,11 +103,8 @@ fn sender_work_controls_expansion_on_a_live_strand() -> Result<()> {
     let time = 91 * 120;
     let baseline = node.ledger(strand).weight_baseline();
     assert_eq!(baseline, 300_000);
-    let mut packing = Packing::for_ticket(
-        node.ledger(strand),
-        test_solution(node.tips()).extra_bytes(),
-        false,
-    );
+    let parent = node.ledger(strand).clone();
+    let mut packing = Packing::for_ticket(&parent, test_solution(node.tips()).extra_bytes(), false);
     let mut candidates = senders.iter_mut();
     while let Some(sender) = candidates.next() {
         let amount = MINER_SHARE + 1;

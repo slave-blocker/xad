@@ -4,13 +4,13 @@
 use super::matching::Funding;
 use crate::ledger::FundingPayment;
 use crate::protocol::{OutputId, previous_period};
-use crate::transaction::BATCH_SIZE;
+use crate::transaction::MAX_INPUTS;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 // A bit identifies one input ring of this transaction.
-const _: () = assert!(BATCH_SIZE <= u64::BITS as usize);
+const _: () = assert!(MAX_INPUTS <= u64::BITS as usize);
 
 #[derive(Default)]
 struct Candidate {
@@ -37,7 +37,7 @@ fn current_rings(
 }
 
 impl Sources {
-    pub(super) fn add_ring(&mut self, members: impl Iterator<Item = (OutputId, u64)>) {
+    fn add_ring(&mut self, members: impl Iterator<Item = (OutputId, u64)>) {
         for (id, amount) in members {
             if amount > 0 {
                 let source = self.candidates.entry(id).or_default();
@@ -113,7 +113,7 @@ impl Sources {
 // After each ceiling threshold the matching has maximum cardinality
 // among sources at or above it. This bounds all ranks simultaneously.
 fn rank_caps(sorted: &[(OutputId, Candidate)], slots: usize) -> Vec<u64> {
-    let mut assigned = [0; BATCH_SIZE];
+    let mut assigned = [0; MAX_INPUTS];
     let mut caps = Vec::new();
     for (_, source) in sorted {
         if caps.len() == slots {
@@ -127,8 +127,8 @@ fn rank_caps(sorted: &[(OutputId, Candidate)], slots: usize) -> Vec<u64> {
 }
 
 // Each occupied ring stores the mask of its source's alternatives.
-// A search visits at most 64 rings and modifies only a successful path.
-fn place(rings: u64, assigned: &mut [u64; BATCH_SIZE], visited: &mut u64) -> bool {
+// A search visits at most two rings and modifies only a successful path.
+fn place(rings: u64, assigned: &mut [u64; MAX_INPUTS], visited: &mut u64) -> bool {
     while rings & !*visited != 0 {
         let index = (rings & !*visited).trailing_zeros() as usize;
         *visited |= 1 << index;

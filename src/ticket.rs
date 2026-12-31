@@ -13,16 +13,6 @@ use crate::{Hash, Result, require};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroizing;
 
-pub(crate) const MAX_RENEWALS: usize = 512;
-
-pub(crate) fn renewal_bytes(ids: &[Hash]) -> usize {
-    if ids.is_empty() {
-        0
-    } else {
-        4 + std::mem::size_of_val(ids)
-    }
-}
-
 pub type Tips = [Hash; STRANDS];
 pub type Difficulties = [u64; STRANDS];
 
@@ -61,7 +51,6 @@ pub(crate) struct Ticket {
     tips: Tips,
     owner: Point,
     nonce: u64,
-    renewals: Vec<Hash>,
 }
 
 impl Encode for Ticket {
@@ -76,15 +65,11 @@ impl Encode for Ticket {
         }
         self.owner.encode(out);
         self.nonce.encode(out);
-        if !self.renewals.is_empty() {
-            crate::codec::put_list(&self.renewals, out);
-        }
     }
 }
 
 impl Ticket {
-    // The enclosing master or opening request supplies the presence bit.
-    pub(crate) fn read(input: &mut Reader<'_>, bound: bool) -> Result<Self> {
+    pub(crate) fn read(input: &mut Reader<'_>) -> Result<Self> {
         let mut tips = [[0; 32]; STRANDS];
         for tip in &mut tips {
             *tip = input.array()?;
@@ -97,25 +82,7 @@ impl Ticket {
             covered: u64::decode(input)?,
             owner: Point::decode(input)?,
             nonce: u64::decode(input)?,
-            renewals: if bound {
-                let ids = input.list(MAX_RENEWALS)?;
-                require(
-                    !ids.is_empty() && ids.windows(2).all(|p| p[0] < p[1]),
-                    "invalid ticket renewals",
-                )?;
-                ids
-            } else {
-                Vec::new()
-            },
         })
-    }
-
-    pub(crate) fn renewals(&self) -> &[Hash] {
-        &self.renewals
-    }
-
-    pub(crate) fn extra_bytes(&self) -> usize {
-        renewal_bytes(&self.renewals)
     }
 
     pub fn parent(&self, strand: Strand) -> Hash {
@@ -174,7 +141,6 @@ impl Candidate {
             covered: 0,
             owner: G * *secret,
             nonce: 0,
-            renewals: Vec::new(),
         };
         Self {
             #[cfg(feature = "paid-checkpoints")]
@@ -202,17 +168,6 @@ impl Candidate {
             self.ticket.covered = covered;
             self.receipt = Some(std::sync::Arc::new(proof.clone()));
         }
-        Ok(())
-    }
-
-    /// Call before searching. A ticket may cover batches on several strands.
-    pub fn bind_renewals(&mut self, mut ids: Vec<Hash>) -> Result<()> {
-        ids.sort_unstable();
-        require(
-            (1..=MAX_RENEWALS).contains(&ids.len()) && ids.windows(2).all(|p| p[0] != p[1]),
-            "invalid ticket renewals",
-        )?;
-        self.ticket.renewals = ids;
         Ok(())
     }
 
@@ -252,9 +207,7 @@ impl Solution {
         let extra = crate::block::checkpoint_bytes(self.attachment().map(AsRef::as_ref));
         #[cfg(not(feature = "paid-checkpoints"))]
         let extra = 0;
-        extra
-            + self.ticket().extra_bytes()
-            + self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
+        extra + self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
     }
     #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn attachment(&self) -> Option<&std::sync::Arc<crate::zerosync::Checkpoint>> {
@@ -269,13 +222,6 @@ impl Solution {
     pub(crate) fn sign(self, message: &Hash, rng: &mut impl CryptoRngCore) -> Proof {
         Proof::sign_ticket(message, *self.candidate.secret, rng)
     }
-}
-
-#[cfg(test)]
-pub(crate) fn test_bound_solution(tips: Tips, id: Hash) -> Solution {
-    let mut solution = test_solution(tips);
-    solution.candidate.bind_renewals(vec![id]).unwrap();
-    solution
 }
 
 #[cfg(test)]

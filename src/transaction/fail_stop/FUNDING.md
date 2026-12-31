@@ -1,8 +1,8 @@
 # Optional conservation checks for individual payments
 
-> Historical version 6 notes. [Version 14](../WORK.md#version-14-wire-format) transactions embed compact proofs,
+> Historical version 6 notes. [Version 15](../WORK.md#version-15-wire-format) transactions embed compact proofs,
 > limit current payments to two inputs and two outputs, and renew old
-> receipts [publicly or by ferry](../RENEWALS.md). The optional detached check
+> receipts [privately](../RENEWALS.md). The optional detached check
 > is still available for current payments. The attachment uses the
 > `funding/attachment/v4` digest and proves every input and output against
 > strand capacity, including reward-only rings. Earlier wire sizes, range

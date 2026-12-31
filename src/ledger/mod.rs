@@ -1,13 +1,9 @@
 //! One strand's active chain. No initial balance, premined rewards or test
 //! acceptance path is available in normal builds.
 mod boundary;
-mod compact;
-mod ferries;
-pub use ferries::{
-    FERRY_CHOICES, FERRY_GROUPS_PER_BUCKET, FERRY_ROUND_BLOCKS, FerryCertificate, FerryRound,
-};
 #[cfg(feature = "paid-checkpoints")]
 mod checkpoints;
+mod compact;
 mod live;
 mod pools;
 mod replay;
@@ -28,14 +24,14 @@ use crate::protocol::{
     SpendAges, Strand,
 };
 use crate::ticket::VerifyWork;
-use crate::transaction::{Effects, FerryState, Transaction, View};
+use crate::transaction::{Effects, Transaction, View};
 use crate::{Error, Hash, Result, require};
 use boundary::Boundary;
 pub(crate) use compact::Refill;
 pub use compact::StorageStats;
 use compact::Stored;
 #[cfg(test)]
-pub(crate) use compact::{check_pruned_batch, check_pruned_registration, check_pruned_solo};
+pub(crate) use compact::check_pruned_solo;
 pub use live::LiveSupply;
 pub use pools::{PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
@@ -73,9 +69,6 @@ pub struct Ledger {
     images: BTreeMap<Compressed, u64>,
     keys: BTreeMap<Compressed, u64>,
     locks: BTreeMap<OutputId, u64>,
-    // Both registration and redemption happen within one spending period.
-    seats: BTreeMap<OutputId, ferries::Registration>,
-    ferry_round: OnceLock<Result<Arc<FerryRound>>>,
     // At most one active proof from the previous cutoff and one set being
     // prepared for the next cutoff. Only a historical replay opens witnesses.
     retained: Option<Arc<Boundary>>,
@@ -84,19 +77,6 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Confirmed in an earlier master on this branch, still available.
-    pub fn ferry_registered(&self, id: OutputId) -> bool {
-        self.ferry_state(id) == Some(FerryState::Registered)
-    }
-
-    pub fn ferry_redeemed(&self, id: OutputId) -> bool {
-        self.ferry_state(id) == Some(FerryState::Redeemed)
-    }
-
-    pub fn ferry_seats(&self) -> impl Iterator<Item = OutputId> + '_ {
-        self.ferry_registrations().map(|(id, _)| id)
-    }
-
     pub fn genesis_block(strand: Strand) -> &'static GenesisBlock {
         &GENESIS_BLOCKS[strand.index()]
     }
@@ -124,8 +104,6 @@ impl Ledger {
             images: BTreeMap::new(),
             keys: BTreeMap::new(),
             locks: BTreeMap::new(),
-            seats: BTreeMap::new(),
-            ferry_round: OnceLock::new(),
             retained: None,
             pending: None,
             replaying: false,
@@ -504,7 +482,7 @@ impl Ledger {
         self.history.check_time(block.timestamp(), now)?;
         let bytes = stored.weight();
         require(
-            bytes <= block.weight_limit(self.weight_limit()),
+            bytes <= self.weight_limit(),
             "dynamic block weight exceeded",
         )?;
         if let Some(full) = stored.payments() {
@@ -536,7 +514,7 @@ impl Ledger {
         let checked = stored.effects(self);
         self.next_ages = preview;
         let effects = checked?;
-        let trail = self.trail.prepare(&stored, &self.pools)?;
+        let trail = self.trail.prepare(&stored, self)?;
         self.apply_pools(&stored)?;
         self.trail.commit(trail);
         let sample = Sample {
@@ -560,10 +538,6 @@ impl Ledger {
             .extend(effects.keys.into_iter().map(|k| (k, self.height)));
         self.locks
             .extend(effects.locks.into_iter().map(|id| (id, self.height)));
-        ferries::record_changes(&mut self.seats, self.height, effects.seats);
-        if ferries::starts_round(self.height) {
-            self.ferry_round.take();
-        }
         self.tip = block.master().raw_id();
         #[cfg(feature = "paid-checkpoints")]
         let origins = self.next_origins(&block);
@@ -578,7 +552,6 @@ impl Ledger {
         if self.height.is_multiple_of(RETAIN) {
             // All registered sources now expire. The sealed suffix starts
             // with an empty registry, even when height labels wrap.
-            self.seats.clear();
             // Every cutoff also seals the parent for the next cutoff.
             // Finish the old replay and discard expired state first.
             if self.height >= HISTORY_LIMIT {
@@ -595,7 +568,6 @@ impl Ledger {
 
     fn truncate(&mut self) {
         let cut = self.height - RETAIN;
-        self.trail.expire(cut);
         let mut boundary = self.pending.take().expect("cut has an earlier boundary");
         let mut witnesses = BTreeMap::new();
         for id in self
@@ -610,11 +582,13 @@ impl Ledger {
             }
             let record = self
                 .output(id)
-                .map(|output| self.ring_record(id, output))
+                .map(|output| self.witness(id, output))
                 .or_else(|| boundary.witnesses.get(&id).copied())
                 .expect("every verified input has a ring statement");
             witnesses.insert(id, record);
         }
+        // Bind old ring limits before dropping their public payment frames.
+        self.trail.expire(cut);
         Arc::make_mut(&mut boundary).witnesses = witnesses;
         self.entries
             .retain(|entry| crate::protocol::previous_period(entry.block.master().height()) == cut);
@@ -646,23 +620,6 @@ impl Ledger {
 }
 
 impl View for Ledger {
-    fn check_construction(
-        &self,
-        proof: FerryCertificate,
-        seat: OutputId,
-        directory: Hash,
-    ) -> Result<()> {
-        let roster = self.certified_roster(proof, seat)?;
-        require(
-            roster.directory() == directory,
-            "uncertified ferry directory",
-        )
-    }
-
-    fn ferry_state(&self, id: OutputId) -> Option<FerryState> {
-        self.seats.get(&id).map(ferries::Registration::state)
-    }
-
     fn spend_ages(&self) -> SpendAges {
         self.next_ages
     }
@@ -676,19 +633,16 @@ impl View for Ledger {
     fn next_height(&self) -> u64 {
         self.next_height()
     }
-    fn tip(&self) -> Hash {
-        self.tip
-    }
-    fn difficulty(&self) -> Result<u64> {
-        self.difficulty()
-    }
     fn period_anchor(&self) -> Hash {
         self.period_anchor()
     }
     fn record(&self, id: OutputId) -> Option<RingRecord> {
         self.output(id)
             .map(|output| self.ring_record(id, output))
-            .or_else(|| self.historical()?.witnesses.get(&id).copied())
+            .or_else(|| self.historical()?.witnesses.get(&id).map(|w| w.member))
+    }
+    fn renewal_limit(&self, id: OutputId) -> Option<u64> {
+        self.trail.source_limit(self, id)
     }
     fn retained_output(&self, id: OutputId) -> Option<&Output> {
         self.output(id)

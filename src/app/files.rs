@@ -11,10 +11,10 @@ use xad::wallet::Wallet;
 use xad::{Error, Pins, Result};
 use zeroize::Zeroizing;
 
-pub(super) const DATA_DIR: &str = if cfg!(feature = "experimental-v15") {
-    ".xad-expiry/v15"
+pub(super) const DATA_DIR: &str = if cfg!(feature = "paid-checkpoints") {
+    ".xad-expiry/private-renewals-v15"
 } else {
-    ".xad-expiry"
+    ".xad-expiry/private-renewals-v15-unpaid"
 };
 
 fn directory(path: &Path) -> Result<()> {

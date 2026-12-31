@@ -1,0 +1,12 @@
+Pinned XAD e5a540d1d4c307d283b739b1473c3b0bbe02555a
+rustc 1.88.0 (6b00bc388 2025-06-23)
+WIRE case signed funding range projection conversion auth remaining
+WIRE plain-1x1 11224 8728 937 1 0 990 568
+WIRE plain-1x2 16039 13114 1041 1 0 990 893
+WIRE plain-2x1 15287 11590 937 1 0 1980 779
+WIRE plain-2x2 20103 15977 1041 1 0 1980 1104
+WIRE solo-0 11368 8728 937 145 0 990 568
+WIRE solo-1 16641 13689 1145 145 104 990 568
+WIRE solo-100 16641 13689 1145 145 104 990 568
+WIRE solo-2092953600 16641 13689 1145 145 104 990 568
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 220 filtered out; finished in 28.80s

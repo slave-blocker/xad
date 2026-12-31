@@ -19,7 +19,7 @@ The console opens no network sockets.
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. The default v14 node rejects older payments. Keep old snapshots,
+> chain. The v15 node rejects older payments. Keep old snapshots,
 > validation pins, payment bodies and wallets with pending swaps separate.
 > Use the same version on every node in a test network.
 
@@ -29,7 +29,8 @@ Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
 On x86-64 Ubuntu 24.04 or Linux Mint 22, install the system dependencies
 with `sudo apt install git build-essential librandomx-dev`.
 
-From the repository root, build the default v14 console. If the
+The console keeps its data under `.xad-expiry/private-renewals-v15/`.
+Build it from the repository root. If the
 [locked dependencies](Cargo.lock) are already cached, you can add
 `--offline` to the build command.
 
@@ -44,8 +45,8 @@ off. These commands inspect the chain and preview fees without spending funds.
 
 ```text
 status
-relay 2 16039
-relay 2 20103
+relay 2 14658
+relay 2 18720
 supply all
 supply 2 live
 quit
@@ -60,8 +61,11 @@ rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut
 
 Each ordinary debit has a one-use serial. The payment proof ties it to a
 ring member and checks that the inputs cover the outputs and fee exactly.
-Each strand then tracks just two public balances, one for each live period.
-A renewal debits the older pool and credits the newer one.
+Each strand tracks public backing for the two live periods. A renewal
+reserves enough backing for the largest eligible value in its ring.
+Observers can verify the reservation without seeing which receipt was
+spent or its exact value. The reservation can exceed the actual debit,
+so unused backing in the old period can run out before all receipts renew.
 
 The eight strands together have a **147,573,952.5896 XAD** ceiling on live
 backing. Expiry and reductions make room for ongoing issuance. There is
@@ -77,48 +81,40 @@ equations hold. They also show what public totals alone can establish.
 
 ## Transaction sizes
 
-**A 1 XAD payment and a 1,000 XAD payment can both take exactly 20,103 bytes.**
-In the [month-eight test](BENCHMARKS.md#same-size-payments-in-month-eight),
-both spend two inputs and create two outputs. One returns a single atom
-in change and the other returns a full XAD.
+The node and wallet use **v15**. Plain payments have four fixed signed
+lengths, including every mandatory proof and signature. Change counts as
+an output. Sending a different amount with the same shape keeps the same
+size.
 
-Each plain payment has a fixed signed length for its input and output
-counts. Count change as an output. The figures include every mandatory
-proof and signature.
+| Inputs → outputs | Signed bytes | Empty-queue bid |
+|---|---:|---:|
+| 1 → 1 | 10,414 | 1 atom |
+| 1 → 2 | 14,658 | 1 atom |
+| 2 → 1 | 14,477 | 1 atom |
+| 2 → 2 | 18,720 | 2 atoms |
 
-| Inputs → outputs | v12 bytes | **v14 bytes (default)** | v15 bytes (experimental) | Empty-queue bid |
-|---|---:|---:|---:|---:|
-| 1 → 1 | 11,395 | **11,224** | 10,414 | 1 atom |
-| 1 → 2 | 16,240 | **16,039** | 14,658 | 1 atom |
-| 2 → 1 | 15,572 | **15,287** | 14,477 | 1 atom |
-| 2 → 2 | 20,417 | **20,103** | 18,720 | 2 atoms |
+A two-input, two-output payment saves 1,383 bytes compared with v14.
+The [new proof tables](research/tx-sizes/README.md) add 97,248 bytes
+once per build. Their setup and privacy properties need independent
+review. [See the byte breakdown](GUIDE.md#where-the-savings-come-from).
 
-**v14 saves 314 bytes** on a two-input, two-output payment compared
-with v12. It packs the ring references, proof points and signatures
-more tightly and needs no padding. The [wallet test](BENCHMARKS.md#same-inputs-and-change)
-checks which receipts were spent and how much change came back.
-[See the byte breakdown](GUIDE.md#where-the-savings-come-from).
+### Private solo renewals
 
-### Experimental v15
+Use `coins alice 2` to find the height and index of a renewable output.
+Then use `renew alice 2 HEIGHT INDEX` for self-payment or append `bob`
+to send the new receipt to Bob. The owner signs alone. The 15 decoy
+owners and recipient can all be offline. The fee starts at two atoms.
 
-The opt-in build saves another **1,383 bytes** on the same payment.
-It uses [different proof parameters and public tables](research/tx-sizes/README.md)
-that add 97,248 bytes once per build. The setup and privacy properties
-still need independent review.
-
-```sh
-cargo run --release --locked --features experimental-v15 -- status
-```
-
-`--all-features` also selects v15. Its transactions and snapshots are
-incompatible with v14. The console keeps v15 data in `.xad-expiry/v15/`.
-Rebuild without the feature to return to the default binary.
+The signed renewal is **10,414 bytes**, or **15,306 bytes** when the old
+amount needs conversion after a reduction. Its public fields include the
+ring, fee and renewal marker. Known source amounts can still reveal the
+payment by inference. [Read the rules and limits](src/transaction/RENEWALS.md).
 
 ### Sender work and fees
 
 One XAD equals 10,000 atoms. An empty relay queue asks for one atom per
-started 16 KiB, so **even the smaller v15 two-input, two-output payment
-still costs two atoms to relay**. A busy queue can ask for more.
+started 16 KiB, so **a two-input, two-output payment costs two
+atoms to relay**. A busy queue can ask for more.
 The miner ranks eligible payments by fee per byte. Signed sender work
 determines how far into an expanded block a payment can fit.
 [Check the fee and work rules](GUIDE.md#sender-work-and-fees).
@@ -129,7 +125,7 @@ determines how far into an expanded block a payment can fit.
 |---|---|
 | [Send a payment](GUIDE.md#paying-an-offline-recipient) | Choose a strand with mature funds. Payments and change need 10 confirmations, rewards need 60. |
 | [Swap between strands](GUIDE.md#wallets-and-swaps) | Watch both refund deadlines. Each strand advances independently. |
-| [Renew an output](GUIDE.md#renewing-a-balance) | A solo renewal reveals the amount. A ferry needs signatures for all 64 seats. |
+| [Renew an output](GUIDE.md#renewing-a-balance) | Renew privately before expiry. Check that the transaction confirms. |
 | [Inspect a checkpoint](GUIDE.md#zerosync-across-eight-strands) | ZeroSync records all eight tips. A qualifying proof earns one atom per newly covered master. |
 
 ### When do my coins expire?
@@ -156,14 +152,14 @@ cannot recheck discarded tickets or payments.
 
 ## Verify the payment sizes
 
-Run the [payment tests](src/transaction/tests/privacy.rs) for each format.
+Run the [payment tests](src/transaction/tests/privacy.rs).
 They check all four lengths, reject malformed encodings and exercise
 different amounts and rings. The v15 suite also verifies the payments
 in a fresh process.
 
 ```sh
 cargo test --release --locked --offline --lib transaction::tests::privacy
-cargo test --release --locked --offline --lib --features experimental-v15 transaction::tests::privacy
+cargo test --release --locked --offline --lib -- --test-threads=1 solo_renewal private_renewal private_reservations
 ```
 
 For a complete payment from wallet creation through mining and sync between
@@ -176,13 +172,13 @@ Fixed lengths still reveal the number of inputs and outputs. Ring members,
 fees and work levels are public. If all possible inputs have the same
 known value, an observer can infer the total after fees.
 
-Nodes check [public pool balances](src/ledger/LIVE_SUPPLY.md) and can
+Nodes check [public backing balances](src/ledger/LIVE_SUPPLY.md) and can
 [halt on verified evidence](GUIDE.md#reporting-a-verified-failure) across
 all eight strands. Detecting every instance of hidden inflation under
 total cryptographic failure and proving every forged authorization
 remain open research goals.
 
-[Payment proofs](GUIDE.md#payment-proofs) · [Ring privacy](GUIDE.md#ring-privacy) · [Ferry protocol](src/transaction/RENEWALS.md) · [ZeroSync](zerosync/PAID.md)
+[Payment proofs](GUIDE.md#payment-proofs) · [Ring privacy](GUIDE.md#ring-privacy) · [Private solo renewals](src/transaction/RENEWALS.md) · [ZeroSync](zerosync/PAID.md)
 
 ## Monero donations
 

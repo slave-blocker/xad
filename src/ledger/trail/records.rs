@@ -3,18 +3,15 @@
 use super::super::Stored;
 use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
-use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, coinbase_outputs, reward_share};
-use crate::transaction::{
-    BATCH_SIZE, MIN_BATCH_FEE, PAYMENT_LIMIT, RENEWAL_FEE, Transaction, check_fee_bounds,
-    check_payment_fee,
-};
+use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, RingPolicy, coinbase_outputs, reward_share};
+use crate::transaction::Transaction;
 use crate::{Error, RING_SIZE, Result, require};
 use std::sync::Arc;
 
 /// A pending payment or the local copy of an already checked payment.
 pub(in crate::ledger) struct Transfer {
     pub(super) fee: u64,
-    pub(super) moved: u64,
+    pub(super) policy: RingPolicy,
     pub(super) outputs: u8,
     pub(super) rows: Vec<Vec<OutputId>>,
 }
@@ -25,13 +22,14 @@ impl Transfer {
     }
 
     pub(in crate::ledger) fn solo_ring(&self) -> Option<&[OutputId]> {
-        (self.moved > 0 && self.rows.len() == 1).then(|| self.rows[0].as_slice())
+        (self.policy == RingPolicy::Renewal && self.rows.len() == 1)
+            .then(|| self.rows[0].as_slice())
     }
 
     pub(in crate::ledger) fn project(tx: &Transaction) -> Self {
         Self {
             fee: tx.fee(),
-            moved: tx.migration(),
+            policy: tx.ring_policy(),
             outputs: tx.outputs().len() as u8,
             rows: (0..tx.rings().count())
                 .map(|i| tx.possible_sources(i).to_vec())
@@ -43,7 +41,7 @@ impl Transfer {
 impl Encode for Transfer {
     fn encode(&self, out: &mut Vec<u8>) {
         self.fee.encode(out);
-        self.moved.encode(out);
+        self.policy.encode(out);
         self.outputs.encode(out);
         (self.rows.len() as u8).encode(out);
         for row in &self.rows {
@@ -55,29 +53,16 @@ impl Encode for Transfer {
 impl Decode for Transfer {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let fee = u64::decode(input)?;
-        let moved = u64::decode(input)?;
+        let policy = RingPolicy::decode(input)?;
         let outputs = u8::decode(input)?;
         let count = u8::decode(input)?;
-        require(
-            match (moved, usize::from(count), usize::from(outputs)) {
-                (0, 1..=PAYMENT_LIMIT, 1..=PAYMENT_LIMIT) => check_payment_fee(fee, 1).is_ok(),
-                (1.., 1, 1) => {
-                    check_fee_bounds(fee, RENEWAL_FEE).is_ok()
-                        && moved > fee
-                        && moved <= crate::amount::CAPACITY
-                }
-                (1.., BATCH_SIZE, BATCH_SIZE) => {
-                    check_fee_bounds(fee, MIN_BATCH_FEE).is_ok() && moved > fee
-                }
-                _ => false,
-            },
-            "invalid payment trail counts",
-        )?;
+        policy.check_counts(usize::from(count), usize::from(outputs))?;
+        policy.check_fee(fee)?;
         let mut rows = Vec::new();
         for _ in 0..count {
             let ids: Vec<OutputId> = input.list(RING_SIZE)?;
             require(
-                (ids.len() == RING_SIZE || (moved == 0 && ids.len() == 1))
+                (ids.len() == RING_SIZE || (policy == RingPolicy::Payment && ids.len() == 1))
                     && ids.windows(2).all(|p| p[0] < p[1]),
                 "invalid payment trail references",
             )?;
@@ -85,7 +70,7 @@ impl Decode for Transfer {
         }
         Ok(Self {
             fee,
-            moved,
+            policy,
             outputs,
             rows,
         })
@@ -97,6 +82,9 @@ impl Decode for Transfer {
 #[derive(Clone, Default)]
 pub(super) struct Group {
     pub end: u32,
+    // Set only for a hidden solo. Derived from the 16 public records even
+    // when the body has been replaced by a compact local transfer.
+    pub private_max: u64,
     pub available: u64,
     // Minimum value already withdrawn for this payment. A single
     // remaining output inherits the whole minimum.
@@ -122,11 +110,19 @@ pub(super) enum Payment<'a> {
 }
 
 impl<'a> Payment<'a> {
-    pub fn moved(self) -> u64 {
+    fn policy(self) -> RingPolicy {
         match self {
-            Self::Full(tx) => tx.migration(),
-            Self::Local(tx) => tx.moved,
+            Self::Full(tx) => tx.ring_policy(),
+            Self::Local(tx) => tx.policy,
         }
+    }
+
+    pub fn is_renewal(self) -> bool {
+        self.policy() == RingPolicy::Renewal
+    }
+
+    pub fn minimum_renewal_debit(self) -> u64 {
+        self.policy().minimum_renewal_debit(self.fee())
     }
 
     pub fn fee(self) -> u64 {
@@ -177,7 +173,7 @@ impl Frame {
                 .checked_add(tx.outputs().len() as u32)
                 .ok_or(Error("payment slot overflow"))?;
             reward = reward
-                .checked_add(tx.miner_fee())
+                .checked_add(tx.fee())
                 .ok_or(Error("miner fee overflow"))?;
             groups.push(Group {
                 end,
@@ -196,7 +192,35 @@ impl Frame {
         })
     }
 
-    pub fn read(stored: &Stored) -> Result<Self> {
+    pub fn limits(
+        &mut self,
+        scale: crate::amount::DecimalScale,
+        mut nominal: impl FnMut(OutputId) -> Option<u64>,
+    ) -> Result<()> {
+        for ordinal in 0..self.groups.len() {
+            let tx = self.payment(ordinal);
+            if tx.is_renewal() {
+                require(tx.count() == 1, "invalid renewal input count")?;
+                let maximum =
+                    crate::transaction::ring_reserve(tx.row(0), tx.fee(), scale, &mut nominal)?;
+                self.groups[ordinal].private_max = maximum;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reserved(&self) -> Result<u64> {
+        self.groups.iter().try_fold(0u64, |sum, group| {
+            sum.checked_add(group.private_max)
+                .ok_or(Error("reservation overflow"))
+        })
+    }
+
+    pub fn read(
+        stored: &Stored,
+        scale: crate::amount::DecimalScale,
+        nominal: impl FnMut(OutputId) -> Option<u64>,
+    ) -> Result<Self> {
         let master = stored.master();
         let mut groups = Vec::with_capacity(master.payment_count());
         let mut end = FIRST_PAYMENT_INDEX;
@@ -233,7 +257,7 @@ impl Frame {
             groups.len() == master.payment_count(),
             "incomplete payment trail",
         )?;
-        let frame = Self {
+        let mut frame = Self {
             height: master.height(),
             reward: master.reward(),
             prover: master.prover_reward(),
@@ -242,32 +266,23 @@ impl Frame {
             groups,
             debit: super::Spend::default(),
         };
+        frame.limits(scale, nominal)?;
         frame.check_totals(master)?;
         Ok(frame)
     }
 
     fn check_totals(&self, master: &crate::block::SignedMaster) -> Result<()> {
         let mut fees = 0u64;
-        let mut migrated = 0u64;
+        let reserved = self.reserved()?;
         let mut count = 0usize;
         let mut solos = 0;
-        let mut batches = 0;
         for ordinal in 0..self.groups.len() {
             let tx = self.payment(ordinal);
             fees = fees
                 .checked_add(tx.fee())
                 .ok_or(Error("payment fee overflow"))?;
-            migrated = migrated
-                .checked_add(tx.moved())
-                .ok_or(Error("migration overflow"))?;
             count += tx.count();
-            if tx.moved() > 0 {
-                if tx.count() == 1 {
-                    solos += 1;
-                } else {
-                    batches += 1;
-                }
-            }
+            solos += usize::from(tx.is_renewal());
         }
         let boundary = crate::protocol::previous_period(self.height);
         let previous = master
@@ -276,10 +291,10 @@ impl Frame {
             .find(|&(source, _)| source == boundary)
             .map_or(0, |(_, amount)| amount);
         require(
-            previous == migrated
-                && solos == master.public_renewals()
-                && batches == master.renewal_batches(),
-            "payment trail differs from master migration",
+            previous == reserved
+                && master.pool().has_reservations() == (reserved > 0)
+                && solos == master.renewal_count(),
+            "payment trail differs from master reservation",
         )?;
         require(
             count == master.images().count(),
@@ -287,7 +302,7 @@ impl Frame {
         )?;
         master.check_output_count(self.payment_outputs() as usize)?;
         require(
-            crate::protocol::subsidy(self.height).checked_add(master.pool().miner_fees())
+            crate::protocol::subsidy(self.height).checked_add(master.pool().fees())
                 == Some(self.reward),
             "payment trail differs from miner allocation",
         )?;

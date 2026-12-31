@@ -92,17 +92,31 @@ fn every_master_conserves_stock_including_the_last_renewal_and_expiry() -> Resul
 }
 
 #[test]
-fn boundary_encoding_keeps_zero_slots_and_rejects_reassigned_atoms() -> Result<()> {
+fn boundary_encoding_stores_only_the_closing_balance_and_rejects_reassigned_atoms() -> Result<()> {
     let value = INITIAL_SUBSIDY * RETAIN;
     let ledger = PoolLedger::test_snapshot(RETAIN, value, 0, 0, 0)?;
     let mut bytes = vec![];
     ledger.encode(&mut bytes);
-    let offset = 8 * (4 + usize::from(cfg!(feature = "paid-checkpoints")));
-    assert_eq!(bytes.len(), offset + RETAIN as usize * 8);
+    assert_eq!(
+        bytes.len(),
+        8 * (3 + usize::from(cfg!(feature = "paid-checkpoints")))
+    );
+    let mut input = Reader::new(&bytes);
+    assert_eq!(PoolLedger::read(RETAIN, &mut input)?, ledger);
+    assert_eq!(input.remaining(), 0);
+
+    for end in 0..bytes.len() {
+        assert!(PoolLedger::read(RETAIN, &mut Reader::new(&bytes[..end])).is_err());
+    }
+    for offset in (0..bytes.len()).step_by(8) {
+        let mut changed = bytes.clone();
+        let field = &mut changed[offset..offset + 8];
+        let before = u64::from_le_bytes(field.try_into().unwrap());
+        field.copy_from_slice(&(before + 1).to_le_bytes());
+        assert!(PoolLedger::read(RETAIN, &mut Reader::new(&changed)).is_err());
+    }
     let last = bytes.len() - 8;
-    assert!(bytes[offset..last].iter().all(|&b| b == 0));
     assert_eq!(&bytes[last..], &value.to_le_bytes());
-    bytes[offset] = 1;
     bytes[last..].copy_from_slice(&(value - 1).to_le_bytes());
     assert!(PoolLedger::read(RETAIN, &mut Reader::new(&bytes)).is_err());
     Ok(())
@@ -163,5 +177,57 @@ fn only_an_independently_reproduced_accounting_fault_stops_a_peer() -> Result<()
         network.audit_supply(1, strand)?.remaining,
         2 * INITIAL_SUBSIDY
     );
+    Ok(())
+}
+
+#[test]
+fn private_reservations_cannot_force_an_ambiguous_cut() -> Result<()> {
+    let expired = 2 * RETAIN * INITIAL_SUBSIDY - RETAINED_LIMIT;
+    let mut book = PoolLedger::test_snapshot(HISTORY_LIMIT, RETAINED_LIMIT, expired, 0, 0)?;
+    let parent = book.clone();
+    let height = HISTORY_LIMIT + 1;
+    let ages = SpendAges::default();
+    let room = RETAINED_LIMIT - RETAIN * TAIL_SUBSIDY;
+    let enter = |book: &mut PoolLedger, amount: u64| {
+        book.apply_step(
+            height,
+            amount + TAIL_SUBSIDY,
+            (2, true),
+            [(HISTORY_LIMIT, amount)],
+            ages,
+            0,
+        )
+    };
+    assert_eq!(
+        enter(&mut book, room + 1),
+        Err(Error("private renewals leave insufficient reduction room"))
+    );
+    assert_eq!(book, parent);
+    enter(&mut book, room)?;
+    assert!(book.private_carry);
+    assert_eq!(book.prover_room(), 0);
+    let unchanged = book.clone();
+    let extra = book.current + TAIL_SUBSIDY + 3;
+    assert_eq!(
+        book.apply_step(
+            height + 1,
+            extra,
+            (2, false),
+            [(HISTORY_LIMIT, 3), (height, book.current)],
+            ages,
+            0,
+        ),
+        Err(Error("private renewals leave insufficient reduction room"))
+    );
+    assert_eq!(book, unchanged);
+    // Later masters still have room to pay every scheduled miner.
+    for h in height + 1..=HISTORY_LIMIT + RETAIN {
+        let carry = book.current;
+        book.apply_amounts(h, carry + TAIL_SUBSIDY, 0, [(h - 1, carry)])?;
+    }
+    assert_eq!(book.previous, RETAINED_LIMIT);
+    assert_eq!(book.supply.reduced, 0);
+    assert_eq!(book.supply.expired, RETAIN * TAIL_SUBSIDY);
+    assert!(!book.private_carry);
     Ok(())
 }

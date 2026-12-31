@@ -47,10 +47,8 @@ payments made from renewal receipts, change and swap settlements. Only
 the first 60 heights after genesis prohibit payments during bootstrap.
 Prior-period sources are eligible only for renewal. For example, a payment
 from the final master reaches maturity with nine dependent side
-confirmations. It can renew publicly in the first master of the next
-period if the other 15 ring references also qualify. Ferry registration
-requires a current-period fee payment. Only a later master can redeem
-that seat. All four ferry rings must qualify. The new receipts start
+confirmations. It can renew privately in the first master of the next
+period if the other 15 ring references also qualify. New receipts start
 their own counts in the master that confirms the renewal. Swap deadlines
 and expiry remain unchanged.
 
@@ -117,11 +115,10 @@ histories, pruning and local snapshot restoration. A sparse rollover test
 checks the final payment and reward at nine and 59 side confirmations
 respectively, and rejects tickets one confirmation short. Another spends
 the first split reward in the second local master with 59 side
-confirmations and no renewal batch. The [wallet checks](../wallet/scan.rs)
-exercise the release of several split rewards at once. The
-[signed batch test](../transaction/renewal/tests.rs) starts at a sparse
-synthetic boundary, prunes a 64-member renewal and attempts a payment
-from that receipt in the following local master.
+confirmations. The [wallet checks](../wallet/scan.rs) exercise the release
+of several split rewards at once. The [renewal tests](../transaction/renewal.rs)
+start at a sparse synthetic boundary, prune renewed receipts and check a
+second independent renewal after recovery.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_NET_OFFLINE=true
