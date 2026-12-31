@@ -20,7 +20,7 @@ mkdir -p .check
 work=$(mktemp -d "$PWD/.check/run.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
 export LEAN_PATH="$work" TMPDIR="$work"
-mkdir "$work/Xad" "$work/Families" "$work/Availability" "$work/Exposure"
+mkdir "$work/Xad" "$work/Families" "$work/Availability" "$work/Exposure" "$work/Capacity"
 python3 -B inventory.py
 base=e5a540d1d4c307d283b739b1473c3b0bbe02555a
 serial=4e0821810548f4f624eca4c72ed1f8dec85d3cfd
@@ -48,7 +48,9 @@ modules=(
     Availability/Calendar Availability/Decision Availability/Failure Availability/Room
     Availability/Information Exposure/Amounts Exposure/Rows Exposure/Book Exposure/Gate
     Exposure/Sound Exposure/History Exposure/Reach Exposure/Limits Exposure/Extrema
-    Exposure/Example Exposure/Selections Exposure/Choices Exposure/Hidden Reservation Recovery Recurring V15 Results
+    Exposure/Example Exposure/Selections Exposure/Choices Exposure/Hidden Reservation Recovery Recurring V15
+    Capacity/Room Capacity/Selection Capacity/Draws Capacity/Cases Capacity/Branching
+    Capacity/Trees Capacity/Pressure Capacity/Rollover Capacity/Million Capacity/Outlook Results
 )
 for module in "${modules[@]}"; do
     echo "Checking $module"
@@ -57,3 +59,5 @@ done
 "$compiler" "${lean_flags[@]}" --run Replay.lean
 "$compiler" "${lean_flags[@]}" --run Trials.lean > "$work/trials.txt"
 python3 -B tests.py "$work/trials.txt"
+"$compiler" "${lean_flags[@]}" --run Capacity/Trials.lean > "$work/capacity.txt"
+python3 -B Capacity/check.py "$work/capacity.txt"

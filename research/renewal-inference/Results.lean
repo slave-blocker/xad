@@ -14,6 +14,8 @@ import Exposure.Extrema
 import Recovery
 import Recurring
 import V15
+import Capacity.Pressure
+import Capacity.Outlook
 
 /-! Public entry points for the verification suite. -/
 namespace Renewal

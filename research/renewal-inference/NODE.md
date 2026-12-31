@@ -110,6 +110,24 @@ strand at a cut.
 Neither the address nor the ordinary ring statement acquires a limit
 field. Local in-memory accounting and indexes take additional space.
 
+## Where is the ring limit written?
+
+The [transaction encoder](../../src/transaction/wire.rs) carries references
+to the 16 positions. It has no numeric ring-limit field. A node computes
+each renewal’s charge from the referenced records. The master stores
+the combined deduction, which equals that charge when there is just
+one renewal. A reader with the transactions and referenced history can
+reconstruct each charge separately. [Cutoff witnesses](../../src/ledger/boundary.rs)
+encode an eight-byte nominal limit for a referenced old position.
+
+The [capacity proofs](Capacity/README.md) cover a million-XAD receipt,
+the difference between a temporary hold and a shortage through expiry,
+and how the wallet’s preference for similar decoys affects its choices.
+A [signed comparison](Capacity/README.md#signed-comparison-on-v15)
+checks twelve linked self-payments and both renewal orders for a
+split against sparse v15 histories. The current wallet has no automatic
+renewal scheduler or guarantee of confirmation.
+
 ## What a validator checks
 
 1. Obtain a public nominal upper limit for every old ring position. A

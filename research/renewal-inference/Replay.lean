@@ -64,6 +64,30 @@ def required := [
   `Renewal.V15.full_opening, `Renewal.V15.small_tail_reduction,
   `Renewal.V15.tail_conversion_threshold, `Renewal.V15.deduction_recovery,
   `Renewal.V15.closing_recovery, `Renewal.V15.checked_gap, `Renewal.V15.upper_bound_alone,
+  `Renewal.Capacity.accept_iff, `Renewal.Capacity.additional_gate,
+  `Renewal.Capacity.checked_gate, `Renewal.Capacity.period_schedule, `Renewal.Capacity.period_budget,
+  `Renewal.Capacity.Roster.passes_permutation, `Renewal.Capacity.Roster.any_iff,
+  `Renewal.Capacity.Roster.wallet_iff, `Renewal.Capacity.Roster.preference_loss,
+  `Renewal.Capacity.picks_count, `Renewal.Capacity.Roster.distinct_draws,
+  `Renewal.Capacity.Roster.winning_iff, `Renewal.Capacity.Roster.counts,
+  `Renewal.Capacity.Roster.positive_count, `Renewal.Capacity.Cases.mixed_blocked,
+  `Renewal.Capacity.Cases.passive_decoy, `Renewal.Capacity.Cases.conditional_examples,
+  `Renewal.Capacity.Branching.history_totals, `Renewal.Capacity.Branching.history_gap,
+  `Renewal.Capacity.Branching.projection_funded, `Renewal.Capacity.Branching.sheet_limits,
+  `Renewal.Capacity.Branching.Tree.sharp_upper, `Renewal.Capacity.Branching.Tree.sharp_history,
+  `Renewal.Capacity.Pressure.master_sum, `Renewal.Capacity.Pressure.scheduled_bound,
+  `Renewal.Capacity.Pressure.early_nine, `Renewal.Capacity.Pressure.sixteen_too_many,
+  `Renewal.Capacity.Pressure.thirty_two_too_many,
+  `Renewal.Capacity.Rollover.paid_iff, `Renewal.Capacity.Rollover.gap_identity,
+  `Renewal.Capacity.Million.family, `Renewal.Capacity.Million.prior_knowledge,
+  `Renewal.Capacity.Million.known_floor, `Renewal.Capacity.Million.linked,
+  `Renewal.Capacity.Million.million_after_twelve,
+  `Renewal.Capacity.Outlook.remaining, `Renewal.Capacity.Outlook.future_bound,
+  `Renewal.Capacity.Outlook.owner_blocked, `Renewal.Capacity.Outlook.fits_after_release,
+  `Renewal.Capacity.Outlook.full_catalog_blocked, `Renewal.Capacity.Outlook.all_released,
+  `Renewal.Capacity.Outlook.one_in_sixteen, `Renewal.Capacity.Outlook.delayed,
+  `Renewal.Capacity.Outlook.sibling_values, `Renewal.Capacity.Outlook.first_renewal,
+  `Renewal.Capacity.Outlook.hard_shortage,
   `Renewal.Reservation.ring_price, `Renewal.Reservation.solo_price,
   `Renewal.Reservation.public_identity, `Renewal.Reservation.accepted,
   `Renewal.Reservation.post_agreement, `Renewal.Reservation.prior_allowance,
@@ -130,6 +154,27 @@ def main : IO Unit := do
     for name in privateInputs ++ [`Renewal.Reservation.Agreement,`Renewal.Reservation.Branch] do
       if used.contains name then throw (IO.userError s!"{root} depends on {name}")
   IO.println "Reservation execution uses public pool arithmetic and no private ledger or receipt witnesses."
+  for root in [`Renewal.Capacity.Context.room,`Renewal.Capacity.Context.accept,
+      `Renewal.Capacity.Outlook.best,`Renewal.Capacity.Pressure.quote,
+      `Renewal.Capacity.Pressure.master_sum] do
+    let used ← closure root checked base
+    for name in privateInputs ++ [`Renewal.Capacity.Branching.Claim,`Renewal.Capacity.Roster,
+        `Renewal.Capacity.Pressure.Billed,`Renewal.Capacity.Rollover.Pays] do
+      if used.contains name then throw (IO.userError s!"{root} depends on {name}")
+  let pressure ← closure `Renewal.Capacity.Pressure.early_nine checked base
+  for name in [`Renewal.Capacity.Pressure.one_block,`Renewal.Capacity.Pressure.scheduled_bound,
+      `Renewal.Capacity.period_schedule,`Renewal.Capacity.period_budget,`Renewal.V15.totals] do
+    unless pressure.contains name do throw (IO.userError s!"missing period dependency {name}")
+  let blocked ← closure `Renewal.Capacity.Outlook.hard_shortage checked base
+  for name in [`Renewal.Capacity.Outlook.first_renewal,`Renewal.Capacity.Outlook.owner_blocked,
+      `Renewal.Capacity.Outlook.future_bound,`Renewal.Capacity.Outlook.later_totals,
+      `Renewal.Capacity.pending_step,`Renewal.Capacity.member_bound] do
+    unless blocked.contains name do throw (IO.userError s!"missing future-room dependency {name}")
+  let fixedPath ← closure `Renewal.Capacity.Million.family checked base
+  for name in [`Renewal.Capacity.Million.closing_checks,`Renewal.Capacity.Rollover.paid_iff,
+      `Renewal.Capacity.positive_gate,`Renewal.Reservation.Check,`Xad.Monetary] do
+    unless fixedPath.contains name do throw (IO.userError s!"missing path dependency {name}")
+  IO.println "Public master and room calculations exclude real-source and private-balance witnesses."
   let wallet ← closure `Renewal.Recovery.restore checked base
   for name in [`Xad.State,`Xad.Inventory,`Xad.Block,`Xad.Pick,`Xad.Master,`Xad.Pools,
       `Renewal.Reservation.Agreement,`Renewal.Recovery.Exact,`Renewal.Recovery.Tags] do

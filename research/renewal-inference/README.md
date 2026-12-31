@@ -13,6 +13,15 @@ It uses a simpler conservative limit for each solo, with the existing
 conversion proof after a reduction. The example above belongs to the
 numerical model. It is not a measured distribution of payments on the node.
 
+**Large balances and renewal availability.** The [capacity proofs](Capacity/README.md)
+follow a 1,000,000 XAD receipt through twelve modeled renewals. They
+also show how two fully funded outputs from one payment can compete
+for the same backing, how a wallet can distinguish a bad draw from
+an unavoidable shortage, and how repeated splits affect the limits.
+The [signed comparison](Capacity/README.md#signed-comparison-on-v15)
+checks selected transitions against v15 using sparse synthetic histories.
+The general results are conditional arithmetic proofs.
+
 **The trade-off matters.** The original accounting goal calls for exact
 transparent master pools. The current node replaces some of those
 readings with publicly computed integer bounds. The model proves an
@@ -556,6 +565,11 @@ All names below are in the `Renewal` namespace unless explicitly qualified.
 
 | Question | Lean result |
 |---|---|
+| What does repeated renewal reveal about a million XAD? | [`Capacity.Million.family`, `Capacity.Million.known_floor`](Capacity/Million.lean) |
+| Could waiting or different decoys help? | [`Capacity.Outlook.quiet_release`, `Capacity.Outlook.hard_shortage`](Capacity/Outlook.lean) |
+| What fraction of the wallet’s possible draws fit? | [`Capacity.Roster.winning_iff`, `Capacity.Roster.counts`](Capacity/Draws.lean) |
+| What is the largest sum of limits for a binary split tree? | [`Capacity.Branching.Tree.sharp_upper`, `Capacity.Branching.Tree.sharp_history`](Capacity/Trees.lean) |
+| Can funded descendants run out of renewal room? | [`Capacity.Pressure.scheduled_bound`, `Capacity.Pressure.early_nine`](Capacity/Pressure.lean) |
 | Do all twelve closing notices fit the simpler budgets? | [`Recurring.compatible`, `Recurring.linked`](Recurring.lean) |
 | How does a wallet recover with just retained receipts and markers? | [`Recovery.recovered`, `Recovery.restore_at_seal`, `Recovery.collision`](Recovery.lean) |
 | What limits the private principal during a reservation? | [`Reservation.reserve_covers`, `Reservation.prior_allowance`, `Reservation.conservation`](Reservation.lean) |

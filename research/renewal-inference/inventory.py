@@ -8,7 +8,7 @@ import re
 import sys
 
 root = Path(__file__).resolve().parent
-folders = ('.', 'Families', 'Availability', 'Exposure')
+folders = ('.', 'Families', 'Availability', 'Exposure', 'Capacity')
 files = [p for d in folders for p in sorted((root / d).glob('*.lean'))
          if p.name not in {'Replay.lean', 'Trials.lean'}]
 names = {}
@@ -43,4 +43,4 @@ else:
     recurring = sum(name.startswith("Renewal.Recurring.") for name in names)
     v15 = sum(name.startswith("Renewal.V15.") for name in names)
     print(f'Initial inference {counts["."] + counts["Families"] - reserved - recovery - recurring - v15}, '
-          f'availability {counts["Availability"]}, overlapping rings {counts["Exposure"]}, reservations {reserved}, wallet recovery {recovery}, recurring budgets {recurring}, v15 {v15}.')
+          f'availability {counts["Availability"]}, overlapping rings {counts["Exposure"]}, reservations {reserved}, wallet recovery {recovery}, recurring budgets {recurring}, v15 {v15}, capacity {counts["Capacity"]}.')
