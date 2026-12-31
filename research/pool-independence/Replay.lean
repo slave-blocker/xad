@@ -25,6 +25,12 @@ def main : IO Unit := do
   for required in [`Independent.from_genesis, `Independent.calendar_cap,
       `Independent.supply, `Independent.format_iff, `Independent.audit_suffix,
       `Independent.recover_balances, `Independent.logAuditor,
+      `Independent.open_credits, `Independent.accepted_history, `Independent.reduced_history,
+      `Independent.distinguish_history, `Independent.migration_iff, `Independent.seal_report,
+      `Independent.seal_without_migration,
+      `Independent.events_iff, `Independent.event_guarantees, `Independent.pruned_audit,
+      `Independent.Examples.first_receipt, `Independent.Examples.burn_across_blocks,
+      `Independent.Examples.prune_and_price,
       `Independent.Examples.cap_can_fail, `Independent.Examples.history_matters,
       `Independent.Examples.no_stock_only_pricing, `Independent.Examples.hidden_excess,
       `Xad.evidence_local, `Xad.read_candidate, `Xad.Scalar.serial_unique] do
@@ -35,7 +41,12 @@ def main : IO Unit := do
     unless checked.contains name do
       throw (IO.userError s!"missing after replay {name}")
   -- Check transitive declaration dependencies, including constructor types.
-  for root in [`Independent.from_genesis, `Independent.calendar_cap] do
+  let creditProofs := [`Independent.from_genesis, `Independent.calendar_cap, `Independent.open_credits]
+  let passive := [`Independent.accepted_history, `Independent.reduced_history,
+    `Independent.distinguish_history, `Independent.migration_iff, `Independent.seal_report,
+    `Independent.seal_without_migration,
+    `Independent.events_iff, `Independent.event_guarantees, `Independent.pruned_audit]
+  for root in creditProofs ++ [`Independent.ByEvents, `Independent.splitStock] ++ passive do
     let mut todo := [root]
     let mut seen : Std.HashSet Name := {}
     while !todo.isEmpty do
@@ -43,7 +54,10 @@ def main : IO Unit := do
       todo := todo.tail!
       if seen.contains name || base.contains name then continue
       seen := seen.insert name
-      if [`Xad.Pools, `Xad.Master, `Xad.State, `Xad.Monetary, `Xad.Accepted,
+      if [`Independent.forecast, `Independent.Auditor, `Xad.idleMaster,
+          `Xad.idleBlock, `Xad.idle_valid].contains name then
+        throw (IO.userError s!"{root} uses a hypothetical continuation via {name}")
+      if !passive.contains root && [`Xad.Pools, `Xad.Master, `Xad.State, `Xad.Monetary, `Xad.Accepted,
           `Xad.Verified, `Xad.Sound, `Independent.Window, `Independent.Room,
           `Independent.Audit, `Independent.Reduced].contains name then
         throw (IO.userError s!"{root} depends on {name}")
@@ -51,9 +65,13 @@ def main : IO Unit := do
         | throw (IO.userError s!"missing dependency {name}")
       for dependency in info.getUsedConstantsAsSet do
         todo := dependency :: todo
-    unless seen.contains `Xad.evidence_local && seen.contains `Xad.debit_exact do
-      throw (IO.userError s!"{root} missing payment dependencies")
-    IO.println s!"{root} uses payment evidence and exact debits, no public pool dependency."
+    if creditProofs.contains root then
+      unless seen.contains `Xad.evidence_local && seen.contains `Xad.debit_exact do
+        throw (IO.userError s!"{root} missing payment dependencies")
+      IO.println s!"{root} uses payment evidence and exact debits, no public pool dependency."
+    else if !passive.contains root then
+      IO.println s!"{root} has no public pool dependency."
+  IO.println "Accepted-history proofs have no idle-block or forecasting dependency."
   let dependencies : CollectAxioms.M Unit := do
     for (name, _) in declarations do
       CollectAxioms.collect name

@@ -1,4 +1,4 @@
-import Result
+import Policy
 import Necessity
 import Xad.Observation
 
@@ -168,5 +168,37 @@ theorem serial_link_matters :
     Audit before62 (project proposal62) 0 ∧ (stamps (picks 17)).Nodup ∧
     ¬Feasible (rows 17) ∧ ¬Bound (picks 17) :=
   ⟨((audit_iff _ _ _).mp independent_rejection.1).1, independent_rejection.2⟩
+
+/-- A nonempty accepted monetary prefix, quantified over the encoding. -/
+theorem first_receipt [Scalar.Laws F] (hq : 2^254 ≤ q) (basis : Basis) :
+    ∃ t s, ByEvents m basis [(reward 1 0, 0)] t s ∧
+      splitStock 264000 t.recent = (0, 264000) ∧ t.read.stock = 264000 := by
+  have ok : Admit m start (reward 1 0) 0 :=
+    reward_ok m (n := 0) rfl (by decide) (.inl rfl)
+  have prev : Reduced m [(reward 1 0, 0)] (push empty (reward 1 0).flow)
+      (step start (reward 1 0) (scale empty (reward 1 0))) :=
+    .snoc .nil ok (by simp [Registered, reward]) (by unfold Room; decide)
+  refine ⟨_, _, to_events hq prev basis, ?_⟩
+  cases basis <;> decide
+
+/-- Arithmetic fixture. A burn exceeding this step's issuance is
+charged against existing current credits. Saturating each block separately
+overstates the closing balance by ignoring the excess burn. -/
+theorem burn_across_blocks :
+    let a : List Delta := [⟨6000, 0, 7000⟩, ⟨6000, 16500, 0⟩]
+    let r : List Delta := [⟨6005, 0, 7005⟩, ⟨6010, 16500, 10⟩]
+    grossOf a = 21500 ∧ grossOf r = 21500 ∧
+    splitStock 25000 a = (3500,21500) ∧
+    grossOf a ≠ grossOf (a.take 1) + grossOf a.tail := by decide
+
+/-- Forgetting the expired period cannot change the denominator or
+the post-seal reading. The retained gross exceeds the cap on carry by one. -/
+theorem prune_and_price :
+    let t : Tape := ⟨3 * period - 1, [⟨1000000,0,0⟩], [⟨retainedLimit - 6000,0,0⟩]⟩
+    let close := fun w => recordDelta w (3 * period) ⟨6000,1,0⟩
+    close t = close { t with closed := [] } ∧
+    (close t).read = ⟨3 * period, retainedLimit, 0⟩ ∧
+    cutAmount (grossOf (close t).closed) 16500 = 16499 ∧
+    splitStock retainedLimit (close t).recent = (retainedLimit,0) := by decide
 
 end Independent.Examples

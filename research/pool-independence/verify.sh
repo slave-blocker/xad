@@ -27,7 +27,7 @@ check_module() {
         check_module "Xad/$name"
     done
 )
-for name in Core Calendar Public Necessity Equivalence Result Examples; do
+for name in Core Calendar Public Necessity Equivalence Result Receipts Disclosure Policy Examples; do
     check_module "$name"
 done
 "$lean_bin" "${flags[@]}" --run Replay.lean
@@ -38,6 +38,16 @@ import Examples
 #print axioms Independent.format_iff
 #print axioms Independent.supply
 #print axioms Independent.recover_balances
+#print axioms Independent.open_credits
+#print axioms Independent.accepted_history
+#print axioms Independent.distinguish_history
+#print axioms Independent.migration_iff
+#print axioms Independent.seal_report
+#print axioms Independent.seal_without_migration
+#print axioms Independent.reduced_history
+#print axioms Independent.events_iff
+#print axioms Independent.event_guarantees
+#print axioms Independent.pruned_audit
 #print axioms Independent.Examples.cap_can_fail
 #print axioms Independent.Examples.no_stock_only_pricing
 LEAN
