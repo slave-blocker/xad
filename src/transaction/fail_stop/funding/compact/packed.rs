@@ -62,10 +62,16 @@ impl Layout {
         Ok(layout)
     }
 
+    fn encoded_len(&self) -> usize {
+        self.0.len() * (ELEMENT - 1) + self.0.chunks(GROUP).map(width).sum::<usize>()
+    }
+
     pub(super) fn unpack(&self, proof: &FundingProof) -> Result<Vec<u8>> {
         let bytes = proof.as_bytes();
-        let size = self.0.len() * (ELEMENT - 1) + self.0.chunks(GROUP).map(width).sum::<usize>();
-        require(bytes.len() == size, "wrong packed proof length")?;
+        require(
+            bytes.len() == self.encoded_len(),
+            "wrong packed proof length",
+        )?;
         let mut input = Reader::new(bytes);
         let mut raw = Vec::with_capacity(self.0.len() * ELEMENT);
         for radices in self.0.chunks(GROUP) {
@@ -142,6 +148,20 @@ pub(in crate::transaction) fn unpack(tx: &Transaction) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_renewal_layout_is_fixed_at_both_reduction_limits() -> Result<()> {
+        use crate::amount::RETAINED_LIMIT;
+        assert_eq!(Layout::payment(1, 1, None)?.encoded_len(), 7_918);
+        for before in [RETAINED_LIMIT + 1, CAPACITY] {
+            let ratio = Ratio {
+                kept: RETAINED_LIMIT,
+                before,
+            };
+            assert_eq!(Layout::payment(1, 1, Some(ratio))?.encoded_len(), 12_498);
+        }
+        Ok(())
+    }
 
     #[test]
     fn mixed_prefixes_have_a_fixed_little_endian_encoding() -> Result<()> {

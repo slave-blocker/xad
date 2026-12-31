@@ -48,7 +48,7 @@ modules=(
     Availability/Calendar Availability/Decision Availability/Failure Availability/Room
     Availability/Information Exposure/Amounts Exposure/Rows Exposure/Book Exposure/Gate
     Exposure/Sound Exposure/History Exposure/Reach Exposure/Limits Exposure/Extrema
-    Exposure/Example Exposure/Selections Exposure/Choices Exposure/Hidden Reservation Recovery Recurring Results
+    Exposure/Example Exposure/Selections Exposure/Choices Exposure/Hidden Reservation Recovery Recurring V15 Results
 )
 for module in "${modules[@]}"; do
     echo "Checking $module"

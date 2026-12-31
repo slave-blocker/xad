@@ -353,6 +353,109 @@ fn outputs_reject_retired_tags_and_preserve_private_amounts() -> Result<()> {
     Ok(())
 }
 
+fn check_receipt(tx: &Transaction, strand: Strand, account: &Account, expected: u64) {
+    let amounts: Vec<_> = tx
+        .outputs()
+        .iter()
+        .filter_map(|out| out.open(account, strand, Role::Ordinary))
+        .map(|opening| opening.amount)
+        .collect();
+    assert_eq!(amounts, [expected]);
+}
+
+// Separate hypothetical spends of the same miner share. Each transaction
+// is verified against the same parent. Only one could confirm on a branch.
+#[test]
+fn month_eight_same_ring_and_fee_allow_different_signed_splits() {
+    use crate::protocol::MINER_SHARE;
+    let owner = Account::generate(&mut OsRng);
+    let recipient = Account::generate(&mut OsRng);
+    let height = 7 * BLOCKS_PER_MONTH + 100;
+    let chain = Chain::with_reward(height, 0, &owner, MINER_SHARE);
+    let id = OutputId {
+        height: 1,
+        index: 0,
+    };
+    let spend = chain.spend(&owner, id, Action::Ordinary, Role::Ordinary);
+    let net = MINER_SHARE - 1;
+    let send = |amount| Payment::ordinary(recipient.address(), amount);
+    let only = chain.pay(std::slice::from_ref(&spend), vec![send(net)]);
+    assert_eq!(only.bytes().len(), 10_414);
+    check_receipt(&only, chain.strand(), &recipient, net);
+    assert_eq!(net - 1, 16_498);
+    let mut ids = std::collections::BTreeSet::new();
+    for amount in [1, ATOMS_PER_XAD, net - 1] {
+        let change = net - amount;
+        let tx = chain.pay(
+            std::slice::from_ref(&spend),
+            vec![send(amount), Payment::ordinary(owner.address(), change)],
+        );
+        assert!(ids.insert(tx.id()));
+        assert!(tx.rings().eq(only.rings()));
+        assert!(tx.images().eq(only.images()));
+        assert_eq!(tx.fee(), 1);
+        assert_eq!(tx.work_level(), only.work_level());
+        assert_eq!(tx.conservation_bytes(), 11_733);
+        assert_eq!(tx.bytes().len(), 14_658);
+        check_receipt(&tx, chain.strand(), &recipient, amount);
+        check_receipt(&tx, chain.strand(), &owner, change);
+    }
+}
+
+fn private_ring(chain: &mut Chain, at: u64, owner: &Account, inputs: &[u64]) -> Result<References> {
+    let ring = std::array::from_fn(|i| OutputId {
+        height: at,
+        index: FIRST_PAYMENT_INDEX + i as u32,
+    });
+    for (i, &id) in ring.iter().enumerate() {
+        let value = inputs.get(i).copied().unwrap_or(100 + i as u64);
+        let payment = Payment::ordinary(owner.address(), value);
+        let (output, _) = payment.seal(chain.strand(), chain.scale, &mut OsRng)?;
+        chain.outputs.insert(id, output);
+    }
+    Ok(ring)
+}
+
+// One synthetic private input. Each signing is an alternative spend
+// against the same parent. Both the payment and the change differ.
+#[test]
+fn one_and_one_million_xad_have_the_same_size_and_master_accounting() -> Result<()> {
+    use crate::pool::MasterPool;
+    use crate::protocol::INITIAL_SUBSIDY;
+    let owner = Account::generate(&mut OsRng);
+    let recipient = Account::generate(&mut OsRng);
+    let height = 7 * BLOCKS_PER_MONTH + 100;
+    let mut chain = Chain::new(height, 0, &owner);
+    chain.outputs.clear();
+    let million = 1_000_000 * ATOMS_PER_XAD;
+    let net = million + 2 * ATOMS_PER_XAD;
+    let ring = private_ring(&mut chain, height - 90, &owner, &[net + 1])?;
+    let spend = chain.spend(&owner, ring[0], Action::Ordinary, Role::Ordinary);
+    let carry = (height - 1) * INITIAL_SUBSIDY;
+    let mut records = Vec::new();
+    for amount in [ATOMS_PER_XAD, million] {
+        let tx = chain.pay(
+            std::slice::from_ref(&spend),
+            vec![
+                Payment::ordinary(recipient.address(), amount),
+                Payment::ordinary(owner.address(), net - amount),
+            ],
+        );
+        assert!(tx.rings().eq([&ring]));
+        assert_eq!(tx.bytes().len(), 14_658);
+        assert_eq!(tx.conservation_bytes(), 11_733);
+        assert_eq!(tx.fee(), 1);
+        check_receipt(&tx, chain.strand(), &recipient, amount);
+        check_receipt(&tx, chain.strand(), &owner, net - amount);
+        let pool = MasterPool::rollover(height, carry, tx.fee(), 0, [&tx].into_iter())?;
+        assert_eq!(pool.created(), carry + INITIAL_SUBSIDY);
+        assert!(!pool.has_reservations());
+        records.push(pool.bytes());
+    }
+    assert_eq!(records[0], records[1]);
+    Ok(())
+}
+
 // Use a sparse month-eight parent with two different, equally encoded
 // rings. The example amounts require different funding even at the same fee.
 #[test]
@@ -367,23 +470,7 @@ fn private_splits_use_the_same_proof_size_across_rings() -> Result<()> {
         (height - 70, ATOMS_PER_XAD, 1),
     ] {
         let total = amount + change + fee;
-        let index: References = std::array::from_fn(|i| OutputId {
-            height: at,
-            index: FIRST_PAYMENT_INDEX + i as u32,
-        });
-        for (i, &id) in index.iter().enumerate() {
-            let value = match i {
-                0 => total / 2,
-                1 => total - total / 2,
-                _ => 100 + i as u64,
-            };
-            let (output, _) = Payment::ordinary(owner.address(), value).seal(
-                chain.strand(),
-                chain.scale,
-                &mut OsRng,
-            )?;
-            chain.outputs.insert(id, output);
-        }
+        let index = private_ring(&mut chain, at, &owner, &[total / 2, total - total / 2])?;
         let spends = [index[0], index[1]]
             .map(|id| chain.spend(&owner, id, Action::Ordinary, Role::Ordinary));
         let tx = build(
@@ -404,15 +491,8 @@ fn private_splits_use_the_same_proof_size_across_rings() -> Result<()> {
         assert_eq!(decoded.conservation_bytes(), 14_594);
         check_size(&decoded, 20_417, 18_720, 14_688);
         assert!(decoded.rings().all(|ring| ring == &index));
-        for (account, expected) in [(&recipient, amount), (&owner, change)] {
-            let received: Vec<_> = decoded
-                .outputs()
-                .iter()
-                .filter_map(|o| o.open(account, chain.strand(), Role::Ordinary))
-                .map(|opening| opening.amount)
-                .collect();
-            assert_eq!(received, [expected]);
-        }
+        check_receipt(&decoded, chain.strand(), &recipient, amount);
+        check_receipt(&decoded, chain.strand(), &owner, change);
     }
     Ok(())
 }

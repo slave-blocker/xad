@@ -1,6 +1,6 @@
 Lean (version 4.12.0, x86_64-unknown-linux-gnu, commit dc2533473114, Release)
-559 explicit theorems across 69 local proof files.
-Initial inference 373, availability 69, overlapping rings 73, reservations 19, wallet recovery 10, recurring budgets 15.
+577 explicit theorems across 70 local proof files.
+Initial inference 373, availability 69, overlapping rings 73, reservations 19, wallet recovery 10, recurring budgets 15, v15 18.
 XAD reference e5a540d1d4c307d283b739b1473c3b0bbe02555a
 Previous serial model 4e0821810548f4f624eca4c72ed1f8dec85d3cfd
 Reference modules checked
@@ -72,14 +72,16 @@ Checking Exposure/Hidden
 Checking Reservation
 Checking Recovery
 Checking Recurring
+Checking V15
 Checking Results
-Confirmed all 559 indexed local theorem names after replay.
-Kernel replay passed on 4049 safe declarations including the reference.
-Excluded 2547 unsafe/partial compiler declarations. Checked 107 named results.
+Confirmed all 577 indexed local theorem names after replay.
+Kernel replay passed on 4084 safe declarations including the reference.
+Excluded 2551 unsafe/partial compiler declarations. Checked 120 named results.
 Transitive logical dependencies #[Classical.choice, propext, Quot.sound]
 Numerical execution has no reference payment, opening, selector, stock or proof-witness dependencies.
 Reservation execution uses public pool arithmetic and no private ledger or receipt witnesses.
 Wallet restore requires opened records, spend markers and the public price only.
+Closing recovery uses public data. The exact gap theorem also requires checked debits.
 The supply proof uses checked payment equations, selection, exact debits, pricing and reference stock conservation.
 Checked nine reservation decisions, 240 distinct pairs and five restore prices.
 Located the exact common deduction ceiling independently for 10,004 reduction levels.
@@ -98,7 +100,8 @@ Compared 181,200 linked starting values to the exact inverse bounds.
 Last public stock (2073600003, 2073616480), realized subset 2073600003..2073616476.
 All 12 compressed closing checks passed. Last reservation budget 2,073,616,480.
 All 16 positions matched the same local numerical sheets for 371 input values each.
+Checked 1,953 pairs of gross amounts and limits plus closing recovery at the cap.
 Checked all 2,419,201 physical tips, the height wrap and three merge budgets.
 Checked 16,182 digit plans and 15 Lean layout vectors.
-Funding fields in bytes: one column 8,728, with prior conversion 13,689, dual 13,114.
+Pinned v14 funding fields only, in bytes: one column 8,728, with prior conversion 13,689, dual 13,114.
 All independent integer checks passed.

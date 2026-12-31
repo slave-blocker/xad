@@ -12,6 +12,7 @@ pub(super) struct Chain {
     pub(super) anchor: Hash,
     pub(super) scale: DecimalScale,
     pub(super) outputs: BTreeMap<OutputId, Output>,
+    reward_atoms: u64,
 }
 
 impl View for Chain {
@@ -34,14 +35,14 @@ impl View for Chain {
         let output = self.outputs.get(&id)?;
         let mut record = output.record();
         if id.index < FIRST_PAYMENT_INDEX {
-            record.credit = Credit::reward(output, 1000);
+            record.credit = Credit::reward(output, self.reward_atoms);
         }
         Some(record)
     }
     fn renewal_limit(&self, id: OutputId) -> Option<u64> {
         self.outputs.get(&id)?;
         Some(if id.index < FIRST_PAYMENT_INDEX {
-            1000
+            self.reward_atoms
         } else {
             crate::amount::CAPACITY
         })
@@ -62,6 +63,10 @@ impl View for Chain {
 
 impl Chain {
     pub(super) fn new(height: u64, shortfall: u64, owner: &Account) -> Self {
+        Self::with_reward(height, shortfall, owner, 1_000)
+    }
+
+    fn with_reward(height: u64, shortfall: u64, owner: &Account, reward_atoms: u64) -> Self {
         let scale = DecimalScale::at_height(height).with_shortfall(shortfall);
         let mut chain = Self {
             ages: Default::default(),
@@ -69,6 +74,7 @@ impl Chain {
             anchor: [0; 32],
             scale,
             outputs: BTreeMap::new(),
+            reward_atoms,
         };
         for i in 0..RING_SIZE {
             let at = if height <= RETAIN {
@@ -83,12 +89,12 @@ impl Chain {
             let reward = Output::reward(
                 owner.address(),
                 chain.strand(),
-                1000,
+                reward_atoms,
                 DecimalScale::at_height(at),
                 &mut OsRng,
             )
             .unwrap();
-            reward.check_reward(1000).unwrap();
+            reward.check_reward(reward_atoms).unwrap();
             chain.outputs.insert(id, reward);
         }
         chain

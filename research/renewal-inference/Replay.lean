@@ -59,6 +59,11 @@ def required := [
   `Renewal.Recovery.recovered, `Renewal.Recovery.at_cut, `Renewal.Recovery.restore_at_seal,
   `Renewal.Recovery.collision,
   `Renewal.Recurring.closing_checks, `Renewal.Recurring.linked, `Renewal.Recurring.compatible,
+  `Renewal.V15.pair_valid, `Renewal.V15.pair_unique, `Renewal.V15.pair_complete,
+  `Renewal.V15.miner_share, `Renewal.V15.single_output, `Renewal.V15.private_close,
+  `Renewal.V15.full_opening, `Renewal.V15.small_tail_reduction,
+  `Renewal.V15.tail_conversion_threshold, `Renewal.V15.deduction_recovery,
+  `Renewal.V15.closing_recovery, `Renewal.V15.checked_gap, `Renewal.V15.upper_bound_alone,
   `Renewal.Reservation.ring_price, `Renewal.Reservation.solo_price,
   `Renewal.Reservation.public_identity, `Renewal.Reservation.accepted,
   `Renewal.Reservation.post_agreement, `Renewal.Reservation.prior_allowance,
@@ -144,6 +149,20 @@ def main : IO Unit := do
       `Renewal.Reservation.accepted,`Renewal.Reservation.public_identity,
       `Renewal.Report.debits_paid,`Xad.debit_exact,`Xad.stock_identity,`Xad.step_sound] do
     unless reserve.contains name do throw (IO.userError s!"missing reservation dependency {name}")
+  let v15 ← closure `Renewal.V15.tail_conversion_threshold checked base
+  for name in [`Renewal.V15.totals,`Renewal.V15.reduction_iff,`Renewal.V15.reward_bound,
+      `Renewal.Reservation.Check,`Xad.Monetary] do
+    unless v15.contains name do throw (IO.userError s!"missing v15 closing dependency {name}")
+  let audit ← closure `Renewal.V15.closing_recovery checked base
+  for name in [`Renewal.V15.deduction_recovery,`Renewal.V15.reduction_iff,`Xad.expiry] do
+    unless audit.contains name do throw (IO.userError s!"missing audit dependency {name}")
+  for name in privateInputs do
+    if audit.contains name then throw (IO.userError s!"public recovery depends on {name}")
+  let gap ← closure `Renewal.V15.checked_gap checked base
+  for name in [`Renewal.Report.debits_paid,`Renewal.Reservation.reserve_covers,
+      `Renewal.Reservation.upper] do
+    unless gap.contains name do throw (IO.userError s!"missing backing dependency {name}")
+  IO.println "Closing recovery uses public data. The exact gap theorem also requires checked debits."
   let recurring ← closure `Renewal.Recurring.compatible checked base
   for name in [`Renewal.Families.twelve,`Renewal.Recurring.closing_checks,
       `Renewal.Reservation.check,`Renewal.Recurring.individual] do

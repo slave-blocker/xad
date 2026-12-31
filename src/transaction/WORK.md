@@ -113,6 +113,14 @@ proofs. No transaction carries zero padding.
 | 1 → 2 | 13,668 | 990 | 14,658 |
 | 2 → 1 | 12,497 | 1,980 | 14,477 |
 | 2 → 2 | 16,740 | 1,980 | 18,720 |
+| Solo renewal | 9,424 | 990 | 10,414 |
+| Solo renewal with conversion | 14,316 | 990 | 15,306 |
+
+Renewals use policy tag 10. Only a prior reduction adds the conversion
+fields and remainder proof. The reader checks the corresponding size
+even if the inner proof length was changed to match a shorter or longer
+payload. The [layout tests](fail_stop/funding/compact/packed.rs) cover
+both ends of the permitted reduction interval.
 
 Use version 15 for all transaction types. Start a fresh development
 chain and keep earlier payment bodies, snapshots and pins separate.

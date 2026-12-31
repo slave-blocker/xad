@@ -79,6 +79,10 @@ impl LiveSupply {
         let mut window = Window::new(tip)?;
         for master in masters {
             require(master.strand() == strand, "wrong supply strand")?;
+            require(
+                master.pool().has_reservations() == (master.renewal_count() > 0),
+                "incorrect reservation flag",
+            )?;
             window.push(
                 master.height(),
                 master.reward(),

@@ -64,6 +64,27 @@ The extra test parent states are synthetic. The long history is an induction
 over the calendar with a separate compressed Python calculation. No node
 mined or downloaded millions of blocks.
 
+### What one payment can reveal
+
+With one known input of `g` atoms and fee `f`, a single output must
+receive `g − f`. With two positive outputs, the number of ordered
+splits allowed by this equation is `max(0, g − f − 1)`. The
+[indexing proof](V15.lean) maps each index to one distinct split
+and covers them all. For a known miner share of 16,500 atoms and a
+one-atom fee the count is 16,498, prior to additional observations.
+The [signed examples](../../BENCHMARKS.md#same-size-payments-in-month-eight)
+check three of those splits against the same month-eight test parent.
+The 16,474 example above makes additional demands on the receipt
+because it must survive twelve two-atom renewal fees.
+
+[The v15 closing proof](V15.lean) also tracks the cumulative reservations,
+issuance and paid checkpoint count within a period. A single renewal
+rules out a reduction at the end of that period. The [size notes](NODE.md#when-the-longer-form-is-needed)
+derive necessary conditions for the conversion form on the paid network.
+The same model shows [what the public numbers reveal](NODE.md#does-a-master-need-both-numbers).
+Knowing issuance and the closing balance determines the aggregate
+reservation. Exact private conservation also requires payment checks.
+
 ### Earlier work and the new results
 
 The earlier public debit and pool checks are present at `a6530d7`.

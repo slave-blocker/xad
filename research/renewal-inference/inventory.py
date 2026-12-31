@@ -41,5 +41,6 @@ else:
     reserved = sum(name.startswith("Renewal.Reservation.") for name in names)
     recovery = sum(name.startswith("Renewal.Recovery.") for name in names)
     recurring = sum(name.startswith("Renewal.Recurring.") for name in names)
-    print(f'Initial inference {counts["."] + counts["Families"] - reserved - recovery - recurring}, '
-          f'availability {counts["Availability"]}, overlapping rings {counts["Exposure"]}, reservations {reserved}, wallet recovery {recovery}, recurring budgets {recurring}.')
+    v15 = sum(name.startswith("Renewal.V15.") for name in names)
+    print(f'Initial inference {counts["."] + counts["Families"] - reserved - recovery - recurring - v15}, '
+          f'availability {counts["Availability"]}, overlapping rings {counts["Exposure"]}, reservations {reserved}, wallet recovery {recovery}, recurring budgets {recurring}, v15 {v15}.')

@@ -2,7 +2,7 @@
 mod expiry;
 
 use crate::codec::{Decode, Encode, Reader};
-use crate::protocol::{INITIAL_SUBSIDY, TAIL_SUBSIDY, subsidy};
+use crate::protocol::{INITIAL_SUBSIDY, TAIL_SUBSIDY, previous_period, subsidy};
 use crate::{Error, Result, require};
 use std::collections::BTreeMap;
 
@@ -145,6 +145,12 @@ impl MasterPool {
         require(
             self.implied_subsidy()? == subsidy(height),
             "incorrect master pool balance",
+        )?;
+        // In v15 every withdrawal from the preceding period reserves
+        // backing. Check this even when replaying a pool without its body.
+        require(
+            self.reserved == self.entries.contains_key(&previous_period(height)),
+            "incorrect reservation flag",
         )?;
         require(self.fees == fees, "incorrect master fees")
     }

@@ -12,8 +12,8 @@ The console opens no network sockets.
 
 - 📨 **Pay an offline recipient.** Each input puts the real source in a ring with 15 decoys. The recipient scans for the payment later.
 - ⛏️ **Mine across eight strands.** The last three bits of a successful RandomX ticket select the strand. Each strand targets one master block every two minutes.
-- ✂️ **Renew before expiry.** Each strand periodically discards old blocks. Move an old balance forward on your own or join a group of 64.
-- 🧮 **Check the supply.** Nodes account for public pools in whole atoms while ordinary payment amounts stay encrypted.
+- ✂️ **Renew before expiry.** Each strand periodically discards old blocks. Renew an old receipt privately on your own before the cutoff.
+- 🧮 **Check the supply.** Nodes track public backing in whole atoms. Wallets decrypt individual payments and renewals.
 
 [Run XAD](#build-and-run) · [Payment sizes](#transaction-sizes) · [Node and wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md) · [Security limits](#security-disclaimer)
 
@@ -61,11 +61,11 @@ rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut
 
 Each ordinary debit has a one-use serial. The payment proof ties it to a
 ring member and checks that the inputs cover the outputs and fee exactly.
-Each strand tracks public backing for the two live periods. A renewal
-reserves enough backing for the largest eligible value in its ring.
-Observers can verify the reservation without seeing which receipt was
-spent or its exact value. The reservation can exceed the actual debit,
-so unused backing in the old period can run out before all receipts renew.
+Each strand tracks public backing for two periods. For a renewal it
+takes the largest of the 16 public input limits and transfers that much
+backing between periods. This limit can exceed every actual input value.
+That can leave too little backing for a later renewal, even when the owner
+has enough money.
 
 The eight strands together have a **147,573,952.5896 XAD** ceiling on live
 backing. Expiry and reductions make room for ongoing issuance. There is
@@ -109,6 +109,30 @@ The signed renewal is **10,414 bytes**, or **15,306 bytes** when the old
 amount needs conversion after a reduction. Its public fields include the
 ring, fee and renewal marker. Known source amounts can still reveal the
 payment by inference. [Read the rules and limits](src/transaction/RENEWALS.md).
+
+### Which amounts can an observer see?
+
+Follow one receipt across a cutoff. All numbers are atoms. Assume no
+reduction, an initial ring of equal miner payouts and no larger decoy
+limit at renewal. The wallet column combines the views of the people
+involved. An observer does not see those private wallet records.
+
+| Step | What the wallets know | What anyone can see or calculate |
+|---|---|---|
+| Miner payout | The miner receives 16,500 | The payout is 16,500 |
+| Payment in month eight | Bob receives 10,000 and the miner keeps 6,499 in change | Fee 1, two outputs sharing 16,499, and 16 ring members |
+| Bob renews in the next period | Bob spends 10,000 and receives 9,998 | Fee 2, one output, 16 ring members and a backing transfer of 16,499 |
+| After the cutoff | Bob can recover 9,998 with his keys | The new receipt has an upper limit of 16,497 |
+
+The public limit can cover the entire earlier payment, even though its
+two outputs must both be positive. The [master](src/ledger/LIVE_SUPPLY.md)
+subtracts 16,499 from the old period and adds 16,499 to the new one.
+That moves the maximum backing that could be needed past the cutoff.
+Only the subsidy and any checkpoint award create new money. The payment
+proof separately checks that Bob’s 9,998 and the miner’s fee of 2 use
+exactly 10,000. Nobody receives the 6,499 difference as an extra output.
+The exact split and renewal amount are omitted. Other information may
+still give them away. [Change Bob’s amount in the example](research/renewal-inference/amounts.html#miner).
 
 ### Sender work and fees
 

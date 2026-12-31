@@ -21,9 +21,11 @@ trap 'rm -r -- "$work"' EXIT
 export TMPDIR="$work"
 rustc --version
 cargo test --release --jobs 1 --offline --locked --lib --bin xad -- \
-    --test-threads=1 --nocapture solo_renewal private_renewal private_reservations \
+    --test-threads=1 --nocapture renewal private_reservations ledger::trail::support::tests \
     ordinary_wire_is_canonical_and_signed_without_padding \
+    month_eight_same_ring_and_fee_allow_different_signed_splits \
+    one_and_one_million_xad_have_the_same_size_and_master_accounting \
     all_plain_sizes_survive_longer_rings_and_a_scale_reduction \
     outputs_reject_retired_tags_and_preserve_private_amounts v15_verifies_in_a_fresh_process \
     ticket_binds_native_and_merged_work reduced_private_receipt_requires_both_remainder_and_credit_proofs \
-    renewal_trail_only_accepts_a_single_ring_and_the_minimum_debit boundary_encoding_stores_only
+    boundary_encoding_stores_only

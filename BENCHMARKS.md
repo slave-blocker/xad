@@ -92,18 +92,54 @@ cargo test --release --jobs 1 --locked --offline --lib compact_payments_include_
 
 ### Same-size payments in month eight
 
-The [month-eight test](src/transaction/tests/privacy.rs) builds and verifies
-two 2 → 2 payments against a synthetic ledger. Both pay a two-atom fee.
+The [month-eight tests](src/transaction/tests/privacy.rs) use synthetic
+parents. The first example holds the ring, the input, the work level and
+the fee fixed. Every possible source is a public 16,500-atom miner share.
+The fee is one atom.
+
+| Sent in atoms | Change in atoms | Signed bytes |
+|---:|---:|---:|
+| 16,499 | None | 10,414 |
+| 1 | 16,498 | 14,658 |
+| 10,000 | 6,499 | 14,658 |
+| 16,498 | 1 | 14,658 |
+
+The wallet signs each case against the same parent. Only one could be
+confirmed. One output fixes the amount exactly. With two positive
+outputs, the [integer equation](research/renewal-inference/V15.lean)
+admits **16,498** ordered splits. Only three of those splits are signed
+in this test. Their transaction IDs differ. No distribution of real
+payments or success rate for amount inference is assumed.
+
+A second example uses two different rings of private inputs. Both
+2 → 2 transactions pay a two-atom fee.
 
 | Sent | Change | Packed conservation proof | Signed payment |
 |---|---|---:|---:|
 | 1,000 XAD | 1 XAD | 14,594 bytes | 18,720 bytes |
 | 1 XAD | 1 atom | 14,594 bytes | 18,720 bytes |
 
-Both examples use private receipts. Ring references occupy 58 bytes per
+In this second example, ring references occupy 58 bytes per
 input for these payments and for mature rewards at height 61. The same
 test module covers all four sizes at the final height with a nonzero
 scale shortfall. In every case the shortfall field takes four bytes.
+
+The million-XAD test signs two alternative payments from the same
+synthetic private input of 1,000,002.0001 XAD. The fee is one atom.
+Both use the same 16 sources, one input and two outputs.
+
+| Recipient decrypts | Sender decrypts as change | Signed bytes |
+|---|---|---:|
+| 1 XAD | 1,000,001 XAD | 14,658 |
+| 1,000,000 XAD | 2 XAD | 14,658 |
+
+Both transactions pass decoding and verification. Given the same
+incoming balance, the [encoded master accounts](src/pool/mod.rs)
+match byte for byte. The only increase comes from the scheduled
+subsidy. Neither payment requires an advance declaration. This
+comparison covers the accounting fields, not the complete master
+or the ability to infer an amount from other evidence. The test
+supplies the input directly and does not mine its history.
 
 ```sh
 cargo test --release --jobs 1 --locked --offline --lib transaction::tests::privacy -- --test-threads=1

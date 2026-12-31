@@ -429,7 +429,7 @@ def solo_history(logs):
         stock = max(mining+row[0], pre[0]-free[1]), min(mining+row[1], pre[1]-free[0])
         assert stock[0] <= stock[1] <= L and pre[1] <= C
         assert stock[1] <= budget
-        trace.append((mining, row, stock))
+        trace.append((mining, row, stock, budget))
         share = subsidy//16
         old = measured(P*16-1, share) + measured(1, share+2)
         old[carried] += 1
@@ -440,12 +440,14 @@ def solo_history(logs):
         spent = 0
         pool = authorized = EARLY
         assert initial + (16_499-initial) + 1 == 16_500
-        for mining, row, stock in trace:
+        for mining, row, stock, budget in trace:
             assert row[0] <= amount <= row[1]
             authorized += mining
             spent += pool-amount
             pool = amount + mining
             assert authorized == pool+spent and stock[0] <= pool <= stock[1]
+            assert budget - mining == row[1]
+            assert budget - pool == row[1] - amount
             amount -= 2
             assert amount > 0
         assert pool == TAIL + initial-22
@@ -453,7 +455,7 @@ def solo_history(logs):
     assert final == set(range(2_073_600_003, 2_073_616_477))
     print(f'12 solo renewals, {13*P:,} master heights, {len(final):,} distinct final stocks.')
     assert previous_budget == 2_073_616_480 and carried[1] == 16_478
-    print(f'Last public stock {trace[-1][-1]}, realized subset {min(final)}..{max(final)}.')
+    print(f'Last public stock {stock}, realized subset {min(final)}..{max(final)}.')
     print(f'All 12 compressed closing checks passed. Last reservation budget {previous_budget:,}.')
     # This separate route check uses no fees besides one on each
     # ordinary split and two on the independent solo.
@@ -466,6 +468,31 @@ def solo_history(logs):
                 a, b = (x-2, 1) if i == j else (111, 263)
                 assert a+b+1 == values[index] and a >= 3 and b >= 1
     print('All 16 positions matched the same local numerical sheets for 371 input values each.')
+
+
+def backing_and_credit():
+    # Exhaust small positive receipts with a two-atom fee. The coarse
+    # test gives an upper limit but only one credit has exact balance.
+    cases = 0
+    for limit in range(3, 65):
+        for gross in range(3, limit+1):
+            possible = [credit for credit in range(1, limit+1) if credit+2 <= limit]
+            assert [x for x in possible if x+2 == gross] == [gross-2]
+            assert [x+2-gross for x in possible if x+2 >= gross] == list(range(limit-gross+1))
+            cases += 1
+    # Include the last master, earlier reservations and paid checkpoints.
+    # A reduction is possible only when the period imported nothing.
+    for issuance in [TAIL, TAIL+20, EARLY, L-200, L, L+1, L+BONUS]:
+        for prior in [0, 100, 200_000-200]:
+            for last in [0, 200, 400]:
+                total = prior + last
+                if total and issuance + total > L:
+                    continue
+                created = issuance + total
+                closing = min(L, created)
+                assert created - (issuance+prior) == last
+                assert max(0, closing-issuance) == total
+    print(f'Checked {cases:,} pairs of gross amounts and limits plus closing recovery at the cap.')
 
 
 def schedule():
@@ -579,7 +606,7 @@ def layouts(samples):
             assert x == 0
     assert packed(SELECTOR+fields(legacy(16382))) == 6153
     print(f'Checked {len(ns):,} digit plans and {len(samples)} Lean layout vectors.')
-    print('Funding fields in bytes: one column 8,728, with prior conversion 13,689, dual 13,114.')
+    print('Pinned v14 funding fields only, in bytes: one column 8,728, with prior conversion 13,689, dual 13,114.')
 
 
 def read_trials(path):
@@ -614,6 +641,7 @@ if __name__ == '__main__':
     sublists()
     linked()
     solo_history(logs)
+    backing_and_credit()
     assert not logs, logs
     schedule()
     layouts(widths)

@@ -5,6 +5,12 @@ the converted value less a fee to one ordinary address on the same strand.
 The owner needs the wallet keys and an up-to-date view of that strand.
 Only the owner signs. The recipient and all 15 decoy owners can be offline.
 
+**Why does renewal have an extra check?** Consider a payment received
+in month 8. Spending it in month 15 gives both the recipient and any
+change the same month-32 expiry date. Renewing it in month 20 gives
+the new output a month-48 deadline. Only the second transaction moves
+backing to a later period. Either transaction can pay someone else.
+
 ## Wallet
 
 Use `coins alice 2` to find a renewable receipt and its last spend height.
@@ -70,14 +76,39 @@ new receipt = converted input − fee
 The [master](../pool/expiry.rs) subtracts the sum of reservations from
 the previous budget and adds it to the current budget. The node checks
 available mature backing and leaves room for all scheduled subsidies
-through the cut. Unallocated old backing expires. The public counters
-measure backing. They cannot reveal the sum of unspent wallet balances.
+through the cut. Unallocated old backing expires. Public counters track
+these budgets. In general they cannot tell an auditor the exact sum of
+private balances.
 
-For example, two independent renewals spending 100 and 101 atoms with
-fees 2 and 5 can each reserve 200. The public transfer of backing is
-400, the recipient gets 194 and the miner collects 7 in fees. No output
-is created for the unused 199. This conservatism can deny a later funded
-renewal. See the [integer checks](../ledger/LIVE_SUPPLY.md).
+### What happens to 100 atoms?
+
+[Try the offline example](../../research/renewal-inference/amounts.html).
+Change the wallet’s private amount, advance through twelve renewal
+periods or change how many renewals confirm in a period.
+
+Suppose Alice owns 100 atoms and signs a renewal to Bob with a fee of
+two atoms. One of the 15 decoys came from an earlier 200-atom split.
+That split might have produced 80 and 120. The public record gives
+the node an upper limit of 200 for either output. Suppose the other
+limits are no larger and there was no reduction.
+
+| View | What changes |
+|---|---|
+| Alice’s wallet | Spends one 100-atom receipt |
+| Bob’s wallet | Receives 98 atoms |
+| Miner | Collects two atoms in fees |
+| Owners of all 15 decoys | Keep their outputs |
+| Node | Moves 200 units of backing between the period budgets |
+
+The wallets account for exactly `98 + 2 = 100` atoms. The node’s upper
+limit protects against choosing the wrong input value. The unused
+100 units of backing give nobody an extra receipt. If only 150 units
+of backing are available, this particular ring fails the check and
+Alice keeps the unspent receipt until expiry. A different ring may
+fit if a decoy caused the high limit. If the limit on Alice's own
+output exceeds the available room, every ring containing it will
+fail until conditions change. See the [integer checks](../ledger/LIVE_SUPPLY.md)
+and [conditional examples](../../research/renewal-inference/NODE.md#how-often-could-a-ring-exceed-the-remaining-room).
 
 ## Privacy and verification
 

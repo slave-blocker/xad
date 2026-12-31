@@ -122,7 +122,7 @@ valid development blocks. An empty node has nothing to prove.
 | `sync ID` or `sync ID STRAND` | Run normal synchronization, then ask for the linked peer's receipt even if the chain did not change. |
 | `zerosync sync` | Try the preferred linked peer, using verified work and the ID tie-break, then run ordinary native sync. |
 | `zerosync fetch ID` | Request the receipt alone. Skip lower-ranked offers and report a failed import. |
-| `zerosync export NAME` | Create `.xad-expiry/zerosync/NAME.packet` using a fresh name. |
+| `zerosync export NAME` | Create `zerosync/NAME.packet` under the data directory printed by `help`. Use a fresh name. |
 | `zerosync import NAME` | Verify that packet against the selected node. |
 | `save NAME` and `restore NAME NEW_ID` | Store an optional `.zerosync` file beside the ordinary snapshot. Recheck it after native restore. |
 

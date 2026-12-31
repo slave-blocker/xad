@@ -22,9 +22,12 @@ proof and signature.
 | 2 → 1 | **14,477** | 810 bytes | 1 atom |
 | 2 → 2 | **18,720** | 1,383 bytes | 2 atoms |
 
-The [month-eight test](BENCHMARKS.md#same-size-payments-in-month-eight)
-checks that payments of 1 XAD and 1,000 XAD can have the same size.
-Each spends two inputs and returns change. The fee and ring remain public.
+In the [month-eight examples](BENCHMARKS.md#same-size-payments-in-month-eight)
+a known 1.65 XAD input and one-atom fee determine the amount paid to
+a single output. With change, 16,498 splits satisfy the same public
+arithmetic. From the same private input, payments of 1 XAD and
+1,000,000 XAD with change have the same 14,658-byte size and identical
+master accounting. The fee and ring remain public.
 
 ### Where the savings come from
 

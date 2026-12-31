@@ -66,8 +66,8 @@ pub struct Balance {
     pub one_payment: u128,
 }
 
-// Current payments need an ordinary decoy set. An older receipt can
-// register before the other 63 compatible passengers arrive.
+// Check the ordinary ring when showing spendable funds. A renewable
+// receipt still needs 15 eligible decoys and enough public backing.
 struct AvailableRings {
     at: u64,
     ages: SpendAges,
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn old_receipt_can_register_without_monthly_decoys() {
+    fn renewal_eligibility_does_not_require_a_monthly_ring() {
         let old = OutputId {
             height: 1,
             index: 0,

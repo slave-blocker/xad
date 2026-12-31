@@ -34,7 +34,7 @@ pub(crate) fn has_ring_with(
 
 /// Solo renewals draw from all mature ordinary outputs in the same old
 /// period, including spent decoys. Prefer other rewards for a reward and
-/// other payments for a payment. Neither category needs enough passengers.
+/// other payments for a payment. Fill any gaps from the other category.
 pub(crate) fn renewal_ring<I: Iterator<Item = OutputId>>(
     index: impl Fn() -> I,
     real: OutputId,
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn public_renewal_uses_mature_old_decoys_even_on_a_quiet_strand() -> Result<()> {
+    fn solo_renewal_uses_mature_old_decoys_even_on_a_quiet_strand() -> Result<()> {
         for start in [0, RETAIN, MAX_HEIGHT - RETAIN] {
             let at = next_height(start + RETAIN);
             let ages = SpendAges::default();

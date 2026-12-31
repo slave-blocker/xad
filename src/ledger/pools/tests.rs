@@ -181,6 +181,40 @@ fn only_an_independently_reproduced_accounting_fault_stops_a_peer() -> Result<()
 }
 
 #[test]
+fn private_renewal_replay_requires_the_flag_exactly_when_backing_moves() -> Result<()> {
+    use crate::pool::MasterPool;
+    let height = RETAIN + 1;
+    let parent = PoolLedger::test_snapshot(RETAIN, INITIAL_SUBSIDY * RETAIN, 0, 0, 0)?;
+    for amount in [0u64, 3] {
+        let mut bytes = Vec::new();
+        (INITIAL_SUBSIDY + amount).encode(&mut bytes);
+        ((1u32 << 31) | u32::from(amount > 0)).encode(&mut bytes);
+        (if amount == 0 { 0u64 } else { 2u64 }).encode(&mut bytes);
+        #[cfg(feature = "paid-checkpoints")]
+        0u64.encode(&mut bytes);
+        if amount > 0 {
+            RETAIN.encode(&mut bytes);
+            amount.encode(&mut bytes);
+            bytes[7] |= 0x80;
+        }
+        let mut book = parent.clone();
+        let correct = MasterPool::from_bytes(&bytes)?;
+        bytes[7] ^= 0x80;
+        let wrong = MasterPool::from_bytes(&bytes)?;
+        assert_eq!(
+            book.apply_master(height, &wrong, SpendAges::default()),
+            Err(Error("incorrect reservation flag"))
+        );
+        assert_eq!(book, parent);
+        book.apply_master(height, &correct, SpendAges::default())?;
+        assert_eq!(book.private_carry, amount > 0);
+        assert_eq!(book.previous, parent.previous - amount);
+        assert_eq!(book.current, INITIAL_SUBSIDY + amount);
+    }
+    Ok(())
+}
+
+#[test]
 fn private_reservations_cannot_force_an_ambiguous_cut() -> Result<()> {
     let expired = 2 * RETAIN * INITIAL_SUBSIDY - RETAINED_LIMIT;
     let mut book = PoolLedger::test_snapshot(HISTORY_LIMIT, RETAINED_LIMIT, expired, 0, 0)?;

@@ -9,11 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Slots {
-    current: BTreeSet<OutputId>,
-    older: BTreeSet<OutputId>,
+    positions: BTreeSet<OutputId>,
     inputs: usize,
-    need_current: usize,
-    need_older: usize,
 }
 
 /// Marginal costs for selecting different positions. A source contributes
@@ -39,47 +36,40 @@ impl Costs {
 
     /// The sum of the k cheapest marginal costs is a floor. The k
     /// largest possible contributions give a ceiling. Both are monotone.
-    fn totals(mut self, count: usize) -> Vec<(u128, u128)> {
+    fn totals(mut self, count: usize) -> Result<(u128, u128)> {
+        require(
+            count <= self.lower.len(),
+            "too few distinct payment sources",
+        )?;
         self.lower.sort_unstable();
         self.upper.sort_unstable_by(|a, b| b.cmp(a));
-        let mut totals = vec![(0, 0)];
-        let mut low = 0u128;
-        let mut high = 0u128;
-        for (min, max) in self.lower.into_iter().zip(self.upper).take(count) {
-            low += u128::from(min);
-            high += u128::from(max);
-            totals.push((low, high));
-        }
-        totals
+        let sum = |amounts: &[u64]| amounts[..count].iter().copied().map(u128::from).sum();
+        Ok((sum(&self.lower), sum(&self.upper)))
     }
 }
 
 impl Graph<'_> {
-    fn slots(&self, boundary: u64) -> Slots {
-        let mut slots = Slots::default();
+    // Every ordinary payment uses current inputs. A renewal uses one
+    // preceding-period input. Both counts are fixed by the signed tags.
+    fn slots(&self) -> (Slots, Slots) {
+        let mut current = Slots::default();
+        let mut older = Slots::default();
         for ordinal in 0..self.candidate.groups.len() {
             let payment = Origin::payment(self.candidate.height, ordinal);
             let tx = self.payment(payment);
-            let mut older_only = 0;
+            let slots = if tx.is_renewal() {
+                &mut older
+            } else {
+                &mut current
+            };
+            slots.inputs += tx.count();
             for index in 0..tx.count() as u8 {
-                let mut older = false;
-                let mut current = false;
-                for id in self.choices(Input { payment, index }) {
-                    if previous_period(id.height) != boundary {
-                        slots.older.insert(id);
-                        older = true;
-                    } else {
-                        slots.current.insert(id);
-                        current = true;
-                    }
-                }
-                slots.inputs += 1;
-                slots.need_current += usize::from(!older);
-                older_only += usize::from(!current);
+                slots
+                    .positions
+                    .extend(self.choices(Input { payment, index }));
             }
-            slots.need_older += older_only.max(usize::from(tx.is_renewal()));
         }
-        slots
+        (current, older)
     }
 
     fn costs(&self, slots: &BTreeSet<OutputId>, ratio: Option<Ratio>) -> Result<Costs> {
@@ -108,13 +98,10 @@ impl Graph<'_> {
         let boundary = previous_period(frame.height);
         let mut debit = frame.debit;
         let moved = u128::from(debit.previous);
-        let slots = self.slots(boundary);
-        let here = self.costs(&slots.current, None)?.totals(slots.inputs);
-        let prior = self
-            .includes(boundary)
-            .then(|| self.costs(&slots.older, Some(self.scale.ratio())))
-            .transpose()?
-            .map(|c| c.totals(slots.inputs));
+        let (current, older) = self.slots();
+        let (low, high) = self
+            .costs(&current.positions, None)?
+            .totals(current.inputs)?;
         let least = u128::from(debit.current_minimum);
         let mut most = least;
         let mut older_max = moved;
@@ -127,30 +114,22 @@ impl Graph<'_> {
             }
         }
 
-        let mut floor = None;
-        let mut feasible = false;
-        for (count, &(low, high)) in here.iter().enumerate().skip(slots.need_current) {
-            let older = slots.inputs - count;
-            if older < slots.need_older || older > slots.older.len() || low > most || high < least {
-                continue;
-            }
-            // Only persist the part reproducible from the retained period.
-            // Older amounts can reject an impossible choice while available.
-            floor.get_or_insert(low.max(least));
-            if prior.as_ref().is_none_or(|old| {
-                let (min, max) = old[older];
-                min <= older_max && moved <= max
-            }) {
-                feasible = true;
-                break;
-            }
-        }
         require(
-            feasible,
+            low <= most && high >= least && older.inputs <= older.positions.len(),
             "master totals require incompatible distinct sources",
         )?;
-        let minimum = u64::try_from(floor.expect("at least one count"))
-            .map_err(|_| Error("minimum master debit overflow"))?;
+        // A replay after pruning must reproduce the same current floor.
+        // Old evidence can still rule out an impossible debit while present.
+        if older.inputs > 0 && self.includes(boundary) {
+            let prior = self.costs(&older.positions, Some(self.scale.ratio()))?;
+            let (min, max) = prior.totals(older.inputs)?;
+            require(
+                min <= older_max && moved <= max,
+                "renewals require incompatible distinct sources",
+            )?;
+        }
+        let minimum =
+            u64::try_from(low.max(least)).map_err(|_| Error("minimum master debit overflow"))?;
         debit.payment_minimum = debit
             .payment_minimum
             .checked_add(minimum - debit.current_minimum)

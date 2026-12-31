@@ -77,6 +77,25 @@ fn renewal_node(chain: &Chain) -> Result<crate::node::Node> {
     )?;
     Ok(node)
 }
+
+// Adjust the inner length as well. A malformed proof must be rejected
+// by the statement reader before the node attempts verification.
+fn check_renewal_size(tx: &Transaction, expected: usize) -> Result<()> {
+    assert_eq!(tx.bytes().len(), expected);
+    let proof = tx.core.proof.funding.as_bytes();
+    for length in [proof.len() - 1, proof.len() + 1] {
+        let mut bytes = proof.to_vec();
+        bytes.resize(length, 0);
+        let mut invalid = tx.clone();
+        invalid.core.proof.funding = FundingProof::from_bytes(&bytes)?;
+        assert_eq!(
+            Transaction::from_bytes(&invalid.bytes()).err(),
+            Some(Error("wrong plain payment size"))
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn solo_renewal_of_a_private_receipt_can_confirm_at_the_last_height() -> Result<()> {
     let (mut chain, ring, mut people) = parents(RETAIN, true)?;
@@ -108,6 +127,7 @@ fn solo_renewal_of_a_private_receipt_can_confirm_at_the_last_height() -> Result<
     let proof = tx.core.proof.funding.as_bytes();
     let truncated = FundingProof::from_bytes(&proof[..proof.len() - 1])?;
     assert!(compact::verify(&chain, &tx, &truncated).is_err());
+    check_renewal_size(&tx, 15_306)?;
     chain.height = next_height(chain.height);
     assert!(tx.verify(&chain).is_err());
     Ok(())
@@ -278,6 +298,7 @@ fn private_renewal_all_sixteen_positions_share_the_same_public_budget() -> Resul
         assert_eq!(tx.policy.bytes(), [10]);
         assert_eq!(tx.possible_sources(0), ring);
         assert_eq!(tx.private_reserve(view)?, 200);
+        check_renewal_size(&tx, 10_414)?;
         let now = view.next_height() * 120;
         node.submit(tx, 0)?;
         node.tick(600_000);
@@ -304,6 +325,117 @@ fn private_renewal_all_sixteen_positions_share_the_same_public_budget() -> Resul
     }
     assert_eq!(receipts, (98..=113).collect());
     Ok(())
+}
+
+// A sparse previous period and one other renewal leave 150 atoms
+// of mature backing. At the first height the newest rewards are
+// still locked. At the last height all old rewards have matured.
+fn constrained_parent(
+    parent: &Chain,
+    earlier: OutputId,
+    large: OutputId,
+    closing: bool,
+) -> Result<(Ledger, u64)> {
+    use crate::protocol::REWARD_AGE;
+
+    let imported = 40_000;
+    let locked = if closing { 0 } else { REWARD_AGE - 1 };
+    let mature = (RETAIN - locked) * subsidy(MAX_HEIGHT) + imported;
+    let witnesses = parent.outputs.iter().map(|(&id, out)| {
+        let limit = match id {
+            x if x == earlier => mature - 150,
+            x if x == large => 200,
+            _ => 120,
+        };
+        (id, (out.record(), limit))
+    });
+    let mut view =
+        Ledger::test_parent_at_cut(parent.strand(), MAX_HEIGHT, imported, witnesses.collect())?;
+    if closing {
+        view.test_before_renewal_cut()?;
+    }
+    let offset = if closing { RETAIN } else { 1 };
+    assert_eq!(view.next_height(), LOOP_START + offset);
+    let ages = view.next_spend_ages();
+    assert!(view.renewals_fit(mature, ages, 0));
+    assert!(!view.renewals_fit(mature + 1, ages, 0));
+    Ok((view, mature))
+}
+
+// The same 100-atom source can fit or miss the last 150 atoms of
+// room in a block. Only one passive decoy changes between the rings.
+fn check_renewal_room(closing: bool) -> Result<()> {
+    let (mut parent, ring, mut people) = parents(MAX_HEIGHT - RETAIN, false)?;
+    let strand = parent.strand();
+    let owner = Account::generate(&mut OsRng);
+    let receiver = Account::generate(&mut OsRng);
+    let extra = |offset| OutputId {
+        height: ring[RING_SIZE - 1].height + offset,
+        index: FIRST_PAYMENT_INDEX,
+    };
+    let large = extra(1);
+    let earlier = extra(2);
+    for (id, address) in [
+        (ring[0], owner.address()),
+        (large, Account::generate(&mut OsRng).address()),
+        (earlier, Account::generate(&mut OsRng).address()),
+    ] {
+        let (output, _) = Payment::ordinary(address, 100).seal(
+            strand,
+            DecimalScale::at_height(id.height),
+            &mut OsRng,
+        )?;
+        parent.outputs.insert(id, output);
+    }
+
+    let (view, mature) = constrained_parent(&parent, earlier, large, closing)?;
+    let sign = |spend, last| -> Result<Transaction> {
+        let mut ids = ring;
+        ids[RING_SIZE - 1] = last;
+        let tx = renew_solo(
+            &view,
+            spend,
+            ids,
+            receiver.address(),
+            RENEWAL_FEE,
+            WorkLevel::default(),
+            &mut OsRng,
+        )?;
+        let tx = Transaction::from_bytes(&tx.bytes())?;
+        view.validate_transaction(&tx)?;
+        Ok(tx)
+    };
+    let first = sign(people.remove(1), earlier)?;
+    let source = || parent.spend(&owner, ring[0], Action::Ordinary, Role::Ordinary);
+    let too_large = sign(source(), large)?;
+    let fits = sign(source(), ring[RING_SIZE - 1])?;
+    assert!(too_large.images().eq(fits.images()));
+    assert_eq!(first.private_reserve(&view)?, mature - 150);
+    assert_eq!(too_large.private_reserve(&view)?, 200);
+    assert_eq!(fits.private_reserve(&view)?, 120);
+    for tx in [&too_large, &fits] {
+        let receipt = tx.outputs()[0]
+            .open(&receiver, strand, Role::Ordinary)
+            .unwrap();
+        assert_eq!(receipt.amount, 98);
+        assert_eq!(tx.bytes().len(), 10_414);
+    }
+    assert_eq!(
+        view.check_payment_trail([&first, &too_large]),
+        Err(Error("insufficient private renewal room"))
+    );
+    view.check_payment_trail([&first, &fits])?;
+    let mut packing = Packing::for_ticket(&view, 0, false);
+    assert!(packing.push_public(&first, first.bytes().len()));
+    assert!(!packing.push_public(&too_large, too_large.bytes().len()));
+    assert!(packing.push_public(&fits, fits.bytes().len()));
+    Ok(())
+}
+
+#[test]
+fn private_renewal_one_large_decoy_can_exhaust_remaining_room() -> Result<()> {
+    check_renewal_room(false)?;
+    check_renewal_room(true)
 }
 
 #[test]

@@ -11,16 +11,21 @@ const _: () = assert!(MAX_HEIGHT <= 16 * RETAIN && MAX_HEIGHT.is_multiple_of(RET
 
 impl Core {
     fn check_plain_size(&self, policy: &RingPolicy, used: usize) -> Result<()> {
-        if !matches!(policy, RingPolicy::Payment)
-            || self.inputs.iter().any(|i| i.action.lock().is_some())
+        if self.inputs.iter().any(|i| i.action.lock().is_some())
             || self
                 .outputs
                 .iter()
                 .any(|o| o.invoice.is_some() || o.terms().is_some())
         {
-            return Ok(());
+            return require(
+                matches!(policy, RingPolicy::Payment),
+                "invalid renewal fields",
+            );
         }
+        // A solo has the ordinary 1-to-1 layout unless a prior reduction
+        // requires a conversion and a proof of the rounding remainder.
         let statement = match (self.inputs.len(), self.outputs.len()) {
+            (1, 1) if self.inputs[0].conversion.is_some() => 14_316,
             (1, 1) => 9_424,
             (1, 2) => 13_668,
             (2, 1) => 12_497,

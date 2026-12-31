@@ -123,8 +123,9 @@ field. Local in-memory accounting and indexes take additional space.
    reference or `R ≤ fee`. The amount equations imply
    `fee + 1 ≤ actual gross ≤ R`. The marker proves no such fact on its
    own. A known wallet receipt fixes a more precise demand locally.
-3. For each master, sum the reservations into `D`. The miner and validator both derive this sum. The previous
-   unallocated budget must cover it and any remaining maturity holds.
+3. The miner and validator independently sum each master’s reservations
+   into `D`. The previous unallocated budget must cover that amount and
+   any remaining maturity holds.
    The [master pool](../../src/pool/expiry.rs) deducts `D` from the old
    budget and credits it to the current budget. The new current budget is
    `carry + D + subsidy + prover reward`. Miner payout remains
@@ -141,17 +142,114 @@ field. Local in-memory accounting and indexes take additional space.
    the actual amount it received. The compact record keeps the fee and
    the same one-byte policy tag as the signed payment. A node derives
    the minimum renewal debit, `fee + 1`, and recomputes the upper limit
-   from authenticated sources. Use `Transaction::is_renewal()` to distinguish renewals
-   from ordinary payments and `apply_master` to replay signed backing
-   transfers with their reservation flag.
+   from authenticated sources. Replacing the eight-byte subtotal with
+   the tag saves seven bytes per pruned payment. Use
+   `Transaction::is_renewal()` to distinguish renewals from ordinary
+   payments and `apply_master` to replay signed backing transfers.
+   The signed flag must agree with the previous-period deduction.
 
-For example, the signed two-renewal test uses a synthetic parent with a
+The [interactive example](amounts.html) shows the closing master
+after many renewals. Its two cases fix the largest source limit
+at 200 or [16,499](amounts.html#miner) for every ring. Real choices
+of decoys can change that limit.
+
+The signed two-renewal test uses a synthetic parent with a
 200-atom upper limit for every eligible position. Two independent owners
 spend 100 and 101 atoms with fees of 2 and 5. The public reservation is
 400, the public minimum is 9 and the recipient decrypts a total of 194.
 No one receives the unused 199 atoms of budget. They can still back old
 receipts, and the conservative rule can deny later renewals that would
 fit if their exact values were disclosed.
+
+### How often could a ring exceed the remaining room?
+
+The [signed test](../../src/transaction/renewal.rs)
+`private_renewal_one_large_decoy_can_exhaust_remaining_room` tries the
+first and last master of a 16-month window. In each synthetic case a
+second owner’s renewal uses all but 150 atoms of the available backing.
+The test changes just one decoy in the original owner's ring. It checks
+the payments separately, the combined ledger and the block builder.
+
+| Same 100-atom source | New private amount | Valid alone | Fits alongside the other renewal |
+|---|---:|---|---|
+| Largest limit 200 | 98 | Yes | No |
+| Largest limit 120 | 98 | Yes | Yes |
+
+Both alternatives cost two atoms and use 10,414 bytes. The two test
+parents account for different maturity holds. The test deliberately
+puts the block near the limit at both heights. It does not estimate
+how frequently a strand reaches that state.
+
+Fix one strand and one candidate block. Assume the owner's converted
+limit fits and at least 15 other mature outputs of the same kind are
+available. The [wallet](../../src/select.rs) draws 15 distinct decoys
+uniformly from those candidates. The [node](../../src/transaction/expiry.rs)
+uses the largest limit. If `k` out of `n` candidates exceed the remaining
+room, the chance that this draw exceeds it is
+
+```text
+1 − choose(n − k, 15) / choose(n, 15)
+```
+
+For 1,000 candidates, 0, 10 or 50 oversized limits give a rejection
+chance of 0%, 14.1% or 53.9% respectively. If the owner's limit already
+exceeds the room, every ring fails this check until conditions change.
+These are conditional probabilities for a single draw. They say
+nothing about how often these conditions arise. They exclude other
+validation checks, changing block contents and confirmation delays.
+
+## Does a master need both numbers?
+
+The current validator checks both the deduction and the new balance.
+For an already checked master either one can be reconstructed when the
+incoming balance and issuance are known. With no burns, the numerical
+information available to an observer is
+
+```text
+reserved in this master = new balance − incoming current balance − issuance
+reserved in this period = max(0, closing balance − issuance over this period)
+```
+
+Issuance includes the scheduled subsidy and any checkpoint payment.
+Fees circulate within existing backing. The second formula also works
+when the closing balance was reduced because a period with renewals
+cannot undergo a reduction. Dropping only the explicit deduction would
+leave this information visible. Reconstructing the number does not
+validate the underlying payments. A full node checks the source limits
+and available old backing as well.
+
+The [Lean proofs](V15.lean) separate these jobs. `deduction_recovery`
+and `closing_recovery` use the public arithmetic. `checked_gap` relates
+the public total to the exact ledger under the checked payment equations.
+`upper_bound_alone` examines a weaker test that checks only whether one
+credit plus its fee fits within the public limit. At a limit of 200,
+both 98 and 99 fit with a fee of 2. For a real input of 100 only 98
+balances. This is why a private renewal still carries a funding proof.
+The 99-atom alternative only illustrates the weaker inequality. The
+example constructs no transaction for it.
+
+## When the longer form is needed
+
+The conversion field on a new renewal depends on the **previous**
+closing period. A period containing even one private renewal cannot
+end in a reduction. Its last master must respect the retained limit
+even if the renewal happened many months earlier. The next period’s
+renewals therefore use the 10,414-byte form.
+
+[V15.lean](V15.lean) specializes the paid numerical model to consecutive
+checked masters with zero burns. In a period starting with zero current
+backing, a positive closing reduction requires zero renewal transfers
+and total new issuance above the retained limit. The proof also gives
+a bound of `max(0, reserve − opening previous balance)` on that reduction.
+A previous balance covering the reserve makes it zero.
+
+For a complete tail period the scheduled miner subsidies amount to
+2,073,600,000 atoms. With the paid network’s limit of 182,374,487,137
+atoms, exceeding it requires at least 180,300,887,138 prover atoms.
+One paid master can grant at most 19,353,600 prover atoms. This implies
+at least 9,317 paying masters. These are necessary arithmetic conditions.
+They do not establish that the required checkpoint coverage can occur.
+The 15,306-byte tests start with a synthetic reduced parent.
 
 ## What remains observable
 
@@ -178,7 +276,10 @@ separate examples and refinements that the node does not implement.
 Run the focused [test script](node.sh) from this directory. It uses
 the local offline Rust cache, checks the wallet command, signed
 renewals and ticket handling, and verifies all four ordinary payment
-shapes in a fresh process.
+shapes in a fresh process. The [integer tests](../../src/ledger/trail/support.rs)
+compare the two-input sums with direct enumeration for all 225 pairs
+of nonempty subsets of four known sources. This small example tests
+distinctness and overlap. It gives no general anonymity guarantee.
 
 ```sh
 ./node.sh

@@ -13,6 +13,7 @@ import Exposure.Limits
 import Exposure.Extrema
 import Recovery
 import Recurring
+import V15
 
 /-! Public entry points for the verification suite. -/
 namespace Renewal

@@ -550,8 +550,6 @@ impl Ledger {
         });
 
         if self.height.is_multiple_of(RETAIN) {
-            // All registered sources now expire. The sealed suffix starts
-            // with an empty registry, even when height labels wrap.
             // Every cutoff also seals the parent for the next cutoff.
             // Finish the old replay and discard expired state first.
             if self.height >= HISTORY_LIMIT {

@@ -25,8 +25,13 @@ current  = r + m
 
 Each master debits the entire current carry and the sum of the new
 reservations. It credits the sum plus issuance. The signed [master pool](../pool/mod.rs)
-stores a reservation flag in the high bit of the created field. Its
-layout word contains only the numeric format bit and a deduction count
+stores a reservation flag in the high bit of the created field. The
+flag must be set exactly when a deduction names the previous period.
+The signed renewal count, the full payments and the pruned trail must
+agree with it. Replaying a signed pool independently checks the flag
+against the deduction even when the body is unavailable.
+
+The layout word contains only the numeric format bit and a deduction count
 of zero, one or two. The miner receives the scheduled subsidy plus the
 exact validated fees. Neither budget may become negative.
 
