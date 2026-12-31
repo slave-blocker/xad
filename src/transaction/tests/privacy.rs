@@ -493,3 +493,51 @@ fn credit_range_is_checked_before_proving() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn debit_serial_and_amount_must_agree_before_trail_work() -> Result<()> {
+    let owner = Account::generate(&mut OsRng);
+    let chain = Chain::new(61, 0, &owner);
+    let spends: Vec<_> = chain
+        .outputs
+        .keys()
+        .take(3)
+        .map(|&id| chain.spend(&owner, id, Action::Ordinary, Role::Ordinary))
+        .collect();
+    for count in 1..=2 {
+        let tx = chain.pay(
+            &spends[..count],
+            vec![Payment::ordinary(owner.address(), count as u64 * 1000 - 1)],
+        );
+        // Check the monetary verifier directly, independently of CLSAG,
+        // sender work, the range proof and any graph analysis.
+        let proof = &tx.core.proofs[0].funding;
+        compact::verify(&chain, &tx, proof)?;
+        let mut wrong = tx.clone();
+        wrong.core.fee += 1;
+        assert!(compact::verify(&chain, &wrong, proof).is_err());
+        let mut other = tx.clone();
+        other.core.inputs[0].serial = Some(Serial::new(spends[2].opening.debit)?);
+        assert!(compact::verify(&chain, &other, proof).is_err());
+
+        let mut pending = Effects::default();
+        assert!(
+            pending
+                .include(&wrong, &chain, || panic!("invalid proof reached trail"))
+                .is_err()
+        );
+        assert!(pending.images.is_empty());
+        assert_eq!(
+            pending.include(&tx, &chain, || Err(Error("failed trail"))),
+            Err(Error("failed trail"))
+        );
+        assert!(pending.images.is_empty() && pending.keys.is_empty());
+        // Only the marker conflicts. A later invalid proof must not mask it.
+        pending.images.insert(tx.serials().next().unwrap().marker());
+        assert_eq!(
+            pending.include(&wrong, &chain, || panic!("duplicate reached trail")),
+            Err(Error("duplicate key image"))
+        );
+    }
+    Ok(())
+}

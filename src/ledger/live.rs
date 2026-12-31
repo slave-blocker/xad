@@ -237,6 +237,7 @@ impl Window {
             }
         }
         require(carry == self.live.current, "incorrect live carry")?;
+        require(pool.burned() <= pool.fees(), "unfunded registration burn")?;
         check_renewals(
             height,
             boundary,

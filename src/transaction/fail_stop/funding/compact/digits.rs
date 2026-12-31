@@ -292,6 +292,24 @@ impl KeyRow {
 }
 
 impl Schedule {
+    // The projected digits must cover exactly [0, max]. Check this in
+    // integers for every schedule, including cut-dependent remainders.
+    fn places(&self, max: u64) -> Result<Places> {
+        let places = (self.plan)(max)?;
+        let mut covered = 1u128;
+        for &(slot, weight) in &places {
+            let weight = u128::from(weight);
+            require(
+                slot < self.rows && (1..=covered).contains(&weight),
+                "invalid digit weight",
+            )?;
+            let radix = (self.alphabet)(slot).sides.len() as u128;
+            covered += (radix - 1) * weight;
+        }
+        require(covered == u128::from(max) + 1, "wrong credit interval")?;
+        Ok(places)
+    }
+
     fn includes(&self, i: usize) -> bool {
         if self.symmetric {
             // Odd elementary coefficients vanish. Keep power 3 so
@@ -329,7 +347,7 @@ impl Schedule {
 // Use the exact same public digit plan for framing, proving and verifying.
 pub(super) fn layout(out: &mut packed::Layout, columns: usize, max: u64) -> Result<()> {
     let spec = schedule(columns)?;
-    let places = (spec.plan)(max)?;
+    let places = spec.places(max)?;
     out.g2(2);
     out.g1((1..=spec.degree).filter(|&i| spec.includes(i)).count());
     for _ in 0..columns {
@@ -439,7 +457,7 @@ impl Keys {
             "invalid split amounts",
         )?;
         let spec = self.spec;
-        let places = (spec.plan)(max)?;
+        let places = spec.places(max)?;
         let t = Zeroizing::new(powers(nonzero(rng), spec.degree));
         let multiplier = G2::generator() * t[1];
         multiplier.encode(out);
@@ -476,7 +494,7 @@ impl Keys {
             "invalid split credits",
         )?;
         let spec = self.spec;
-        let places = (spec.plan)(max)?;
+        let places = spec.places(max)?;
         let g = G1::generator();
         let t = G2::decode(b)?;
         let e = G2::decode(b)?;
@@ -516,7 +534,7 @@ impl Keys {
     }
 }
 
-#[cfg(all(test, feature = "experimental-v15"))]
+#[cfg(test)]
 fn check_alphabet(raw: &[u64], table: &Alphabet, symmetric: bool) {
     let k = raw.len().div_ceil(2);
     let minimum = raw[..k].iter().sum::<u64>();

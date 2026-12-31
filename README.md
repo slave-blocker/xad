@@ -46,13 +46,28 @@ off. These commands inspect the chain and preview fees without spending funds.
 status
 relay 2 16039
 relay 2 20103
+supply all
 supply 2 live
 quit
 ```
 
 `status` shows strands 0 through 7. On an empty queue, the two relay
-quotes on strand 2 should be **one atom** and **two atoms**. The last query
-rebuilds that strand’s [public balance](GUIDE.md#checking-live-supply-after-a-cut).
+quotes on strand 2 should be **one atom** and **two atoms**. `supply all`
+replays the eight ledgers and totals their public backing. The last query
+rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut).
+
+## What keeps the supply in check?
+
+Each ordinary debit has a one-use serial. The payment proof ties it to a
+ring member and checks that the inputs cover the outputs and fee exactly.
+Each strand then tracks just two public balances, one for each live period.
+A renewal debits the older pool and credits the newer one.
+
+The eight strands together have a **147,573,952.5896 XAD** ceiling on live
+backing. Expiry and reductions make room for ongoing issuance. There is
+no lifetime issuance cap. A bad proposal is rejected. A node that finds
+a contradiction in its accepted accounts halts and alerts its peers.
+[Read the conservation argument and its limits](src/ledger/CONSERVATION.md).
 
 ## Transaction sizes
 

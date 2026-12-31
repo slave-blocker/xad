@@ -342,6 +342,24 @@ impl Effects {
     }
 
     pub fn merge(&mut self, next: Self) -> Result<()> {
+        self.merge_if(next, || Ok(()))
+    }
+
+    /// Reject repeated serials, images and locks before proofs or trail work.
+    /// No pending index changes until every check has succeeded.
+    pub(crate) fn include(
+        &mut self,
+        tx: &Transaction,
+        view: &impl View,
+        check_trail: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.merge_if(tx.effects(view)?, || {
+            tx.verify_proofs(view)?;
+            check_trail()
+        })
+    }
+
+    fn merge_if(&mut self, next: Self, check: impl FnOnce() -> Result<()>) -> Result<()> {
         require(self.images.is_disjoint(&next.images), "duplicate key image")?;
         require(
             self.locks.is_disjoint(&next.locks),
@@ -352,6 +370,7 @@ impl Effects {
             next.seats.keys().all(|id| !self.seats.contains_key(id)),
             "conflicting ferry seat",
         )?;
+        check()?;
         self.seats.extend(next.seats);
         self.images.extend(next.images);
         self.locks.extend(next.locks);
@@ -489,6 +508,11 @@ impl Transaction {
 
     pub(crate) fn verify(&self, view: &impl View) -> Result<Effects> {
         let effects = self.effects(view)?;
+        self.verify_proofs(view)?;
+        Ok(effects)
+    }
+
+    fn verify_proofs(&self, view: &impl View) -> Result<()> {
         match &self.projection {
             Projection::Batch(seal) => seal.verify(self, view)?,
             Projection::Member(_) => return Err(Error("incomplete renewal")),
@@ -500,7 +524,7 @@ impl Transaction {
                 self.verify_payment(view)?;
             }
         }
-        Ok(effects)
+        Ok(())
     }
 
     fn verify_payment(&self, view: &impl View) -> Result<()> {

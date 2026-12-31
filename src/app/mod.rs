@@ -105,6 +105,7 @@ pub const HELP: &str = "XAD isolated development console
   status                             Show all eight strands
   scale STRAND [NUMBER|after-cut]    Preview subsidy, scale slot and next cut
   supply STRAND                      Replay public pools and show issuance, remaining and losses
+  supply all                         Audit all eight strands and show total public backing
   supply STRAND live                 Rebuild live backing from retained masters alone
   trail STRAND                       Check distinct sources and shared funding on retained payments
   spend-pool STRAND                  Show spend ceilings and minimum timed holds
@@ -506,8 +507,15 @@ impl Console {
                 }
             }
             ["supply", s, "live"] => {
-                let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
-                let live = ledger.audit_live_supply()?;
+                let strand = strand(s)?;
+                let ledger = self.network.node(self.selected)?.ledger(strand);
+                let live = match ledger.audit_live_supply() {
+                    Ok(live) => live,
+                    Err(error) => {
+                        self.network.audit_supply(self.selected, strand)?;
+                        return Err(error);
+                    }
+                };
                 let xad = |n: u64| ledger.next_scale().format_xad(n.into());
                 println!(
                     "Height {}   retained subsidies {}   imported renewals {}   registration burns {}   reduction {}",
@@ -538,9 +546,24 @@ impl Console {
                     }
                 }
             }
+            ["supply", "all"] => {
+                let mut total = 0u128;
+                for strand in Strand::all() {
+                    let supply = self.network.audit_supply(self.selected, strand)?;
+                    total += u128::from(supply.remaining);
+                }
+                let units = DecimalScale::default();
+                let ceiling = u128::from(xad::amount::CAPACITY) * xad::protocol::STRANDS as u128;
+                println!(
+                    "Live public backing {}   capacity {}",
+                    units.format_xad(total),
+                    units.format_xad(ceiling)
+                );
+            }
             ["supply", s] => {
-                let ledger = self.network.node(self.selected)?.ledger(strand(s)?);
-                let supply = ledger.audit_supply()?;
+                let strand = strand(s)?;
+                let supply = self.network.audit_supply(self.selected, strand)?;
+                let ledger = self.network.node(self.selected)?.ledger(strand);
                 #[cfg(feature = "paid-checkpoints")]
                 println!(
                     "RandomX subsidies {} atoms   ZeroSync subsidies {} atoms",

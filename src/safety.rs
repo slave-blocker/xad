@@ -19,6 +19,11 @@ pub struct SafetyProof(Evidence);
 #[derive(Clone, Copy)]
 enum Evidence {
     Generator(Proof),
+    // A replay request. No amounts, balances or verdict come from a peer.
+    Accounting {
+        strand: Strand,
+        tip: Hash,
+    },
     Excluded {
         strand: Strand,
         source: OutputId,
@@ -31,6 +36,11 @@ enum Evidence {
 impl Encode for SafetyProof {
     fn encode(&self, out: &mut Vec<u8>) {
         match self.0 {
+            Evidence::Accounting { strand, tip } => {
+                3u8.encode(out);
+                strand.encode(out);
+                tip.encode(out);
+            }
             Evidence::Generator(proof) => {
                 0u8.encode(out);
                 proof.encode(out);
@@ -57,6 +67,10 @@ impl Decode for SafetyProof {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         Ok(Self(match u8::decode(input)? {
             0 => Evidence::Generator(Proof::decode(input)?),
+            3 => Evidence::Accounting {
+                strand: Strand::decode(input)?,
+                tip: input.array()?,
+            },
             2 => Evidence::Excluded {
                 strand: Strand::decode(input)?,
                 source: OutputId::decode(input)?,
@@ -77,8 +91,23 @@ fn message(strand: Strand, source: OutputId, master: Hash) -> Hash {
 }
 
 impl SafetyProof {
+    pub(crate) fn accounting(chain: &Ledger) -> Self {
+        Self(Evidence::Accounting {
+            strand: chain.strand(),
+            tip: chain.tip(),
+        })
+    }
+
     pub fn verify(&self, node: &Node) -> Result<()> {
         match self.0 {
+            Evidence::Accounting { strand, tip } => {
+                let chain = node.ledger(strand);
+                require(chain.tip() == tip, "different accounting tip")?;
+                require(
+                    chain.audit_supply().is_err(),
+                    "accepted accounting is consistent",
+                )
+            }
             Evidence::Generator(proof) => proof.verify_generator(),
             Evidence::Excluded {
                 strand,

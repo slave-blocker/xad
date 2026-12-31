@@ -1,5 +1,5 @@
 //! Per-strand accounting. Validate the entire change before mutating a
-//! pool. Only history cuts visit unaffected balances.
+//! pool. Only the previous period and current carry can hold value.
 use super::live::{locked_subsidies, maximum_reduction, opening_floor};
 use super::{Ledger, LiveSupply, Stored};
 use crate::amount::{CAPACITY, DecimalScale, RETAINED_LIMIT};
@@ -10,7 +10,6 @@ use crate::protocol::{
     subsidy,
 };
 use crate::{Error, Result, require};
-use std::collections::VecDeque;
 
 /// Issuance and registration burns cover the retained masters. Expiry
 /// and reduction cover only the most recent cut. All amounts are atoms.
@@ -136,7 +135,10 @@ pub struct PoolLedger {
     // True only while one retained period precedes the label rollover.
     // Sealed boundaries always contain a single contiguous period.
     wrapped: bool,
-    balances: VecDeque<u64>,
+    // Every ordinary master consumes the entire current carry. At a seal
+    // the surviving balance becomes the next period's previous pool.
+    previous: u64,
+    current: u64,
     supply: Supply,
     // Proof issuance in the latest completed period, dropped at the next cut.
     opening_prover: u64,
@@ -241,8 +243,29 @@ impl Ledger {
         self.pools.supply()
     }
 
-    pub fn check_supply(&self) -> Result<Supply> {
+    /// Constant-time check of accepted state. Never inspect a candidate here.
+    pub(crate) fn check_pool_tip(&self) -> Result<()> {
         self.pools.check_at(self.height)?;
+        if let Some(master) = self.masters().next_back() {
+            let pool = master.pool();
+            pool.check_balance(self.height, pool.fees())?;
+            let closing = if self.height.is_multiple_of(RETAIN) {
+                self.pools.previous.checked_add(self.supply().reduced)
+            } else {
+                Some(self.pools.current)
+            };
+            require(
+                master.height() == self.height
+                    && closing == Some(pool.created())
+                    && subsidy(self.height).checked_add(pool.miner_fees()) == Some(master.reward()),
+                "accepted master disagrees with public balances",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn check_supply(&self) -> Result<Supply> {
+        self.check_pool_tip()?;
         self.audit_live_supply()?;
         Ok(self.supply())
     }
@@ -251,7 +274,6 @@ impl Ledger {
     /// No proof, key, work digest or signature is consulted. A cut limits
     /// this audit to the supplied boundary and the history following it.
     pub fn audit_supply(&self) -> Result<Supply> {
-        let supply = self.check_supply()?;
         let mut replay = match &self.retained {
             Some(boundary) => {
                 boundary.pools.check_at(boundary.height)?;
@@ -263,7 +285,7 @@ impl Ledger {
             replay.apply(&entry.block)?;
         }
         require(replay == self.pools, "public pool replay mismatch")?;
-        Ok(supply)
+        self.check_supply()
     }
 
     pub fn master_fees(&self, height: u64) -> Result<u64> {
@@ -286,28 +308,18 @@ impl Ledger {
 
 impl PoolLedger {
     pub(super) fn check_live(&self, height: u64, live: LiveSupply) -> Result<()> {
-        let first = first_retained(height);
-        let previous = previous_period(height + 1);
         require(
             self.tip == height
-                && self.balances.len() as u64 == height + 1 - first
                 && self.supply.reduced == live.reduction
                 && self.supply.issued == live.subsidies
                 && self.supply.burned == live.burned
                 && self.supply.remaining == live.remaining(),
             "retained supply mismatch",
         )?;
-        for (h, &amount) in (first..=height).zip(&self.balances) {
-            let expected = if h == previous {
-                live.previous
-            } else if h == height {
-                live.current
-            } else {
-                0
-            };
-            require(amount == expected, "retained pool mismatch")?;
-        }
-        Ok(())
+        require(
+            self.previous == live.previous && self.current == live.current,
+            "retained pool mismatch",
+        )
     }
 
     pub fn supply(&self) -> Supply {
@@ -330,18 +342,20 @@ impl PoolLedger {
         } else {
             height
         };
-        let index = height.checked_sub(first_retained(self.tip))? as usize;
-        self.balances.get(index).copied()
+        if !(first_retained(self.tip)..=self.tip).contains(&height) {
+            return None;
+        }
+        Some(if height == previous_period(self.tip + 1) {
+            self.previous
+        } else if height == self.tip {
+            self.current
+        } else {
+            0
+        })
     }
 
     pub(super) fn scale(&self, height: u64) -> DecimalScale {
         DecimalScale::at_height(height).with_shortfall(self.supply.reduced)
-    }
-
-    fn sum(&self) -> Result<u64> {
-        self.balances.iter().try_fold(0u64, |sum, &amount| {
-            sum.checked_add(amount).ok_or(Error("pool sum overflow"))
-        })
     }
 
     fn check_at(&self, height: u64) -> Result<()> {
@@ -349,12 +363,12 @@ impl PoolLedger {
             self.tip == height && height <= MAX_HEIGHT,
             "incorrect pool height",
         )?;
-        let retained = height + 1 - first_retained(height);
         require(
-            self.balances.len() as u64 == retained,
-            "incorrect pool count",
+            self.previous.checked_add(self.current) == Some(self.supply.remaining)
+                && (height >= RETAIN || self.previous == 0)
+                && (!height.is_multiple_of(RETAIN) || self.current == 0),
+            "pool total mismatch",
         )?;
-        require(self.sum()? == self.supply.remaining, "pool total mismatch")?;
         self.supply
             .check(height, self.wrapped, self.opening_prover, self.burns)
     }
@@ -461,69 +475,100 @@ impl PoolLedger {
         )?;
         require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
         require(ages.valid(), "invalid maturity transition")?;
-        let first = first_retained(height - 1);
         require(
-            next_height(self.tip) == height
-                && self.supply.issued == retained_issuance(self.tip) + self.supply.prover_issued
-                && self.balances.len() as u64 == height - first,
+            next_height(self.tip) == height,
             "nonconsecutive pool height",
         )?;
-        let discard = (first_retained(height) - first) as usize;
-        let mut supply = self.supply;
-        let mut changes = Vec::new();
-        let mut previous = 0;
-        let mut moved = 0;
+        let moved = self.withdrawals(height, deductions, ages.reward)?;
+        let withdrawn = self
+            .current
+            .checked_add(moved)
+            .ok_or(Error("pool overflow"))?;
+        require(
+            burned <= self.current && burned <= fees && fees <= withdrawn,
+            "unfunded fees",
+        )?;
+        let issued = subsidy(height) + prover;
+        require(
+            (withdrawn - burned).checked_add(issued) == Some(credit),
+            "incorrect master pool balance",
+        )?;
+
+        // Stage the entire transition, including expiry. No failing branch
+        // changes the accepted balances, maturity holds or counters.
+        let mut next = self.clone();
+        next.immature =
+            self.immature
+                .advance_paid(height, credit, moved, fees - burned, ages, prover)?;
+        next.tip = height;
+        next.wrapped |= self.tip == MAX_HEIGHT;
+        next.previous -= moved;
+        next.current = credit;
+        next.advance_totals(burned, prover)?;
+        let mut losses = 0;
+        if height.is_multiple_of(RETAIN) {
+            losses = next.close_period()?;
+        }
+        next.supply.remaining = next
+            .previous
+            .checked_add(next.current)
+            .ok_or(Error("supply overflow"))?;
+        // Cross-check the stock change independently of the source labels,
+        // carry and period counter resets. All operands are u64 atoms.
+        require(
+            u128::from(self.supply.remaining) + u128::from(issued)
+                == u128::from(next.supply.remaining) + u128::from(burned) + u128::from(losses),
+            "monetary conservation failure",
+        )?;
+        next.check_at(height)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn withdrawals(
+        &self,
+        height: u64,
+        deductions: impl IntoIterator<Item = (u64, u64)>,
+        reward_age: u64,
+    ) -> Result<u64> {
         let boundary = previous_period(height);
+        let (mut last, mut moved, mut carry) = (0, 0, 0);
         for (source, amount) in deductions {
-            require((first..height).contains(&source), "unknown source pool")?;
-            require(source > previous && amount > 0, "invalid pool deduction")?;
-            previous = source;
-            let index = (source - first) as usize;
-            let next = self.balances[index]
-                .checked_sub(amount)
-                .ok_or(Error("overdrawn source pool"))?;
+            require(source > last && amount > 0, "invalid pool deduction")?;
+            last = source;
             if source == boundary {
-                // Replay may no longer have the old payment frames. Even
-                // then the old pool must still cover its locked subsidies.
+                let left = self
+                    .previous
+                    .checked_sub(amount)
+                    .ok_or(Error("overdrawn source pool"))?;
                 require(
-                    next >= locked_subsidies(boundary, height, self.supply.reduced, ages.reward),
+                    left >= locked_subsidies(boundary, height, self.supply.reduced, reward_age),
                     "renewal consumes immature rewards",
                 )?;
                 moved = amount;
             } else {
-                require(source == height - 1, "wrong expiry source")?;
-                require(next == 0, "partial period carry")?;
+                require(
+                    source == height - 1 && source > boundary,
+                    "wrong expiry source",
+                )?;
+                carry = amount;
             }
-            changes.push((index, next));
-            supply.remaining = supply
-                .remaining
-                .checked_sub(amount)
-                .ok_or(Error("excess deductions"))?;
         }
-        // Within a period the tip always holds at least its subsidy.
-        // On the first height of a period the tip is the old pool instead.
-        if height - 1 > boundary {
-            require(previous == height - 1, "missing period carry")?;
-        }
-        let withdrawn = self.supply.remaining - supply.remaining;
-        require(
-            burned <= fees && fees <= withdrawn && burned <= withdrawn - moved,
-            "unfunded fees",
-        )?;
-        require(
-            (withdrawn - burned).checked_add(subsidy(height) + prover) == Some(credit),
-            "incorrect master pool balance",
-        )?;
-        let immature =
-            self.immature
-                .advance_paid(height, credit, moved, fees - burned, ages, prover)?;
-        supply.remaining = supply
-            .remaining
-            .checked_add(credit)
-            .ok_or(Error("supply overflow"))?;
-        supply.prover_issued += prover;
-        supply.burned += burned;
-        if discard != 0 {
+        require(carry == self.current, "incorrect period carry")?;
+        Ok(moved)
+    }
+
+    fn advance_totals(&mut self, burned: u64, prover: u64) -> Result<()> {
+        let supply = &mut self.supply;
+        supply.prover_issued = supply
+            .prover_issued
+            .checked_add(prover)
+            .ok_or(Error("prover overflow"))?;
+        supply.burned = supply
+            .burned
+            .checked_add(burned)
+            .ok_or(Error("burn overflow"))?;
+        if self.tip.is_multiple_of(RETAIN) {
             supply.burned = supply
                 .burned
                 .checked_sub(self.burns.opening)
@@ -532,84 +577,33 @@ impl PoolLedger {
                 .prover_issued
                 .checked_sub(self.opening_prover)
                 .ok_or(Error("checkpoint issuance underflow"))?;
+            self.opening_prover = supply.prover_issued;
         }
-        let opening_prover = if height.is_multiple_of(RETAIN) {
-            supply.prover_issued
-        } else {
-            self.opening_prover
-        };
-        supply.issued = retained_issuance(height) + supply.prover_issued;
-        if discard == 0 {
-            let wrapped = self.wrapped || self.tip == MAX_HEIGHT;
-            supply.check(height, wrapped, opening_prover, self.burns)?;
-            self.opening_prover = opening_prover;
-            for (index, balance) in changes {
-                self.balances[index] = balance;
-            }
-            self.balances.push_back(credit);
-            self.tip = height;
-            self.wrapped = wrapped;
-            self.supply = supply;
-            self.immature = immature;
-            return Ok(());
-        }
-
-        // Include final renewals and the new miner payment before expiry.
-        // Work on a private copy until the reserve and supply reconcile.
-        let mut next = self.clone();
-        for (index, balance) in changes {
-            next.balances[index] = balance;
-        }
-        next.balances.push_back(credit);
-        next.tip = height;
-        next.supply = supply;
-        next.burns = BurnHistory {
-            opening: supply.burned,
-            prior: self.burns.opening,
-        };
-        next.opening_prover = opening_prover;
-        next.immature = immature;
-        next.cut(height, discard)?;
-        *self = next;
+        supply.issued = retained_issuance(self.tip)
+            .checked_add(supply.prover_issued)
+            .ok_or(Error("issuance overflow"))?;
         Ok(())
     }
 
-    fn cut(&mut self, height: u64, discard: usize) -> Result<()> {
-        require(discard <= self.balances.len(), "missing expiring pools")?;
-        self.wrapped = false;
-        let before_expiry = self.supply.remaining;
-        for amount in self.balances.drain(..discard) {
-            self.supply.remaining = self
-                .supply
-                .remaining
-                .checked_sub(amount)
-                .ok_or(Error("excess expiry"))?;
+    fn close_period(&mut self) -> Result<u64> {
+        // At the first seal nothing expires. At subsequent seals the old
+        // pool expires after the last withdrawals, then the new one shrinks
+        // only if required to leave the next period's issuance reserve.
+        if self.tip > RETAIN {
+            self.burns = BurnHistory {
+                opening: self.supply.burned,
+                prior: self.burns.opening,
+            };
+            self.wrapped = false;
+            self.supply.expired = self.previous;
+            self.supply.reduced = self.current.saturating_sub(RETAINED_LIMIT);
         }
-        let before = self.supply.remaining;
-        self.supply.expired = before_expiry - before;
-        self.supply.reduced = before.saturating_sub(RETAINED_LIMIT);
-        if self.supply.reduced != 0 {
-            // Difference successive rounded prefix totals in height order.
-            // Their sum is exactly the target. Each pool still covers the
-            // sum of its individually rounded confidential outputs.
-            let ratio = self.scale(next_height(height)).ratio();
-            let mut prefix = 0u64;
-            let mut kept = 0;
-            for balance in &mut self.balances {
-                prefix = prefix
-                    .checked_add(*balance)
-                    .ok_or(Error("cutoff pool overflow"))?;
-                let next = ratio.divide(prefix).0;
-                *balance = next - kept;
-                kept = next;
-            }
-            require(
-                prefix == before && kept == RETAINED_LIMIT,
-                "incorrect cutoff total",
-            )?;
-            self.supply.remaining = kept;
-        }
-        self.check_at(height)
+        self.previous = self.current - self.supply.reduced;
+        self.current = 0;
+        self.supply
+            .expired
+            .checked_add(self.supply.reduced)
+            .ok_or(Error("cutoff losses overflow"))
     }
 
     // The pinned boundary authenticates the ratio for historical spends.
@@ -620,9 +614,12 @@ impl PoolLedger {
         self.burns.prior.encode(out);
         #[cfg(feature = "paid-checkpoints")]
         self.opening_prover.encode(out);
-        for balance in &self.balances {
-            balance.encode(out);
+        // Preserve the existing sealed bytes and hashes. All older slots
+        // were emptied by the mandatory full carry.
+        for _ in first_retained(self.tip)..self.tip {
+            0u64.encode(out);
         }
+        self.previous.encode(out);
     }
 
     // Keep sparse test histories on the same boundary format as real cuts.
@@ -634,7 +631,9 @@ impl PoolLedger {
         reduced: u64,
         prover: u64,
     ) -> Result<Self> {
-        let mut state = Self {
+        let state = Self {
+            tip: height,
+            previous: remaining,
             supply: Supply {
                 expired,
                 reduced,
@@ -643,8 +642,6 @@ impl PoolLedger {
             opening_prover: prover,
             ..Self::default()
         };
-        state.balances.resize(RETAIN as usize - 1, 0);
-        state.balances.push_back(remaining);
         let mut bytes = Vec::new();
         state.encode(&mut bytes);
         Self::read(height, &mut Reader::new(&bytes))
@@ -668,7 +665,8 @@ impl PoolLedger {
             },
             opening_prover: 0,
             burns: BurnHistory::default(),
-            balances: VecDeque::new(),
+            previous: 0,
+            current: 0,
             immature: Immature::default(),
         };
         result.burns = BurnHistory {
@@ -683,15 +681,12 @@ impl PoolLedger {
             result.supply.prover_issued = prover;
             result.supply.issued += prover;
         }
-        for _ in first_retained(height)..=height {
-            result.balances.push_back(u64::decode(input)?);
+        for _ in first_retained(height)..height {
+            require(u64::decode(input)? == 0, "incorrect boundary carry")?;
         }
-        result.supply.remaining = result.sum()?;
+        result.previous = u64::decode(input)?;
+        result.supply.remaining = result.previous;
         result.check_at(height)?;
-        require(
-            result.balances.back() == Some(&result.supply.remaining),
-            "incorrect boundary carry",
-        )?;
         Ok(result)
     }
 }
@@ -786,3 +781,6 @@ fn paid_claims_leave_the_full_mining_schedule_available() -> Result<()> {
     assert_eq!(pools.supply().prover_issued, 0);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

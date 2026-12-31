@@ -242,11 +242,9 @@ impl Pool {
             )?;
             victims.clear();
         }
-        let effects = tx.verify(chain)?;
-        chain.check_payment_trail([tx.as_ref()])?;
-        // Merge checks conflicts against every pending payment, including
-        // candidates for eviction, before touching any index.
-        self.effects.merge(effects)?;
+        // Include candidates for eviction in the conflict check.
+        self.effects
+            .include(&tx, chain, || chain.check_payment_trail([tx.as_ref()]))?;
         let evicted = self.evict(victims);
         self.charge(
             id,

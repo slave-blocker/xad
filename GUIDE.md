@@ -582,6 +582,12 @@ open wallet. Proving is manual. [Checkpoint rules and payouts](zerosync/PAID.md)
 
 ### Checking live supply after a cut
 
+Run `supply all` for the total live backing across the eight local tips
+and its **147,573,952.5896 XAD** ceiling. Run `supply 2` for strand 2's
+retained issuance, burns, remaining atoms and latest cutoff losses.
+Both commands replay the public master amounts from genesis or the
+retained boundary and compare the result with the node's accounts.
+
 Run `supply 2 live` to rebuild strand 2's public balance from retained
 masters. Each strand tracks one pool for the previous period and one
 for the current period. A renewal transfers the gross amount between
@@ -600,7 +606,8 @@ for the next period's miner subsidies and 1,935.36 XAD for one maximum-span
 proof. If expiry frees too little room, a proportional reduction applies to
 surviving outputs, including renewed ones. Each output rounds down to
 whole atoms. The public balance includes immature funds and can include
-rounding residue. [Public pool arithmetic](src/ledger/LIVE_SUPPLY.md)
+rounding residue. [Public pool arithmetic](src/ledger/LIVE_SUPPLY.md) ·
+[From a debit serial to the supply ceiling](src/ledger/CONSERVATION.md)
 
 <details>
 <summary>💾 Local storage and pruning</summary>
@@ -687,6 +694,13 @@ an observer can compute the total after fees. A single output then
 reveals its value.
 
 ### Reporting a verified failure
+
+An invalid candidate is rejected before the ledger changes. If a node
+detects inconsistent accepted balances, it repeats the accounting audit
+and halts all eight strands on a confirmed mismatch. The 34-byte notice
+identifies the strand and tip. Each receiving peer checks its own records
+at that tip. A clean peer keeps running. The notice cannot establish which
+copy of a damaged local record was originally correct.
 
 Use `trail 2` to inspect the [funding trail](src/ledger/trail/mod.rs)
 or `scan-for-scammers alice 2` for Alice's local view. A clean scan

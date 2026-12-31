@@ -115,10 +115,23 @@ fn wallet_to_block() -> Result<()> {
         assert!(net.synchronize_all(0, 1, &mut engine, now)?);
         assert_eq!(net.node(0)?.tips(), net.node(1)?.tips());
         for peer in [0, 1] {
+            let supply = net.audit_supply(peer, strand)?;
+            assert_eq!(supply.remaining, 61 * INITIAL_SUBSIDY + bonus);
+            assert_eq!(supply.prover_issued, bonus);
+            // Prune just one peer. Both must keep the same spent serials.
+            if peer == 0 {
+                net.node_mut(peer)?.set_slave_window(strand, 0)?;
+                assert_eq!(net.audit_supply(peer, strand)?, supply);
+            }
             let node = net.node(peer)?;
+            assert!(node.halt_proof().is_none());
             assert!(node.public_transaction(strand, &id).is_none());
             let ledger = node.ledger(strand);
-            assert_eq!(ledger.audit_supply()?.prover_issued, bonus);
+            assert_eq!(tx.serials().count(), inputs);
+            assert!(
+                tx.serials()
+                    .all(|s| ledger.spend_height(&s.marker()) == Some(61))
+            );
             assert!(
                 tx.images()
                     .all(|image| ledger.spend_height(&image) == Some(61))

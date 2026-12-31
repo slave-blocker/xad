@@ -95,7 +95,7 @@ impl Network {
                 ancestors: [0; STRANDS],
                 heights: next.heights(),
             };
-            self.node_mut(local)?.install(fork, next);
+            self.node_mut(local)?.install(fork, next)?;
             self.record_delivery(local, peer, *proof.chainwork());
             let _ = self.fetch_zerosync(local, peer);
             return Ok(Some(peer));

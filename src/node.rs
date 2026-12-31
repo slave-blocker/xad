@@ -66,6 +66,7 @@ pub struct Node {
     router: Router,
     signer: Signer,
     halt: Option<crate::SafetyProof>,
+    announce_halt: bool,
     funding_mode: FundingMode,
     funding: [FundingCache; STRANDS],
     #[cfg(feature = "zerosync")]
@@ -94,6 +95,7 @@ impl Node {
             router: Router::default(),
             signer: Signer::new(),
             halt: None,
+            announce_halt: false,
             funding_mode: FundingMode::Off,
             funding: Default::default(),
             #[cfg(feature = "zerosync")]
@@ -129,6 +131,28 @@ impl Node {
 
     pub(crate) fn ensure_running(&self) -> Result<()> {
         require(self.halt.is_none(), "node halted by verified safety proof")
+    }
+
+    // Test only committed balances. A rejected candidate can never trigger
+    // a halt. On a mismatch repeat the audit through the peer verifier.
+    pub(crate) fn guard_supply(&mut self) -> Result<()> {
+        self.ensure_running()?;
+        for strand in Strand::all() {
+            let chain = self.ledger(strand);
+            if chain.check_pool_tip().is_err() {
+                self.report(crate::SafetyProof::accounting(chain))?;
+                self.announce_halt = true;
+                return Err(Error("halted on inconsistent accepted balances"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_halt_notice(&mut self) -> Option<crate::SafetyProof> {
+        if std::mem::take(&mut self.announce_halt) {
+            return self.halt;
+        }
+        None
     }
 
     pub fn ledger(&self, strand: Strand) -> &Ledger {
@@ -248,7 +272,7 @@ impl Node {
     }
 
     fn relay(&mut self, from: Option<Peer>, packet: Packet, now: u64) -> Result<Option<Dispatch>> {
-        self.ensure_running()?;
+        self.guard_supply()?;
         let strand = packet.transaction.strand();
         let pool = &mut self.pools[strand.index()];
         let id = packet.transaction.id();
@@ -284,7 +308,7 @@ impl Node {
 
     /// Drive fail-safe embargoes and randomized per-link diffusion batches.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Dispatch> {
-        if self.halt.is_some() {
+        if self.guard_supply().is_err() {
             return Vec::new();
         }
         for strand in Strand::all() {
@@ -377,7 +401,13 @@ impl Node {
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
         #[cfg(feature = "paid-checkpoints")]
         chain.resolve_checkpoint(block.master(), block.checkpoint_statement())?;
-        chain.check_trail_with_ages(block.transactions(), ages)?;
+        // Every selected payment passed its own trail check at admission.
+        // A new tip or stricter side confirmations recheck the pool. Only
+        // a combination or stricter ticket can add constraints here.
+        // Acceptance always validates the entire block independently.
+        if block.master().payment_count() > 1 || ages.stricter_than(chain.next_spend_ages()) {
+            chain.check_trail_with_ages(block.transactions(), ages)?;
+        }
         let bytes = block.bytes().len();
         block.check_sender_budget(bytes, chain.weight_baseline())?;
         require(
@@ -397,7 +427,7 @@ impl Node {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<()> {
-        self.ensure_running()?;
+        self.guard_supply()?;
         let strand = block.strand();
         if let Some(omission) = self.omission(&block) {
             // Validate on a private candidate before recording a local delay.
@@ -408,6 +438,7 @@ impl Node {
         let ancestor = self.ledger(strand).height();
         let before = Strand::all().map(|s| self.ledger(s).next_spend_ages());
         self.history.append(block, engine, now)?;
+        self.guard_supply()?;
         #[cfg(feature = "zerosync")]
         self.retain_zerosync();
         for side in Strand::all() {
@@ -478,7 +509,7 @@ impl Node {
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<()> {
-        self.ensure_running()?;
+        self.guard_supply()?;
         let mut ancestors = self.history.heights();
         let mut heights = ancestors;
         let multiple = branches.len() > 1;
@@ -518,11 +549,14 @@ impl Node {
             )?;
         }
         self.review(omissions)?;
-        self.install(fork, next);
-        Ok(())
+        self.install(fork, next)
     }
 
-    pub(crate) fn install(&mut self, fork: Fork, next: History) {
+    pub(crate) fn install(&mut self, fork: Fork, next: History) -> Result<()> {
+        self.guard_supply()?;
+        for strand in Strand::all() {
+            next.ledger(strand).check_pool_tip()?;
+        }
         let previous = std::mem::replace(&mut self.history, next);
         #[cfg(feature = "zerosync")]
         self.retain_zerosync();
@@ -554,5 +588,6 @@ impl Node {
             }
             self.router.retain(strand, |id| pool.public(id).is_some());
         }
+        Ok(())
     }
 }

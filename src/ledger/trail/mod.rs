@@ -145,18 +145,23 @@ impl Trail {
                 payment,
                 index: index as u8,
             };
-            let changes = crate::matching::augment(
-                input,
-                |id| {
-                    assigned
-                        .get(&id)
-                        .or_else(|| self.assigned.get(&id))
-                        .copied()
-                },
-                |&row, visit| graph.funding_choices(row).for_each(visit),
-            )
-            .ok_or(Error("more inputs than distinct possible sources"))?;
-            assigned.extend(changes);
+            let owner = |id| {
+                assigned
+                    .get(&id)
+                    .or_else(|| self.assigned.get(&id))
+                    .copied()
+            };
+            // The first free eligible slot is exactly the length-one path
+            // chosen by augment. Only overlapping rows need a search.
+            if let Some(id) = graph.funding_choices(input).find(|&id| owner(id).is_none()) {
+                assigned.insert(id, input);
+            } else {
+                let changes = crate::matching::augment(input, owner, |&row, visit| {
+                    graph.funding_choices(row).for_each(visit)
+                })
+                .ok_or(Error("more inputs than distinct possible sources"))?;
+                assigned.extend(changes);
+            }
             funding.require(&self.funding, graph, Vertex::Current(input), amount)?;
         }
         Ok(())

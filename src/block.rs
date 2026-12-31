@@ -996,7 +996,7 @@ impl Block {
         self.check_bodies(true)?;
         let mut effects = Effects::default();
         for tx in self.transactions() {
-            effects.merge(tx.verify(view)?)?;
+            effects.include(tx, view, || Ok(()))?;
         }
         let fees = self.fees()?;
         let pool = self.master().pool();

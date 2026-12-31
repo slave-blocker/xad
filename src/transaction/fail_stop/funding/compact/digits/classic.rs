@@ -56,3 +56,26 @@ fn plan(max: u64) -> Result<Vec<(usize, u64)>> {
     }
     Ok(places)
 }
+
+#[test]
+fn v14_intervals_and_factor_tables_are_exact() -> Result<()> {
+    check_alphabet(&[0, 1, 2, 4], &SIX, false);
+    check_alphabet(&[0, 1, 2, 3], &FIVE, false);
+    check_alphabet(&[0, 1], &BIT, false);
+    for max in [0, 1, CAPACITY - 1, CAPACITY] {
+        PARAMETERS.places(max)?;
+    }
+    // Both sides of the digit-count transitions and the trimmed tail.
+    for power in 0..=14 {
+        for multiplier in 1..=6 {
+            let end = multiplier * 6u64.pow(power);
+            for max in [end.saturating_sub(2), end - 1, end] {
+                if max <= CAPACITY {
+                    PARAMETERS.places(max)?;
+                }
+            }
+        }
+    }
+    assert!(PARAMETERS.places(CAPACITY + 1).is_err());
+    Ok(())
+}

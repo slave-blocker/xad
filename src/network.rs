@@ -103,10 +103,21 @@ impl Network {
         local.reputation(remote).ok_or(Error("missing observation"))
     }
 
+    /// Full replay of accepted monetary state. No peer supplies the inputs.
+    pub fn audit_supply(&mut self, local: Peer, strand: Strand) -> Result<crate::ledger::Supply> {
+        let chain = self.node(local)?.ledger(strand);
+        match chain.audit_supply() {
+            Ok(supply) => Ok(supply),
+            Err(error) => {
+                self.report(local, crate::SafetyProof::accounting(chain))?;
+                Err(error)
+            }
+        }
+    }
+
     /// Flood evidence over simulated links. Each receiver validates it
     /// against its own history, including when a peer selected another fork.
     pub fn report(&mut self, origin: Peer, proof: crate::SafetyProof) -> Result<usize> {
-        proof.verify(self.node(origin)?)?;
         let wire = proof.bytes();
         let mut pending = VecDeque::from([origin]);
         let mut seen = std::collections::BTreeSet::new();
@@ -117,10 +128,14 @@ impl Network {
             }
             let node = self.node_mut(peer)?;
             let running = node.halt_proof().is_none();
-            if node.report(crate::SafetyProof::from_bytes(&wire)?).is_ok() {
-                stopped += usize::from(running);
-                pending.extend(self.peers(peer));
+            if let Err(error) = node.report(crate::SafetyProof::from_bytes(&wire)?) {
+                if peer == origin {
+                    return Err(error);
+                }
+                continue;
             }
+            stopped += usize::from(running);
+            pending.extend(self.peers(peer));
         }
         Ok(stopped)
     }
@@ -225,6 +240,14 @@ impl Network {
             self.advance_relay(target);
         }
         self.prune_ferry_signals();
+        let notices: Vec<_> = self
+            .nodes
+            .iter_mut()
+            .filter_map(|(&peer, node)| Some((peer, node.take_halt_notice()?)))
+            .collect();
+        for (origin, proof) in notices {
+            self.report(origin, proof)?;
+        }
         Ok(())
     }
 
@@ -476,7 +499,7 @@ impl Network {
             }
         }
         self.node_mut(local)?.review(omissions)?;
-        self.node_mut(local)?.install(fork, next);
+        self.node_mut(local)?.install(fork, next)?;
         if let Some(proof) = self.node(remote)?.halt_proof().copied() {
             self.report(remote, proof)?;
         }
