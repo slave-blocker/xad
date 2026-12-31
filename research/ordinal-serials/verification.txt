@@ -1,0 +1,32 @@
+Lean (version 4.12.0, x86_64-unknown-linux-gnu, commit dc2533473114, Release)
+Reference model e5a540d1d4c307d283b739b1473c3b0bbe02555a
+Reference modules checked
+Checking Ordinals
+Checking Compact
+Checking Endpoint
+Checking Ledger
+Checking Privacy
+Kernel replay passed for 1438 safe declarations including the reference.
+Transitive logical dependencies: #[Classical.choice, propext, Quot.sound]
+15015 exact rank transports including empty spans, splits, merges and fees.
+Bad lanes, malformed bands, invalid shapes, reuse and one extra atom checked.
+12 repeated solo + 64-member periods, same integer reports.
+Solo 5300 vs 8100, totals 519316 vs 522116, last solo 5278 vs 8078.
+Final public backing interval [2073600151, 2074664916].
+16360 initial solo values survive the 12 linked fee and band checks alone.
+Solo alone: 12 periods, identical integer observations, distinct gross and stock each time.
+Exact cut tests at L, L+1 and C. Later floors separate equal totals into 173 and 174.
+Period two blanket exceeds L by 102312863 atoms. Bounded period two then blanket period three succeeds.
+4959 near-cut intervals accepted exactly when the reduction is unique.
+Room 4096: flat 0, next power of two 4094, clipped 4094, exact 4094 out of 4094 values with no haircut.
+Room 10000: flat 0, next power of two 8190, clipped 9998, exact 9998 out of 9998 values with no haircut.
+Room 16384: flat 16382, next power of two 16382, clipped 16382, exact 16382 out of 16382 values with no haircut.
+9660 fixed-width complement checks at both ends of the atom range.
+Next-power ceilings on 12 linked renewals starting at 8195 leave [8195, 8196].
+2764801 masters, 8 seals, one label wrap, final height 1382401.
+v14 single selector and credit 8728 bytes, dual 13114, delta 4386.
+Ceiling 4096, fee 2: extra shifted proof 2004, replacement delta -2862 packed bytes.
+Ceiling 10000, fee 2: extra shifted proof 2147, replacement delta -2718 packed bytes.
+Ceiling 16384, fee 2: extra shifted proof 2290, replacement delta -2575 packed bytes.
+Ceiling 32768, fee 2: extra shifted proof 2433, replacement delta -2432 packed bytes.
+Ceiling 184467440737, fee 2: extra shifted proof 4865, replacement delta 0 packed bytes.
