@@ -44,9 +44,7 @@ fn selected(digest: Hash) -> Strand {
 
 #[derive(Clone)]
 pub(crate) struct Ticket {
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) checkpoint: Hash,
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) covered: u64,
     tips: Tips,
     owner: Point,
@@ -58,11 +56,8 @@ impl Encode for Ticket {
         for tip in self.tips {
             tip.encode(out);
         }
-        #[cfg(feature = "paid-checkpoints")]
-        {
-            self.checkpoint.encode(out);
-            self.covered.encode(out);
-        }
+        self.checkpoint.encode(out);
+        self.covered.encode(out);
         self.owner.encode(out);
         self.nonce.encode(out);
     }
@@ -76,9 +71,7 @@ impl Ticket {
         }
         Ok(Self {
             tips,
-            #[cfg(feature = "paid-checkpoints")]
             checkpoint: input.array()?,
-            #[cfg(feature = "paid-checkpoints")]
             covered: u64::decode(input)?,
             owner: Point::decode(input)?,
             nonce: u64::decode(input)?,
@@ -98,7 +91,6 @@ impl Ticket {
         engine: &mut impl VerifyWork,
     ) -> Result<()> {
         require(self.parent(strand) == parent, "wrong ticket parent")?;
-        #[cfg(feature = "paid-checkpoints")]
         require(
             (self.checkpoint != [0; 32] || self.covered == 0)
                 && crate::protocol::valid_checkpoint_amount(self.covered),
@@ -121,11 +113,8 @@ impl Ticket {
 /// There is no miner thread, implicit search or automatic start.
 pub struct Candidate {
     ticket: Box<Ticket>,
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) receipt: Option<std::sync::Arc<crate::zerosync::Checkpoint>>,
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) attach: bool,
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) prover_reward: u64,
     secret: Zeroizing<Scalar>,
 }
@@ -135,26 +124,20 @@ impl Candidate {
         let secret = Zeroizing::new(random(rng));
         let ticket = Ticket {
             tips,
-            #[cfg(feature = "paid-checkpoints")]
             checkpoint: [0; 32],
-            #[cfg(feature = "paid-checkpoints")]
             covered: 0,
             owner: G * *secret,
             nonce: 0,
         };
         Self {
-            #[cfg(feature = "paid-checkpoints")]
             receipt: None,
-            #[cfg(feature = "paid-checkpoints")]
             attach: true,
-            #[cfg(feature = "paid-checkpoints")]
             prover_reward: 0,
             ticket: Box::new(ticket),
             secret,
         }
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn bind_checkpoint(&mut self, node: &crate::node::Node) -> Result<()> {
         require(self.ticket.tips == node.tips(), "ticket tips changed")?;
         node.ensure_running()?;
@@ -203,13 +186,9 @@ impl Solution {
         self.strand
     }
     pub(crate) fn extra_bytes(&self) -> usize {
-        #[cfg(feature = "paid-checkpoints")]
         let extra = crate::block::checkpoint_bytes(self.attachment().map(AsRef::as_ref));
-        #[cfg(not(feature = "paid-checkpoints"))]
-        let extra = 0;
         extra + self.merged.as_ref().map_or(0, |proof| proof.bytes().len())
     }
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn attachment(&self) -> Option<&std::sync::Arc<crate::zerosync::Checkpoint>> {
         self.candidate
             .receipt

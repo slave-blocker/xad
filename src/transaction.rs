@@ -30,9 +30,8 @@ const _: () = assert!(PAYMENT_LIMIT <= MAX_OUTPUTS);
 pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
     references::BYTES + 1 + WIDTH + Signature::PAYMENT_BYTES;
 mod expiry;
-pub(crate) use expiry::ring_reserve;
-#[cfg(feature = "experimental-master-pools")]
-mod master;
+mod limit;
+pub(crate) use limit::LimitProof;
 mod references;
 mod wire;
 mod work;
@@ -64,7 +63,8 @@ pub(crate) trait View {
     fn period_anchor(&self) -> Hash;
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
-    fn renewal_limit(&self, id: OutputId) -> Option<u64>;
+    fn renewal_source(&self, id: OutputId) -> Option<crate::pool::Source>;
+    fn renewal_budget(&self) -> (u64, u64);
     // Swaps settle in their funding period. Only a retained output can
     // supply the lock binding, never an expired ring witness.
     fn retained_output(&self, id: OutputId) -> Option<&Output>;
@@ -209,6 +209,8 @@ pub struct Transaction {
     core: Core,
     policy: RingPolicy,
     auth: Vec<Authorization>,
+    // Travels with the submission and moves into the signed master.
+    pub(crate) limit: Option<std::sync::Arc<LimitProof>>,
 }
 
 /// Shared payment and renewal fields covered by the signed statement.
@@ -440,7 +442,8 @@ impl Transaction {
             }
         }
         proof.range.verify(&commitments)?;
-        compact::verify(view, self, &proof.funding)
+        compact::verify(view, self, &proof.funding)?;
+        self.verify_limit()
     }
 }
 
@@ -619,11 +622,16 @@ pub(crate) fn renew_solo(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    let (tx, _) = sign_renewal(view, spend, ring, recipient, fee, level, rng)?;
+    let (mut tx, opening) = sign_renewal(view, spend, ring, recipient, fee, level, rng)?;
+    let (available, room) = view.renewal_budget();
+    if tx.ring_ceiling(view)?.min(available) > room {
+        let (gross, mask) = *opening;
+        tx.limit = Some(LimitProof::prove(&tx, room, gross, mask, rng)?.into());
+    }
     Ok(tx)
 }
 
-// Both paths sign the same transaction. The wallet can use the opening
+// The wallet signs once and can use the opening
 // for a master limit proof before dropping it. It never goes on the wire.
 fn sign_renewal(
     view: &impl View,
@@ -730,6 +738,7 @@ fn finish(
         core,
         policy,
         auth: Vec::new(),
+        limit: None,
     };
     let message = tx.message();
     for ((spend, input), masks) in spends.iter().zip(&tx.core.inputs).zip(differences) {

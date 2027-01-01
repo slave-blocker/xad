@@ -4,7 +4,9 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use xad::{Error, Result};
 
 fn run() -> Result<()> {
-    eprintln!("XAD v15 with private solo renewals. Experiments only. Use isolated test funds.");
+    eprintln!(
+        "XAD v16 with zero-knowledge master pools. Experiments only. Use isolated test funds."
+    );
     let mut console = app::Console::new()?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

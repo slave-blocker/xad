@@ -1,9 +1,12 @@
-//! Per-strand accounting. Validate the entire change before mutating a
-//! pool. Only the previous period and current carry can hold value.
+//! Public interval arithmetic and the matching hidden balances on one strand.
+//! A is the opening stock, M the old value moved, I the new issuance.
+//! Old and current balances are A - M and I + M. Their sum is always A + I.
 use super::live::{locked_subsidies, maximum_reduction, opening_floor};
-use super::{Ledger, LiveSupply, Stored};
-use crate::amount::{CAPACITY, DecimalScale, RETAINED_LIMIT};
+use super::{Ledger, Stored};
+use crate::amount::{CAPACITY, DecimalScale, RETAINED_LIMIT, mining_reserve};
 use crate::codec::{Decode, Encode, Reader};
+use crate::crypto::curve::{Compressed, Point};
+use crate::pool::{MasterPool, public, read_sum};
 use crate::protocol::{
     INITIAL_SUBSIDY, LOOP_START, MAX_HEIGHT, RETAIN, REWARD_AGE, SPEND_AGE, SpendAges,
     TAIL_SUBSIDY, first_retained, last_cutoff, linear_height, next_height, previous_period,
@@ -11,17 +14,39 @@ use crate::protocol::{
 };
 use crate::{Error, Result, require};
 
-/// Issuance covers the retained masters. Expiry
-/// and reduction cover only the most recent cut. All amounts are atoms.
+/// Inclusive public limits in atoms. The owner never publishes an opening.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Interval {
+    pub low: u64,
+    pub high: u64,
+}
+
+impl Interval {
+    fn valid(self, limit: u64) -> bool {
+        self.low <= self.high && self.high <= limit
+    }
+    pub(super) fn plus(self, n: u64) -> Self {
+        Self {
+            low: self.low + n,
+            high: self.high + n,
+        }
+    }
+
+    pub(super) fn less(self, moved: Self) -> Self {
+        Self {
+            low: self.low.saturating_sub(moved.high),
+            high: self.high - moved.low,
+        }
+    }
+}
+
+/// Issuance covers the retained masters. Losses cover the most recent cut.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Supply {
-    /// Miner subsidies plus separately minted checkpoint outputs.
     pub issued: u64,
     pub prover_issued: u64,
-    /// Public backing. With reservations this bounds the outstanding value.
-    pub remaining: u64,
-    /// Unallocated backing retired at the last cut.
-    pub expired: u64,
+    pub remaining: Interval,
+    pub expired: Interval,
     pub reduced: u64,
 }
 
@@ -34,89 +59,46 @@ fn retained_issuance(height: u64) -> u64 {
     }
 }
 
-impl Supply {
-    fn check(&self, height: u64, wrapped: bool, opening_prover: u64) -> Result<()> {
-        require(
-            self.remaining <= CAPACITY - crate::amount::mining_reserve(height),
-            "supply consumes mining reserve",
-        )?;
-        require(
-            opening_prover <= self.prover_issued
-                && opening_prover <= CAPACITY
-                && self.prover_issued
-                    <= (height + 1 - first_retained(height)) * crate::protocol::MAX_PROVER_REWARD
-                && self.issued == retained_issuance(height) + self.prover_issued,
-            "incorrect issuance",
-        )?;
-        let cut = last_cutoff(height);
-        if cut == 0 {
-            return require(
-                self.remaining == self.issued && self.expired == 0 && self.reduced == 0,
-                "premature losses",
-            );
+// Store the public part of I separately. Even an empty master can
+// advance the balance without a curve multiplication or any private key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Accounts {
+    opening: Point,
+    moved: Point,
+}
+
+impl Default for Accounts {
+    fn default() -> Self {
+        Self {
+            opening: Point::IDENTITY,
+            moved: Point::IDENTITY,
         }
-
-        // Reverse current-period issuance to recover the previous closing balance.
-        let kept = self
-            .remaining
-            .checked_sub((height - cut) * TAIL_SUBSIDY + (self.prover_issued - opening_prover))
-            .ok_or(Error("missing tail rewards"))?;
-        let imported = kept
-            .checked_add(self.reduced)
-            .and_then(|n| n.checked_sub(opening_floor(cut) + opening_prover))
-            .ok_or(Error("boundary omits retained subsidies"))?;
-        require(
-            kept <= RETAINED_LIMIT
-                && (self.reduced == 0 || kept == RETAINED_LIMIT)
-                && self.reduced <= maximum_reduction(cut),
-            "invalid boundary reduction",
-        )?;
-
-        // The last opening funded exactly the renewed and expired amounts.
-        // Only the first opening is fixed by issuance alone.
-        let prior = if wrapped {
-            MAX_HEIGHT - RETAIN
-        } else {
-            cut - RETAIN
-        };
-        let maximum = if prior == RETAIN {
-            RETAIN * INITIAL_SUBSIDY + crate::amount::INITIAL_PROVER_ROOM
-        } else {
-            RETAINED_LIMIT
-        };
-        let opening = imported
-            .checked_add(self.expired)
-            .ok_or(Error("opening balance overflow"))?;
-        require(
-            (opening_floor(prior)..=maximum).contains(&opening)
-                && opening + RETAIN * subsidy(cut) + opening_prover <= CAPACITY,
-            "invalid prior opening",
-        )
     }
 }
 
-/// Integer-only verifier for one strand. Start at genesis and feed it
-/// public master amounts in height order. This does not accept blocks or
-/// authorize transactions.
+impl std::fmt::Debug for Accounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accounts")
+            .field("opening", &self.opening.compress())
+            .field("moved", &self.moved.compress())
+            .finish()
+    }
+}
+
+/// Public replay starts at genesis or an independently pinned seal. The
+/// integer checks use no curve result. Bodies establish the debit bounds.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct PoolLedger {
     tip: u64,
-    // True only while one retained period precedes the label rollover.
-    // Sealed boundaries always contain a single contiguous period.
     wrapped: bool,
-    // Every ordinary master consumes the entire current carry. At a seal
-    // the surviving balance becomes the next period's previous pool.
-    previous: u64,
-    current: u64,
-    // Any uncertainty in this period must be resolved without a cut that
-    // would require a denominator derived from the exact hidden principal.
-    private_carry: bool,
+    opening: Interval,
+    moved: Interval,
+    issued: u64,
+    accounts: Accounts,
     supply: Supply,
-    // Proof issuance in the latest completed period, dropped at the next cut.
     opening_prover: u64,
     pub(super) immature: Immature,
 }
-
 // Keep reward and payment holds separate. One ticket can release several
 // heights from either queue, independently of the other.
 // The total is a lower bound on obligations within the current pool.
@@ -146,7 +128,7 @@ impl Immature {
         mut self,
         height: u64,
         credit: u64,
-        moved: u64,
+        renewal_outputs: u64,
         fees: u64,
         ages: SpendAges,
         prover: u64,
@@ -172,7 +154,7 @@ impl Immature {
                 self.total -= std::mem::take(&mut slots[slot]);
             }
         }
-        let payments = moved.saturating_sub(fees);
+        let payments = renewal_outputs;
         let reward = u128::from(subsidy(height)) + u128::from(fees) + u128::from(prover);
         let required = u128::from(self.total) + reward + u128::from(payments);
         require(
@@ -195,57 +177,48 @@ impl Immature {
     }
 }
 
-/// Leave room for every scheduled miner subsidy until the next cut.
-/// A completed period has no subsidies left to reserve.
+/// An active period must have room for every scheduled miner reward.
 pub(super) fn carry_limit(height: u64) -> u64 {
     let remaining = (RETAIN - height % RETAIN) % RETAIN;
     RETAINED_LIMIT - remaining * subsidy(height)
 }
 
 impl Ledger {
-    pub(crate) fn renewals_fit(&self, reserve: u64, ages: SpendAges, prover: u64) -> bool {
-        if reserve == 0 && !self.pools.private_carry {
-            return true;
-        }
+    pub(crate) fn renewals_fit(
+        &self,
+        minimum: u64,
+        high: u64,
+        ages: SpendAges,
+        prover: u64,
+    ) -> bool {
         let h = self.next_height();
-        let boundary = previous_period(h);
-        let locked = locked_subsidies(boundary, h, self.pools.supply.reduced, ages.reward);
-        // The signed subsidy floor alone misses immature fees and payments.
-        // Match Trail::check_frame before packing a second reservation.
-        let fits_maturity = reserve == 0
+        let fits = self
+            .pools
+            .next_moved(h, ages, minimum, high)
+            .is_ok_and(|m| self.pools.fits_retention(h, m.high, prover));
+        fits && (minimum == 0
             || self
                 .trail
                 .spend_pool(h, ages, &self.pools)
-                .is_ok_and(|pool| reserve <= pool.previous_ceiling);
-        fits_maturity
-            && reserve <= self.pools.previous.saturating_sub(locked)
-            && u128::from(self.pools.current)
-                + u128::from(reserve)
-                + u128::from(subsidy(h))
-                + u128::from(prover)
-                <= u128::from(carry_limit(h))
+                .is_ok_and(|p| minimum <= p.previous_ceiling))
     }
 
     pub fn supply(&self) -> Supply {
         self.pools.supply()
     }
 
-    /// Constant-time check of accepted state. Never inspect a candidate here.
+    /// Check only accepted state. A bad candidate may never trigger a halt.
     pub(crate) fn check_pool_tip(&self) -> Result<()> {
         self.pools.check_at(self.height)?;
         if let Some(master) = self.masters().next_back() {
             let pool = master.pool();
             pool.check_balance(self.height, pool.fees())?;
-            let closing = if self.height.is_multiple_of(RETAIN) {
-                self.pools.previous.checked_add(self.supply().reduced)
-            } else {
-                Some(self.pools.current)
-            };
             require(
                 master.height() == self.height
-                    && closing == Some(pool.created())
+                    && master.renewal_count() == pool.renewal_count()
+                    && master.spend_ages() == self.pools.immature.ages
                     && subsidy(self.height).checked_add(pool.fees()) == Some(master.reward()),
-                "accepted master disagrees with public balances",
+                "accepted master disagrees with public accounting",
             )?;
         }
         Ok(())
@@ -257,17 +230,13 @@ impl Ledger {
         Ok(self.supply())
     }
 
-    /// Rebuild every retained pool from public amounts, even after pruning.
-    /// No proof, key, work digest or signature is consulted. A cut limits
-    /// this audit to the supplied boundary and the history following it.
+    /// Replay both the signed bounds and the commitments from the pinned
+    /// opening. The monetary bounds can also be audited without the points.
     pub fn audit_supply(&self) -> Result<Supply> {
-        let mut replay = match &self.retained {
-            Some(boundary) => {
-                boundary.pools.check_at(boundary.height)?;
-                boundary.pools.clone()
-            }
-            None => PoolLedger::default(),
-        };
+        let mut replay = self
+            .boundary()
+            .map_or_else(PoolLedger::default, |b| b.pools.clone());
+        replay.check_at(self.floor())?;
         for entry in &self.entries {
             replay.apply(&entry.block)?;
         }
@@ -276,57 +245,60 @@ impl Ledger {
     }
 
     pub fn master_fees(&self, height: u64) -> Result<u64> {
-        let entry = self
-            .entry(height)
-            .ok_or(Error("master outside retained history"))?;
-        Ok(entry.block.master().pool().fees())
+        self.master(height)
+            .map(|m| m.pool().fees())
+            .ok_or(Error("master outside retained history"))
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn prover_room(&self) -> u64 {
         self.pools.prover_room()
     }
 
-    /// Remaining budget as of the confirmed tip. An old reservation may
-    /// cover more than was spent, so this is not an exact claim balance.
-    pub fn pool_balance(&self, height: u64) -> Option<u64> {
-        self.pools.pool_balance(height)
+    pub fn pool_bounds(&self, height: u64) -> Option<Interval> {
+        self.pools.pool_bounds(height)
+    }
+    pub fn pool_commitment(&self, height: u64) -> Option<Compressed> {
+        self.pools.pool_commitment(height)
     }
 }
 
 impl PoolLedger {
-    pub(super) fn check_live(&self, height: u64, live: LiveSupply) -> Result<()> {
-        require(
-            self.tip == height
-                && self.supply.reduced == live.reduction
-                && self.supply.issued == live.subsidies
-                && self.supply.remaining == live.remaining(),
-            "retained supply mismatch",
-        )?;
-        require(
-            self.previous == live.previous && self.current == live.current,
-            "retained pool mismatch",
-        )
-    }
-
     pub fn supply(&self) -> Supply {
         self.supply
     }
 
+    pub(super) fn previous(&self) -> Interval {
+        self.opening.less(self.moved)
+    }
+    pub(super) fn current(&self) -> Interval {
+        self.moved.plus(self.issued)
+    }
+
     pub(crate) fn prover_room(&self) -> u64 {
         let room = CAPACITY
-            .saturating_sub(self.supply.remaining)
-            .saturating_sub(crate::amount::mining_reserve(self.tip));
-        if self.private_carry {
-            room.min(carry_limit(self.tip).saturating_sub(self.current))
+            .saturating_sub(self.supply.remaining.high)
+            .saturating_sub(mining_reserve(self.tip));
+        if self.moved.high > 0 {
+            room.min(carry_limit(self.tip).saturating_sub(self.current().high))
         } else {
             room
         }
     }
 
-    pub fn pool_balance(&self, height: u64) -> Option<u64> {
-        // Deductions address the old pool by the nominal previous period.
-        // An external query may also use its original master label.
+    /// Public estimates at this tip. Ticket ages, new awards and other
+    /// submissions can change the room before the next confirmation.
+    pub(super) fn renewal_budget(&self, ages: SpendAges) -> (u64, u64) {
+        let h = next_height(self.tip);
+        let room = carry_limit(h).saturating_sub(self.current().high + subsidy(h));
+        let mature = self.opening.high.saturating_sub(self.locked(h, ages));
+        (mature.saturating_sub(self.moved.high), room)
+    }
+
+    fn locked(&self, h: u64, ages: SpendAges) -> u64 {
+        locked_subsidies(previous_period(h), h, self.supply.reduced, ages.reward)
+    }
+
+    fn label(&self, height: u64) -> Option<u64> {
         let height = if self.tip == MAX_HEIGHT && height == LOOP_START {
             MAX_HEIGHT
         } else if self.wrapped {
@@ -334,16 +306,32 @@ impl PoolLedger {
         } else {
             height
         };
-        if !(first_retained(self.tip)..=self.tip).contains(&height) {
-            return None;
-        }
-        Some(if height == previous_period(self.tip + 1) {
-            self.previous
-        } else if height == self.tip {
-            self.current
+        (first_retained(self.tip)..=self.tip)
+            .contains(&height)
+            .then_some(height)
+    }
+
+    pub fn pool_bounds(&self, height: u64) -> Option<Interval> {
+        let h = self.label(height)?;
+        Some(if h == previous_period(self.tip + 1) {
+            self.previous()
+        } else if h == self.tip {
+            self.current()
         } else {
-            0
+            Interval::default()
         })
+    }
+
+    pub fn pool_commitment(&self, height: u64) -> Option<Compressed> {
+        let h = self.label(height)?;
+        let value = if h == previous_period(self.tip + 1) {
+            self.accounts.opening - self.accounts.moved
+        } else if h == self.tip {
+            public(self.issued) + self.accounts.moved
+        } else {
+            Point::IDENTITY
+        };
+        Some(value.compress())
     }
 
     pub(super) fn scale(&self, height: u64) -> DecimalScale {
@@ -355,13 +343,92 @@ impl PoolLedger {
             self.tip == height && height <= MAX_HEIGHT,
             "incorrect pool height",
         )?;
+        let s = self.supply;
         require(
-            self.previous.checked_add(self.current) == Some(self.supply.remaining)
-                && (height >= RETAIN || self.previous == 0)
-                && (!height.is_multiple_of(RETAIN) || self.current == 0),
+            self.opening.valid(RETAINED_LIMIT)
+                && self.moved.valid(self.opening.high)
+                && self.opening.low >= self.moved.low
+                && self.issued <= CAPACITY
+                && (height >= RETAIN || self.opening.high == 0)
+                && (!height.is_multiple_of(RETAIN) || (self.moved.high == 0 && self.issued == 0))
+                && self.opening.plus(self.issued) == s.remaining,
             "pool total mismatch",
         )?;
-        self.supply.check(height, self.wrapped, self.opening_prover)
+        require(
+            s.remaining.valid(CAPACITY - mining_reserve(height)),
+            "supply consumes mining reserve",
+        )?;
+        require(
+            self.opening_prover <= s.prover_issued
+                && s.prover_issued
+                    <= (height + 1 - first_retained(height)) * crate::protocol::MAX_PROVER_REWARD
+                && s.issued == retained_issuance(height) + s.prover_issued
+                && self.issued
+                    == (height % RETAIN) * subsidy(height)
+                        + (s.prover_issued - self.opening_prover),
+            "incorrect issuance",
+        )?;
+        let cut = last_cutoff(height);
+        if cut == 0 {
+            return require(
+                s.remaining.low == s.issued
+                    && s.remaining.high == s.issued
+                    && s.expired == Interval::default()
+                    && s.reduced == 0,
+                "premature losses",
+            );
+        }
+        let floor = opening_floor(cut) + self.opening_prover;
+        require(
+            s.expired.valid(RETAINED_LIMIT)
+                && s.reduced <= maximum_reduction(cut)
+                && self.opening.low + s.reduced >= floor
+                && (s.reduced == 0
+                    || (self.opening.low == RETAINED_LIMIT && floor == RETAINED_LIMIT + s.reduced)),
+            "invalid boundary reduction",
+        )?;
+        let prior = if self.wrapped {
+            MAX_HEIGHT - RETAIN
+        } else {
+            cut - RETAIN
+        };
+        let maximum = if prior == RETAIN {
+            RETAIN * INITIAL_SUBSIDY + crate::amount::INITIAL_PROVER_ROOM
+        } else {
+            RETAINED_LIMIT
+        };
+        let imported_low = self.opening.low + s.reduced - floor;
+        let imported_high = self.opening.high + s.reduced - floor;
+        require(
+            imported_high + s.expired.high >= opening_floor(prior)
+                && imported_low + s.expired.low <= maximum
+                && imported_low + s.expired.low + floor <= CAPACITY,
+            "invalid prior opening",
+        )
+    }
+
+    fn next_moved(&self, h: u64, ages: SpendAges, low: u64, high: u64) -> Result<Interval> {
+        require(
+            low <= high && high <= CAPACITY && ages.valid(),
+            "invalid renewal interval",
+        )?;
+        let available = self
+            .opening
+            .high
+            .checked_sub(self.locked(h, ages))
+            .ok_or(Error("missing immature rewards"))?;
+        let moved = Interval {
+            low: self.moved.low + low,
+            high: (self.moved.high + high).min(available),
+        };
+        require(moved.valid(available), "renewals exceed mature opening")?;
+        Ok(moved)
+    }
+
+    fn fits_retention(&self, h: u64, moved: u64, prover: u64) -> bool {
+        moved == 0
+            || u128::from(self.issued + moved + subsidy(h)) + u128::from(prover)
+                <= u128::from(carry_limit(h))
     }
 
     pub(super) fn apply(&mut self, stored: &Stored) -> Result<()> {
@@ -369,191 +436,50 @@ impl PoolLedger {
         self.apply_master(master.height(), master.pool(), master.spend_ages())
     }
 
-    /// Replay signed backing transfers and the exact miner fees.
-    pub fn apply_master(
-        &mut self,
-        height: u64,
-        pool: &crate::pool::MasterPool,
-        ages: SpendAges,
-    ) -> Result<()> {
-        pool.check_balance(height, pool.fees())?;
-        self.apply_step(
-            height,
-            pool.created(),
-            (pool.fees(), pool.has_reservations()),
-            pool.deductions(),
-            ages,
-            pool.prover_reward(),
-        )
-    }
-
-    /// Replay unreserved numeric transfers only. For signed masters use
-    /// apply_master so that no private reservation flag can be lost.
-    /// All amounts are atoms. Supply nonzero deductions in strictly
-    /// ascending source height order. Fees are part of the withdrawn amount.
-    /// Use the standard ten-height payment lock.
-    pub fn apply_amounts(
-        &mut self,
-        height: u64,
-        credit: u64,
-        fees: u64,
-        deductions: impl IntoIterator<Item = (u64, u64)>,
-    ) -> Result<()> {
-        self.apply_amounts_with_age(height, credit, fees, deductions, SPEND_AGE)
-    }
-
-    /// Replay the payment age committed by the master. The integer audit
-    /// checks the release schedule and pool backing. The caller separately
-    /// verifies the confirmations authorizing an early release. A rejected transition
-    /// leaves every balance unchanged.
-    pub fn apply_amounts_with_age(
-        &mut self,
-        height: u64,
-        credit: u64,
-        fees: u64,
-        deductions: impl IntoIterator<Item = (u64, u64)>,
-        payment_age: u64,
-    ) -> Result<()> {
-        self.apply_amounts_with_ages(
-            height,
-            credit,
-            fees,
-            deductions,
-            SpendAges {
-                payment: payment_age,
-                ..SpendAges::default()
-            },
-        )
-    }
-
-    /// Replay both signed ages. The node independently verifies the
-    /// confirmations before adopting a block.
-    pub fn apply_amounts_with_ages(
-        &mut self,
-        height: u64,
-        credit: u64,
-        fees: u64,
-        deductions: impl IntoIterator<Item = (u64, u64)>,
-        ages: SpendAges,
-    ) -> Result<()> {
-        self.apply_issuance(height, credit, fees, deductions, ages, 0)
-    }
-
-    /// Replay public amounts. The native validator separately checks the
-    /// checkpoint ordinal, paying strand, coverage, beneficiary and receipt.
-    pub fn apply_issuance(
-        &mut self,
-        height: u64,
-        credit: u64,
-        fees: u64,
-        deductions: impl IntoIterator<Item = (u64, u64)>,
-        ages: SpendAges,
-        prover: u64,
-    ) -> Result<()> {
-        self.apply_step(height, credit, (fees, false), deductions, ages, prover)
-    }
-
-    fn apply_step(
-        &mut self,
-        height: u64,
-        credit: u64,
-        (fees, reserved): (u64, bool),
-        deductions: impl IntoIterator<Item = (u64, u64)>,
-        ages: SpendAges,
-        prover: u64,
-    ) -> Result<()> {
+    /// The caller checks signatures, bodies and checkpoint entitlement.
+    /// No rejected transition changes a counter, hold or commitment.
+    pub fn apply_master(&mut self, h: u64, pool: &MasterPool, ages: SpendAges) -> Result<()> {
+        require(h == next_height(self.tip), "nonconsecutive pool height")?;
+        pool.check_balance(h, pool.fees())?;
+        let prover = pool.prover_reward();
+        require(prover <= self.prover_room(), "unfunded checkpoint subsidy")?;
+        let moved = self.next_moved(h, ages, pool.renewal_minimum(), pool.renewal_ceiling())?;
         require(
-            crate::protocol::valid_checkpoint_amount(prover) && prover <= self.prover_room(),
-            "invalid or unfunded checkpoint subsidy",
+            self.fits_retention(h, moved.high, prover),
+            "insufficient retention room",
         )?;
-        require((1..=MAX_HEIGHT).contains(&height), "invalid pool height")?;
-        require(ages.valid(), "invalid maturity transition")?;
+        let ordinary_fees = pool.fees() - pool.renewal_fees();
         require(
-            next_height(self.tip) == height,
-            "nonconsecutive pool height",
+            ordinary_fees <= self.current().high,
+            "unfunded payment fees",
         )?;
-        let moved = self.withdrawals(height, deductions, ages.reward)?;
-        let withdrawn = self
-            .current
-            .checked_add(moved)
-            .ok_or(Error("pool overflow"))?;
-        require(fees <= withdrawn, "unfunded fees")?;
-        let issued = subsidy(height) + prover;
-        require(
-            withdrawn.checked_add(issued) == Some(credit),
-            "incorrect master pool balance",
-        )?;
-
-        // Stage the entire transition, including expiry. No failing branch
-        // changes the accepted balances, maturity holds or counters.
+        let issued = self.issued + subsidy(h) + prover;
         let mut next = self.clone();
-        require(!reserved || moved > 0, "missing private reservation")?;
-        next.private_carry |= reserved;
-        require(
-            !next.private_carry || credit <= carry_limit(height),
-            "private renewals leave insufficient reduction room",
+        next.immature = self.immature.advance_paid(
+            h,
+            issued + moved.high,
+            pool.renewal_count() as u64,
+            pool.fees(),
+            ages,
+            prover,
         )?;
-        next.immature = self
-            .immature
-            .advance_paid(height, credit, moved, fees, ages, prover)?;
-        next.tip = height;
+        next.tip = h;
         next.wrapped |= self.tip == MAX_HEIGHT;
-        next.previous -= moved;
-        next.current = credit;
-        next.advance_totals(prover)?;
-        let mut losses = 0;
-        if height.is_multiple_of(RETAIN) {
-            losses = next.close_period()?;
+        next.opening.low = self.opening.low.max(moved.low);
+        next.moved = moved;
+        next.issued = issued;
+        if pool.renewal_count() != 0 {
+            next.accounts.moved += pool.debit();
         }
-        next.supply.remaining = next
-            .previous
-            .checked_add(next.current)
-            .ok_or(Error("supply overflow"))?;
-        // Cross-check the stock change independently of the source labels,
-        // carry and period counter resets. All operands are u64 atoms.
-        require(
-            u128::from(self.supply.remaining) + u128::from(issued)
-                == u128::from(next.supply.remaining) + u128::from(losses),
-            "monetary conservation failure",
-        )?;
-        next.check_at(height)?;
+        next.advance_totals(prover)?;
+        if h.is_multiple_of(RETAIN) {
+            next.close_period()?;
+        }
+        next.supply.remaining = next.opening.plus(next.issued);
+        next.check_at(h)?;
         *self = next;
         Ok(())
     }
-
-    fn withdrawals(
-        &self,
-        height: u64,
-        deductions: impl IntoIterator<Item = (u64, u64)>,
-        reward_age: u64,
-    ) -> Result<u64> {
-        let boundary = previous_period(height);
-        let (mut last, mut moved, mut carry) = (0, 0, 0);
-        for (source, amount) in deductions {
-            require(source > last && amount > 0, "invalid pool deduction")?;
-            last = source;
-            if source == boundary {
-                let left = self
-                    .previous
-                    .checked_sub(amount)
-                    .ok_or(Error("overdrawn source pool"))?;
-                require(
-                    left >= locked_subsidies(boundary, height, self.supply.reduced, reward_age),
-                    "renewal consumes immature rewards",
-                )?;
-                moved = amount;
-            } else {
-                require(
-                    source == height - 1 && source > boundary,
-                    "wrong expiry source",
-                )?;
-                carry = amount;
-            }
-        }
-        require(carry == self.current, "incorrect period carry")?;
-        Ok(moved)
-    }
-
     fn advance_totals(&mut self, prover: u64) -> Result<()> {
         let supply = &mut self.supply;
         supply.prover_issued = supply
@@ -573,32 +499,32 @@ impl PoolLedger {
         Ok(())
     }
 
-    fn close_period(&mut self) -> Result<u64> {
-        // At the first seal nothing expires. At subsequent seals the old
-        // pool expires after the last withdrawals, then the new one shrinks
-        // only if required to leave the next period's issuance reserve.
-        if self.tip > RETAIN {
-            self.wrapped = false;
-            self.supply.expired = self.previous;
-            self.supply.reduced = self.current.saturating_sub(RETAINED_LIMIT);
-        }
-        self.previous = self.current - self.supply.reduced;
-        self.current = 0;
-        self.private_carry = false;
-        self.supply
-            .expired
-            .checked_add(self.supply.reduced)
-            .ok_or(Error("cutoff losses overflow"))
+    fn close_period(&mut self) -> Result<()> {
+        // The last eligible renewal moves first. The unrenewed remainder
+        // then expires. Only public issuance can require a reduction.
+        self.supply.expired = self.previous();
+        let reduction = self.issued.saturating_sub(RETAINED_LIMIT);
+        require(reduction == 0 || self.moved.high == 0, "private reduction")?;
+        self.supply.reduced = reduction;
+        self.opening = self.moved.plus(self.issued - reduction);
+        self.accounts.opening = public(self.issued - reduction) + self.accounts.moved;
+        self.accounts.moved = Point::IDENTITY;
+        self.moved = Interval::default();
+        self.issued = 0;
+        self.wrapped = false;
+        Ok(())
     }
 
-    // The pinned boundary authenticates the ratio for historical spends.
+    /// The boundary authenticates the surviving interval and commitment.
+    /// No opening key or expired pool is needed to validate a later renewal.
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        self.supply.expired.encode(out);
+        self.supply.expired.low.encode(out);
+        self.supply.expired.high.encode(out);
         self.supply.reduced.encode(out);
-        #[cfg(feature = "paid-checkpoints")]
         self.opening_prover.encode(out);
-        // The full carry empties all earlier slots. Only the closing balance survives.
-        self.previous.encode(out);
+        self.opening.low.encode(out);
+        self.opening.high.encode(out);
+        self.accounts.opening.encode(out);
     }
 
     pub(super) fn read(height: u64, input: &mut Reader<'_>) -> Result<Self> {
@@ -606,34 +532,37 @@ impl PoolLedger {
             (RETAIN..=MAX_HEIGHT).contains(&height) && height.is_multiple_of(RETAIN),
             "invalid pool boundary",
         )?;
-        let mut result = Self {
-            tip: height,
-            wrapped: false,
-            supply: Supply {
-                issued: retained_issuance(height),
-                prover_issued: 0,
-                expired: u64::decode(input)?,
-                reduced: u64::decode(input)?,
-                remaining: 0,
-            },
-            opening_prover: 0,
-            previous: 0,
-            current: 0,
-            private_carry: false,
-            immature: Immature::default(),
+        let expired = Interval {
+            low: u64::decode(input)?,
+            high: u64::decode(input)?,
         };
-        #[cfg(feature = "paid-checkpoints")]
-        {
-            let prover = u64::decode(input)?;
-            require(prover <= CAPACITY, "invalid checkpoint issuance at cut")?;
-            result.opening_prover = prover;
-            result.supply.prover_issued = prover;
-            result.supply.issued += prover;
-        }
-        result.previous = u64::decode(input)?;
-        result.supply.remaining = result.previous;
-        result.check_at(height)?;
-        Ok(result)
+        let reduced = u64::decode(input)?;
+        require(
+            reduced <= maximum_reduction(height),
+            "invalid boundary reduction",
+        )?;
+        let prover = u64::decode(input)?;
+        require(prover <= CAPACITY, "invalid checkpoint issuance at cut")?;
+        let opening = Interval {
+            low: u64::decode(input)?,
+            high: u64::decode(input)?,
+        };
+        let mut pools = Self {
+            tip: height,
+            opening,
+            opening_prover: prover,
+            supply: Supply {
+                issued: retained_issuance(height) + prover,
+                prover_issued: prover,
+                expired,
+                reduced,
+                remaining: opening,
+            },
+            ..Self::default()
+        };
+        pools.accounts.opening = read_sum(input)?;
+        pools.check_at(height)?;
+        Ok(pools)
     }
 }
 

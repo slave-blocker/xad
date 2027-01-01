@@ -145,20 +145,12 @@ impl SpendAges {
 pub const MIN_BLOCK_OUTPUTS: usize = 16;
 /// One atom per newly covered master. A single guest step can advance
 /// each strand by at most MAX_HEIGHT, even across a label rollover.
-pub const MAX_PROVER_REWARD: u64 = if cfg!(feature = "paid-checkpoints") {
-    STRANDS as u64 * MAX_HEIGHT
-} else {
-    0
-};
+pub const MAX_PROVER_REWARD: u64 = STRANDS as u64 * MAX_HEIGHT;
 
 /// One atom per master gives ticket coverage and public issuance the same
 /// range. Zero represents an omitted, unpaid or already settled claim.
 pub(crate) fn valid_checkpoint_amount(amount: u64) -> bool {
-    #[cfg(feature = "paid-checkpoints")]
-    if amount != 0 {
-        return (crate::zerosync::MIN_CHECKPOINT_MASTERS..=MAX_PROVER_REWARD).contains(&amount);
-    }
-    amount == 0
+    amount == 0 || (crate::zerosync::MIN_CHECKPOINT_MASTERS..=MAX_PROVER_REWARD).contains(&amount)
 }
 
 pub const PROVER_INDEX: u32 = MIN_BLOCK_OUTPUTS as u32;
@@ -178,18 +170,6 @@ pub const fn subsidy(height: u64) -> u64 {
         0 => 0,
         1..=HISTORY_LIMIT => INITIAL_SUBSIDY,
         _ => TAIL_SUBSIDY,
-    }
-}
-
-/// Every non-genesis master pays at least one reward. Count all payment
-/// outputs, including change and renewed receipts.
-pub const fn coinbase_outputs(payment_outputs: usize) -> usize {
-    if cfg!(feature = "paid-checkpoints") {
-        MIN_BLOCK_OUTPUTS
-    } else if payment_outputs < MIN_BLOCK_OUTPUTS {
-        MIN_BLOCK_OUTPUTS - payment_outputs
-    } else {
-        1
     }
 }
 
@@ -252,11 +232,7 @@ impl GenesisBlock {
     }
 
     pub fn id(&self) -> crate::Hash {
-        let domain: &[u8] = if cfg!(feature = "paid-checkpoints") {
-            b"genesis/paid-checkpoints/v3"
-        } else {
-            b"genesis/expiry-pools/4dp/v8"
-        };
+        let domain: &[u8] = b"genesis/paid-checkpoints/v3";
         crate::crypto::hash(domain, &[&self.bytes()])
     }
 }

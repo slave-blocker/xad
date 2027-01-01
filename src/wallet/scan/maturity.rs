@@ -129,11 +129,7 @@ impl Period {
             moved: renewal_backing(master),
             fees: u128::from(master.pool().fees()),
         };
-        self.payment_limits(
-            master.spend_ages().payment,
-            master.pool().created(),
-            activity,
-        )
+        self.payment_limits(master.spend_ages().payment, self.credit, activity)
     }
 
     pub(super) fn payment_limits(

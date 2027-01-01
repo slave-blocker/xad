@@ -1,7 +1,7 @@
 //! An ordinary payment chooses one current-period amount per ring.
 //! Keep possible integer sums as disjoint runs, then intersect them
 //! with the sums available from distinct sources. A renewal has one
-//! old input and uses its own reservation check.
+//! old input and uses its own debit limit.
 mod counts;
 use crate::{Error, Result};
 pub(super) use counts::Counts;

@@ -5,11 +5,9 @@ use crate::amount::DecimalScale;
 use crate::codec::Encode;
 use crate::crypto::curve::WIDTH;
 use crate::difficulty::MAX_BLOCK_BYTES;
-use crate::pool::{HEADER_BYTES, SLOT_BYTES};
-use crate::protocol::{
-    MIN_BLOCK_OUTPUTS, STRANDS, SpendAges, coinbase_outputs, previous_period, subsidy,
-};
-use crate::transaction::{MAX_LEVEL, Transaction, WorkLevel};
+use crate::pool::{Ceilings, HEADER_BYTES, RENEWAL_BYTES};
+use crate::protocol::{MIN_BLOCK_OUTPUTS, STRANDS, SpendAges, subsidy};
+use crate::transaction::{MAX_LEVEL, Transaction, View, WorkLevel};
 use crate::{Hash, Result, require};
 
 pub const SLAVE_TARGET_BYTES: usize = 64 * 1024;
@@ -17,7 +15,6 @@ const SLAVE_HEADER: usize = 8 + 2 + 2; // height, transaction count, reserved
 const SUMMARY_HEADER: usize = size_of::<Hash>() + 2 + 4; // hash, payment and reward counts, image count
 // Every paid ticket carries ID and coverage. First use adds the signed
 // summary, a dedicated slave header, a length and the entire verified packet.
-#[cfg(feature = "paid-checkpoints")]
 pub(crate) fn checkpoint_bytes(receipt: Option<&crate::zerosync::Checkpoint>) -> usize {
     32 + 8
         + receipt.map_or(0, |p| {
@@ -85,15 +82,13 @@ impl Block {
 
 pub(crate) struct Packing<'a> {
     chain: Option<&'a crate::ledger::Ledger>,
-    pub(super) private_reserve: u64,
-    pub(crate) prover_bound: u64,
+    pub(super) renewals: Ceilings,
+    prover: u64,
     pub(super) height: u64,
     pub(crate) ages: SpendAges,
     pub(super) scale: DecimalScale,
-    pub(super) carry: u64,
     pub(super) bodies: Vec<Slave>,
     fee_budget: u64,
-    payment_outputs: usize,
     remaining: usize,
     weight: usize,
     baseline: usize,
@@ -107,52 +102,36 @@ impl<'a> Packing<'a> {
     pub(crate) fn for_ticket(
         chain: &'a crate::ledger::Ledger,
         proof_bytes: usize,
-        pays_prover: bool,
+        prover: u64,
     ) -> Self {
         // A ticket can reference a receipt without paying it on this strand.
-        let extra = proof_bytes + usize::from(pays_prover) * reward_bytes(chain.next_scale());
+        let extra = proof_bytes + usize::from(prover > 0) * reward_bytes(chain.next_scale());
         let limit = chain.weight_limit().saturating_sub(extra);
         let mut packing = Self::for_chain(chain, limit);
         packing.weight += extra;
-        if pays_prover {
-            packing.prover_bound = crate::protocol::MAX_PROVER_REWARD;
-        }
+        packing.prover = prover;
         packing
     }
 
     pub(crate) fn for_chain(chain: &'a crate::ledger::Ledger, limit: usize) -> Self {
         let height = chain.next_height();
-        let carry = if height - 1 == previous_period(height) {
-            0
-        } else {
-            chain.pool_balance(chain.height()).expect("retained tip")
-        };
-        let mut packing = Self::new(
-            height,
-            limit,
-            chain.weight_baseline(),
-            chain.next_scale(),
-            carry,
-        );
+        let mut packing = Self::new(height, limit, chain.weight_baseline(), chain.next_scale());
         packing.chain = Some(chain);
         packing
     }
 
-    fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale, carry: u64) -> Self {
-        let carry_bytes = usize::from(carry > 0) * SLOT_BYTES;
-        let fixed = EMPTY_MASTER + carry_bytes + SLAVE_HEADER + COINBASE_HEADER;
+    fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale) -> Self {
+        let fixed = EMPTY_MASTER + SLAVE_HEADER + COINBASE_HEADER;
         let weight = fixed + MIN_BLOCK_OUTPUTS * reward_bytes(scale);
         let remaining = limit.min(MAX_BLOCK_BYTES).saturating_sub(weight);
         Self {
             chain: None,
-            private_reserve: 0,
-            prover_bound: 0,
+            renewals: Ceilings::default(),
+            prover: 0,
             height,
             scale,
             ages: SpendAges::default(),
             bodies: Vec::new(),
-            payment_outputs: 0,
-            carry,
             fee_budget: u64::MAX - subsidy(height),
             remaining,
             weight,
@@ -187,29 +166,29 @@ impl<'a> Packing<'a> {
         {
             return false;
         }
-        let additional = usize::from(self.private_reserve == 0 && tx.is_renewal());
-        let start = self.bodies.is_empty() || self.current_bytes + bytes > self.target;
-        let mut cost = bytes + WIDTH * tx.images().count() + additional * SLOT_BYTES;
+        // The relay size includes proof bytes. They count against master
+        // weight once, but are never part of a slave's 64 KiB budget.
+        let Some(payload) = bytes.checked_sub(tx.limit_bytes()) else {
+            return false;
+        };
+        let first = self.renewals.minimum() == 0 && tx.is_renewal();
+        let start = self.bodies.is_empty() || self.current_bytes + payload > self.target;
+        let mut cost = bytes
+            + WIDTH * tx.images().count()
+            + usize::from(tx.is_renewal())
+            + usize::from(first) * RENEWAL_BYTES;
         if start {
             // Reserve the coinbase and room for one optional proof slave.
-            if self.bodies.len() + 1 + usize::from(cfg!(feature = "paid-checkpoints")) >= MAX_SLAVES
-            {
+            if self.bodies.len() + 2 >= MAX_SLAVES {
                 return false;
             }
             cost += SLAVE_HEADER + SUMMARY_HEADER;
         }
-        // Each added output can replace one already budgeted reward slot.
-        // At least one public reward output always remains.
-        let outputs = self.payment_outputs + tx.outputs().len();
-        let replaced = coinbase_outputs(self.payment_outputs) - coinbase_outputs(outputs);
-        let Some(cost) = cost.checked_sub(replaced * reward_bytes(self.scale)) else {
-            return false;
-        };
         if cost > limit.min(self.remaining) {
             return false;
         }
         let mut budget = self.budget;
-        budget.add(tx.work_level(), bytes, self.baseline);
+        budget.add(tx.work_level(), payload, self.baseline);
         let weight = self.weight + cost;
         if !budget.allows(weight, self.baseline) {
             return false;
@@ -218,16 +197,26 @@ impl<'a> Packing<'a> {
             let Some(chain) = self.chain else {
                 return false;
             };
-            let Ok(add) = tx.private_reserve(chain) else {
-                return false;
-            };
-            let Some(total) = self.private_reserve.checked_add(add) else {
-                return false;
-            };
-            if !chain.renewals_fit(total, self.ages, self.prover_bound) {
+            let mut next = self.renewals.clone();
+            if next
+                .include(
+                    tx.possible_sources(0),
+                    tx.fee(),
+                    tx.limit.as_ref().map(|p| p.upper),
+                    self.scale,
+                    |id| chain.renewal_source(id),
+                )
+                .is_err()
+            {
                 return false;
             }
-            self.private_reserve = total;
+            let Ok(high) = next.upper(self.scale) else {
+                return false;
+            };
+            if !chain.renewals_fit(next.minimum(), high, self.ages, self.prover) {
+                return false;
+            }
+            self.renewals = next;
         }
         self.budget = budget;
         self.weight = weight;
@@ -236,15 +225,13 @@ impl<'a> Packing<'a> {
                 height: self.height,
                 transactions: Vec::new(),
                 coinbase: None,
-                #[cfg(feature = "paid-checkpoints")]
                 evidence: None,
             });
             self.current_bytes = SLAVE_HEADER;
         }
         let last = self.bodies.last_mut().expect("started a slave");
-        self.payment_outputs = outputs;
         last.transactions.push(tx.clone());
-        self.current_bytes += bytes;
+        self.current_bytes += payload;
         self.remaining -= cost;
         self.fee_budget -= tx.fee();
         true

@@ -211,14 +211,7 @@ fn compute_bound(
             "reward differs from subsidy plus fees",
         )?;
         // Start warming up at the period boundary even for a short query.
-        period.advance_with_prover(
-            height,
-            master.spend_ages().reward,
-            master.reward(),
-            master.reward_outputs(),
-            0,
-            master.prover_reward(),
-        );
+        period.advance_master(master, 0);
         let limits = period.limits(chain, master)?;
         if use_bodies {
             // Keep the correct index even for pruned and pre-query heights.

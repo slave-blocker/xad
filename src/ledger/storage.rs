@@ -13,13 +13,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 // Old snapshots do not carry the same validation rules or pruned records.
-const FORMATS: (&[u8; 8], &[u8; 8]) = if cfg!(feature = "paid-checkpoints") {
-    (b"XADDEV28", b"XADLOC28")
-} else {
-    (b"XADDEV27", b"XADLOC27")
-};
-const MAGIC: &[u8; 8] = FORMATS.0;
-const LOCAL_MAGIC: &[u8; 8] = FORMATS.1;
+const MAGIC: &[u8; 8] = b"XADDEV30";
+const LOCAL_MAGIC: &[u8; 8] = b"XADLOC30";
 const COMPACT: u64 = 1 << 63;
 const PRUNED_PROOF: u64 = 1 << 62;
 const MAX_MANIFEST: u64 = (8 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
@@ -121,7 +116,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // Pruning removes the sender work and settlement proofs. The local pin
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
-    let domain = b"snapshot/compact/private-renewals/v15/2";
+    let domain = b"snapshot/compact/master-pools/v16";
     hash(domain, &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes])
 }
 
@@ -166,7 +161,6 @@ fn read_block(input: &mut impl Read, manifest: &mut Reader<'_>) -> Result<Stored
     )?;
     match kind {
         COMPACT => Ok(Stored::Compact(Arc::new(Compact::from_bytes(&bytes)?))),
-        #[cfg(feature = "paid-checkpoints")]
         PRUNED_PROOF => {
             let mut reader = Reader::new(&bytes);
             let block = Block::read_pruned(&mut reader)?;
@@ -190,7 +184,6 @@ impl Node {
             let chain = self.ledger(strand);
             (chain.window as u32).encode(&mut bytes);
             local |= chain.window != HISTORY_LIMIT;
-            #[cfg(feature = "paid-checkpoints")]
             {
                 (chain.zerosync_window as u32).encode(&mut bytes);
                 local |= chain.zerosync_window != super::DEFAULT_ZEROSYNC_WINDOW;
@@ -274,12 +267,10 @@ impl Node {
             None
         };
         let mut windows = [HISTORY_LIMIT; STRANDS];
-        #[cfg(feature = "paid-checkpoints")]
         let mut zerosync_windows = [super::DEFAULT_ZEROSYNC_WINDOW; STRANDS];
         if pins.manifest.is_some() {
             for i in 0..STRANDS {
                 windows[i] = u64::from(u32::decode(&mut manifest)?);
-                #[cfg(feature = "paid-checkpoints")]
                 {
                     zerosync_windows[i] = u64::from(u32::decode(&mut manifest)?);
                 }
@@ -301,7 +292,6 @@ impl Node {
             let count = u32::from_le_bytes(read(input)?) as usize;
             let mut chain = Ledger::start_replay(strand, boundary, pins.parents[i], count)?;
             chain.set_slave_window(windows[i])?;
-            #[cfg(feature = "paid-checkpoints")]
             chain.set_zerosync_window(zerosync_windows[i])?;
             for _ in 0..count {
                 chain.append_stored(read_block(input, &mut manifest)?, engine, now_sec)?;
@@ -310,7 +300,6 @@ impl Node {
                 !chain.replaying && chain.tip() == pins.tips[i],
                 "snapshot tip mismatch",
             )?;
-            #[cfg(feature = "paid-checkpoints")]
             chain.check_live_receipts()?;
             chain.check_supply()?;
             ledgers[i] = chain;

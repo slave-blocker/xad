@@ -260,7 +260,12 @@ impl Decode for Transaction {
                 possession,
             });
         }
-        let tx = Self { core, policy, auth };
+        let tx = Self {
+            core,
+            policy,
+            auth,
+            limit: None,
+        };
         tx.check_period()?;
         Ok(tx)
     }

@@ -13,11 +13,7 @@ pub const RESERVE: u64 = RETAIN * TAIL_SUBSIDY + crate::protocol::MAX_PROVER_REW
 pub const CAPACITY: u64 = 184_467_440_737;
 pub const RETAINED_LIMIT: u64 = CAPACITY - RESERVE;
 
-pub(crate) const INITIAL_PROVER_ROOM: u64 = if cfg!(feature = "paid-checkpoints") {
-    CAPACITY - HISTORY_LIMIT * INITIAL_SUBSIDY
-} else {
-    0
-};
+pub(crate) const INITIAL_PROVER_ROOM: u64 = CAPACITY - HISTORY_LIMIT * INITIAL_SUBSIDY;
 const _: () = assert!(INITIAL_PROVER_ROOM >= crate::protocol::MAX_PROVER_REWARD);
 
 /// Subsidies still due between the current tip and the next cut, inclusive.

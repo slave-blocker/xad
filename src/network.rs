@@ -2,7 +2,6 @@
 //! canonical wire bytes. There are no public network endpoints or background
 //! workers. The caller drives the monotonic relay clock and synchronization.
 mod templates;
-#[cfg(feature = "zerosync")]
 mod zerosync;
 use crate::block::{Block, SignedMaster, Slave};
 use crate::codec::{Decode, Encode};
@@ -22,7 +21,6 @@ pub struct Network {
     nodes: BTreeMap<Peer, Node>,
     links: BTreeMap<(Peer, Peer), u64>,
     clock: u64,
-    #[cfg(feature = "zerosync")]
     deliveries: BTreeMap<(Peer, Peer), zerosync::Deliveries>,
 }
 
@@ -78,11 +76,8 @@ impl Network {
     pub fn disconnect(&mut self, a: Peer, b: Peer) -> Result<()> {
         require(self.links.remove(&(a, b)).is_some(), "unknown link")?;
         self.links.remove(&(b, a));
-        #[cfg(feature = "zerosync")]
-        {
-            self.deliveries.remove(&(a, b));
-            self.deliveries.remove(&(b, a));
-        }
+        self.deliveries.remove(&(a, b));
+        self.deliveries.remove(&(b, a));
         self.node_mut(a)?.disconnect(b);
         self.node_mut(b)?.disconnect(a);
         Ok(())
@@ -378,7 +373,6 @@ impl Network {
     ) -> Result<SegmentReport> {
         let node = self.node(local)?;
         for master in node.ledger(strand).masters() {
-            #[cfg(feature = "paid-checkpoints")]
             if master.checkpoint_id() != [0; 32] {
                 let statement = node
                     .ledger(strand)
@@ -427,7 +421,6 @@ impl Network {
             self.links.contains_key(&(local, remote)),
             "unconnected peer",
         )?;
-        #[cfg(feature = "paid-checkpoints")]
         let previous = self.node(local)?.zerosync().map(|p| *p.chainwork());
         let changed = match strand {
             Some(s) if self.node(local)?.ledger(s).tip() == self.node(remote)?.ledger(s).tip() => {
@@ -435,7 +428,6 @@ impl Network {
             }
             _ => self.sync_blocks(local, remote, engine, now)?,
         };
-        #[cfg(feature = "paid-checkpoints")]
         if changed {
             if let Some(work) = self.node(local)?.zerosync().map(|p| *p.chainwork())
                 && previous.is_none_or(|old| work > old)
@@ -445,7 +437,6 @@ impl Network {
         }
         // A receipt can arrive after the last block. Its absence or
         // rejection never changes native admission or the sync result.
-        #[cfg(feature = "zerosync")]
         if self.fetch_zerosync(local, remote) == Ok(true) {
             let _ = self.relay_zerosync(local);
         }
@@ -478,7 +469,6 @@ impl Network {
                 omissions.extend(ours.omission(&block));
                 Ok(block)
             },
-            #[cfg(feature = "paid-checkpoints")]
             |master, index| self.request_slave(local, master, index),
             engine,
             now,

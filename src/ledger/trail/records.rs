@@ -3,14 +3,14 @@
 use super::super::Stored;
 use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
-use crate::protocol::{FIRST_PAYMENT_INDEX, OutputId, RingPolicy, coinbase_outputs, reward_share};
+use crate::protocol::{FIRST_PAYMENT_INDEX, MIN_BLOCK_OUTPUTS, OutputId, RingPolicy, reward_share};
 use crate::transaction::Transaction;
 use crate::{Error, RING_SIZE, Result, require};
 use std::sync::Arc;
 
 /// A pending payment or the local copy of an already checked payment.
 pub(in crate::ledger) struct Transfer {
-    pub(super) fee: u64,
+    pub(in crate::ledger) fee: u64,
     pub(super) policy: RingPolicy,
     pub(super) outputs: u8,
     pub(super) rows: Vec<Vec<OutputId>>,
@@ -177,6 +177,7 @@ impl Frame {
                 .ok_or(Error("miner fee overflow"))?;
             groups.push(Group {
                 end,
+                private_max: tx.limit.as_ref().map_or(0, |p| p.upper),
                 ..Default::default()
             });
             entries.push(Transfer::project(tx));
@@ -195,31 +196,30 @@ impl Frame {
     pub fn limits(
         &mut self,
         scale: crate::amount::DecimalScale,
-        mut nominal: impl FnMut(OutputId) -> Option<u64>,
-    ) -> Result<()> {
+        mut source: impl FnMut(OutputId) -> Option<crate::pool::Source>,
+    ) -> Result<crate::pool::Ceilings> {
+        let mut totals = crate::pool::Ceilings::default();
         for ordinal in 0..self.groups.len() {
             let tx = self.payment(ordinal);
             if tx.is_renewal() {
                 require(tx.count() == 1, "invalid renewal input count")?;
-                let maximum =
-                    crate::transaction::ring_reserve(tx.row(0), tx.fee(), scale, &mut nominal)?;
-                self.groups[ordinal].private_max = maximum;
+                let limit = self.groups[ordinal].private_max;
+                self.groups[ordinal].private_max = totals.include(
+                    tx.row(0),
+                    tx.fee(),
+                    (limit != 0).then_some(limit),
+                    scale,
+                    &mut source,
+                )?;
             }
         }
-        Ok(())
-    }
-
-    pub fn reserved(&self) -> Result<u64> {
-        self.groups.iter().try_fold(0u64, |sum, group| {
-            sum.checked_add(group.private_max)
-                .ok_or(Error("reservation overflow"))
-        })
+        Ok(totals)
     }
 
     pub fn read(
         stored: &Stored,
         scale: crate::amount::DecimalScale,
-        nominal: impl FnMut(OutputId) -> Option<u64>,
+        source: impl FnMut(OutputId) -> Option<crate::pool::Source>,
     ) -> Result<Self> {
         let master = stored.master();
         let mut groups = Vec::with_capacity(master.payment_count());
@@ -266,14 +266,26 @@ impl Frame {
             groups,
             debit: super::Spend::default(),
         };
-        frame.limits(scale, nominal)?;
+        let mut limits = master.pool().limits().iter();
+        for i in 0..frame.groups.len() {
+            if frame.payment(i).is_renewal() {
+                let proof = limits.next().ok_or(Error("missing renewal slot"))?;
+                frame.groups[i].private_max = proof.as_ref().map_or(0, |p| p.upper);
+            }
+        }
+        let totals = frame.limits(scale, source)?;
+        require(
+            limits.next().is_none()
+                && totals.minimum() == master.pool().renewal_minimum()
+                && totals.upper(scale)? == master.pool().renewal_ceiling(),
+            "payment trail differs from master renewal bounds",
+        )?;
         frame.check_totals(master)?;
         Ok(frame)
     }
 
     fn check_totals(&self, master: &crate::block::SignedMaster) -> Result<()> {
         let mut fees = 0u64;
-        let reserved = self.reserved()?;
         let mut count = 0usize;
         let mut solos = 0;
         for ordinal in 0..self.groups.len() {
@@ -284,18 +296,7 @@ impl Frame {
             count += tx.count();
             solos += usize::from(tx.is_renewal());
         }
-        let boundary = crate::protocol::previous_period(self.height);
-        let previous = master
-            .pool()
-            .deductions()
-            .find(|&(source, _)| source == boundary)
-            .map_or(0, |(_, amount)| amount);
-        require(
-            previous == reserved
-                && master.pool().has_reservations() == (reserved > 0)
-                && solos == master.renewal_count(),
-            "payment trail differs from master reservation",
-        )?;
+        require(solos == master.renewal_count(), "wrong renewal count")?;
         require(
             count == master.images().count(),
             "payment trail differs from master input count",
@@ -329,7 +330,7 @@ impl Frame {
     }
 
     pub fn reward_outputs(&self) -> usize {
-        coinbase_outputs(self.payment_outputs() as usize)
+        MIN_BLOCK_OUTPUTS
     }
 
     pub fn miner(&self, slot: u32) -> Option<u64> {

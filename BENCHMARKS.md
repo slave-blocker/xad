@@ -175,20 +175,21 @@ operation answers a different performance question.
 
 ### Capture and restore
 
-The timing example starts with 20 masters and a
-settled genesis receipt. The native snapshot occupied **385,170 bytes**
-plus **512 bytes** for validation pins.
+The v16 timing example starts with 20 masters and a settled genesis
+receipt. The native snapshot occupied **384,602 bytes** plus **512 bytes**
+for validation pins. The release test suite was running on a separate
+worker during this measurement.
 
 | Operation | Time | Sample |
 |---|---:|---|
-| Capture all eight tips for proving | 295 µs | Median of 101 runs |
-| Encode the native snapshot in RAM | 139.80 ms | Median of 101 runs |
-| Restore and validate the snapshot | 5.60 s | Single run |
-| Import and verify the successor receipt | 25.08 ms | Single run |
+| Capture all eight tips for proving | 417 µs | Median of 101 runs |
+| Encode the native snapshot in RAM | 208.96 ms | Median of 101 runs |
+| Restore and validate the snapshot | 5.45 s | Single run |
+| Import and verify the successor receipt | 42.77 ms | Single run |
 
 ### Fresh node sync
 
-**Median 6.250 seconds for 21 masters across all eight strands.** The
+**Median 6.332 seconds for 21 masters across all eight strands.** The
 proof covered 20 masters on seven strands. Strand 1 settled it with the
 21st master. Five fresh receivers each used one local peer and a warm
 RandomX engine.
@@ -201,14 +202,14 @@ production-length cutoff remains unmeasured.
 
 ### Generating receipts
 
-These two-thread CPU samples use the same guest. Both successors start
-from the same genesis receipt and cover masters on seven strands.
+These v16 CPU samples use one core and the same settled genesis receipt.
+Both runs checked the full 264,000-atom miner payment and the separate
+prover payment. The prover earned exactly 20 and 21 atoms respectively.
 
 | Receipt | SHA-256d search | Recursive proving | Packet bytes |
 |---|---:|---:|---:|
-| Genesis | 1.70 s | 106.98 s | 280,464 |
-| 20 new masters | 0.75 s | 164.18 s | 280,466 |
-| 21 new masters | 2.08 s | 155.52 s | 280,456 |
+| 20 new masters | 1.93 s | 453.42 s | 280,462 |
+| 21 new masters | 0.30 s | 440.05 s | 280,464 |
 
 The nonce search varies with luck and difficulty. Each recursive proof
 covers all eight tips. These samples give no steady-state proving rate.
@@ -253,7 +254,7 @@ cargo test --release --locked --offline --all-targets --all-features -- \
 
 | Checks under `tests/unit/` | Coverage |
 |---|---|
-| Master pools<br>`transaction/master/tests.rs` | One-Send renewals, optional limits, miner and ZeroSync rewards, replay and expiry |
+| Master pools<br>`pool/mod.rs` and `ledger/pools/tests.rs` | One-Send renewals, optional limits, miner and ZeroSync rewards, replay and expiry |
 | Payment privacy<br>`transaction/tests/privacy.rs` | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory range proofs and rejection of obsolete encodings |
 | Relay<br>`node/admission/tests.rs` | Signed payments with reserved bytes to simulate full queues |
 | Block packing<br>`block/packing/tests.rs` | The work level at each payment's last byte |

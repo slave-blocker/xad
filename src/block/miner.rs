@@ -54,9 +54,7 @@ impl Decode for Coinbase {
         let amount = u64::decode(input)?;
         let count = usize::from(u8::decode(input)?);
         require(
-            height != 0
-                && (1..=MIN_BLOCK_OUTPUTS + usize::from(cfg!(feature = "paid-checkpoints")))
-                    .contains(&count),
+            height != 0 && (MIN_BLOCK_OUTPUTS..=MIN_BLOCK_OUTPUTS + 1).contains(&count),
             "wrong coinbase output count",
         )?;
         let outputs = (0..count)
@@ -83,14 +81,11 @@ impl Slave {
         strand: Strand,
         miner: Address,
         total: u64,
-        count: usize,
         scale: DecimalScale,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self> {
-        require(
-            height > 0 && (1..=MIN_BLOCK_OUTPUTS).contains(&count),
-            "invalid reward allocation",
-        )?;
+        require(height > 0, "invalid reward height")?;
+        let count = MIN_BLOCK_OUTPUTS;
         let mut coinbase = Coinbase {
             strand,
             height,
@@ -108,7 +103,6 @@ impl Slave {
             height,
             coinbase: Some(coinbase),
             transactions: Vec::new(),
-            #[cfg(feature = "paid-checkpoints")]
             evidence: None,
         })
     }
@@ -117,13 +111,8 @@ impl Slave {
         self.coinbase.as_ref()
     }
 
-    pub(crate) fn check_coinbase(
-        &self,
-        strand: Strand,
-        total: u64,
-        count: usize,
-        prover: u64,
-    ) -> Result<()> {
+    pub(crate) fn check_coinbase(&self, strand: Strand, total: u64, prover: u64) -> Result<()> {
+        let count = MIN_BLOCK_OUTPUTS;
         let tx = self.coinbase().ok_or(Error("missing coinbase"))?;
         require(self.transactions.is_empty(), "mixed coinbase slave")?;
         require(
@@ -162,7 +151,6 @@ impl Slave {
     }
 }
 
-#[cfg(feature = "paid-checkpoints")]
 impl Coinbase {
     fn prover_output(
         &self,
@@ -189,7 +177,6 @@ impl Coinbase {
     }
 }
 
-#[cfg(feature = "paid-checkpoints")]
 impl Slave {
     pub(super) fn pay_prover(
         &mut self,

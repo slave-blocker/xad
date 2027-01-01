@@ -20,11 +20,8 @@ impl Network {
         remote: Peer,
         score: crate::relay::Reputation,
     ) -> impl Ord + use<> {
-        #[cfg(not(feature = "zerosync"))]
-        let _ = (local, remote);
         (
             Reverse(score.basis_points),
-            #[cfg(feature = "zerosync")]
             Reverse(self.checkpoint_service(local, remote)),
             Reverse(score.observations),
         )

@@ -531,7 +531,6 @@ impl Output {
         Self::reward_with(to, strand, amount, scale, random(rng))
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn prover_reward(
         to: Address,
         strand: Strand,

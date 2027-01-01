@@ -16,12 +16,32 @@ use std::collections::BTreeMap;
 pub(super) struct Witness {
     pub member: RingRecord,
     pub limit: u64,
+    // 0 for an only output, 1 or 2 for its position in a pair.
+    pub position: u8,
+}
+
+impl Witness {
+    pub fn source(self, id: OutputId) -> Option<crate::pool::Source> {
+        let index = id.index.checked_sub(u32::from(self.position == 2))?;
+        if self.position != 0 && index < crate::protocol::FIRST_PAYMENT_INDEX {
+            return None;
+        }
+        Some(crate::pool::Source {
+            first: OutputId {
+                height: id.height,
+                index,
+            },
+            pair: self.position != 0,
+            total: self.limit,
+        })
+    }
 }
 
 impl Encode for Witness {
     fn encode(&self, out: &mut Vec<u8>) {
         self.member.encode(out);
         self.limit.encode(out);
+        self.position.encode(out);
     }
 }
 
@@ -29,24 +49,41 @@ impl Decode for Witness {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let member = RingRecord::decode(input)?;
         let limit = u64::decode(input)?;
-        require(limit <= crate::amount::CAPACITY, "invalid nominal limit")?;
-        Ok(Self { member, limit })
+        let position = u8::decode(input)?;
+        require(
+            position <= 2 && limit <= crate::amount::CAPACITY,
+            "invalid nominal limit",
+        )?;
+        Ok(Self {
+            member,
+            limit,
+            position,
+        })
     }
 }
 
 impl Ledger {
     pub(super) fn witness(&self, id: OutputId, output: &crate::output::Output) -> Witness {
         let member = self.ring_record(id, output);
-        let limit = self
+        let src = self
             .trail
-            .source_limit(self, id)
-            .unwrap_or(crate::amount::CAPACITY);
-        Witness { member, limit }
+            .source(self, id)
+            .expect("indexed output of a validated master");
+        let position = if src.pair {
+            1 + (id.index - src.first.index) as u8
+        } else {
+            0
+        };
+        Witness {
+            member,
+            limit: src.total,
+            position,
+        }
     }
 }
 
 fn member_digest(id: OutputId, member: Witness) -> Hash {
-    hash(b"boundary/member", &[&id.bytes(), &member.bytes()])
+    hash(b"boundary/member/v16", &[&id.bytes(), &member.bytes()])
 }
 
 fn spend_digest(image: &Compressed) -> Hash {
@@ -71,9 +108,7 @@ fn side_marker() -> Hash {
 
 #[derive(Clone)]
 pub(super) struct Boundary {
-    #[cfg(feature = "paid-checkpoints")]
     pub(super) settled: Option<crate::zerosync::ReceiptRef>,
-    #[cfg(feature = "paid-checkpoints")]
     pub(super) checkpoint: Option<crate::zerosync::ReceiptRef>,
     pub strand: Strand,
     pub height: u64,
@@ -106,9 +141,7 @@ impl Boundary {
         }
         hashes.sort_unstable();
         Self {
-            #[cfg(feature = "paid-checkpoints")]
             settled: ledger.settled().cloned(),
-            #[cfg(feature = "paid-checkpoints")]
             checkpoint: ledger.current_receipt().cloned(),
             strand: ledger.strand(),
             height: ledger.height(),
@@ -129,7 +162,6 @@ impl Boundary {
         self.history.encode(out);
         self.pools.encode(out);
         self.raw_tip.encode(out);
-        #[cfg(feature = "paid-checkpoints")]
         {
             crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
             crate::zerosync::write_attachment(self.settled.as_ref(), out);
@@ -141,7 +173,7 @@ impl Boundary {
         let mut header = Vec::new();
         self.header(&mut header);
         hash(
-            b"boundary/private-renewals/v15/2",
+            b"boundary/master-pools/v16",
             &[&header, self.hashes.as_flattened()],
         )
     }
@@ -168,7 +200,8 @@ impl Boundary {
 
     pub fn check_witness(&self, id: OutputId, record: Witness) -> Result<()> {
         require(
-            (first_retained(self.height)..=self.height).contains(&id.height),
+            (first_retained(self.height)..=self.height).contains(&id.height)
+                && record.source(id).is_some(),
             "witness outside boundary",
         )?;
         require(
@@ -214,11 +247,8 @@ impl Decode for Boundary {
             payment: SPEND_AGE - payment,
         };
         let raw_tip = input.array()?;
-        #[cfg(feature = "paid-checkpoints")]
         let checkpoint = crate::zerosync::read_attachment(input)?;
-        #[cfg(feature = "paid-checkpoints")]
         let settled = crate::zerosync::read_attachment(input)?;
-        #[cfg(feature = "paid-checkpoints")]
         if let Some(proof) = &settled {
             require(
                 proof.paying_strand() == strand && checkpoint.is_some(),
@@ -237,9 +267,7 @@ impl Decode for Boundary {
             hashes.push(item);
         }
         let mut result = Self {
-            #[cfg(feature = "paid-checkpoints")]
             checkpoint,
-            #[cfg(feature = "paid-checkpoints")]
             settled,
             strand,
             height,

@@ -10,13 +10,9 @@ use risc0_zkvm::{ExecutorEnv, ExternalProver, Prover, ProverOpts, compute_image_
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-// Each request appends one record within the guest's batch limit.
-const _: () = assert!(super::protocol::MAX_BATCH >= 1);
-
 /// A frozen public view and the previous receipt. No wallet, private
 /// state, slave body or live node reference is needed while proving.
 pub struct ProvingRequest {
-    #[cfg(feature = "paid-checkpoints")]
     payee: [u8; super::protocol::paid::ADDRESS],
     view: View,
     timestamp: u64,
@@ -34,14 +30,10 @@ pub struct ProvingReport {
 impl Node {
     pub fn zerosync_request(
         &self,
-        #[cfg(feature = "paid-checkpoints")] address: crate::output::Address,
+        address: crate::output::Address,
     ) -> crate::Result<ProvingRequest> {
         self.ensure_running()?;
-        #[cfg(not(feature = "paid-checkpoints"))]
-        let prior = self.zerosync();
-        #[cfg(feature = "paid-checkpoints")]
         let prior = self.history.watermark();
-        #[cfg(feature = "paid-checkpoints")]
         let Some(previous) = prior else {
             // The first recursive statement always roots at native genesis,
             // even if the native network has already produced masters.
@@ -55,13 +47,7 @@ impl Node {
             });
         };
         let heights = self.checkpoint_heights(prior)?;
-        #[cfg(feature = "paid-checkpoints")]
         super::protocol::paid::paid_coverage(previous.heights(), &heights).map_err(crate::Error)?;
-        #[cfg(not(feature = "paid-checkpoints"))]
-        crate::require(
-            prior.map_or([0; 8], |p| *p.heights()) != heights,
-            "no new masters to checkpoint",
-        )?;
         let view = View {
             heights,
             tips: self.tips(),
@@ -78,7 +64,6 @@ impl Node {
             }
         }
         Ok(ProvingRequest {
-            #[cfg(feature = "paid-checkpoints")]
             payee: crate::codec::Encode::bytes(&address)
                 .try_into()
                 .map_err(|_| crate::Error("invalid payout address"))?,
@@ -93,12 +78,9 @@ fn mine(
     base: &State,
     view: View,
     timestamp: u64,
-    #[cfg(feature = "paid-checkpoints")] payee: &[u8; super::protocol::paid::ADDRESS],
+    payee: &[u8; super::protocol::paid::ADDRESS],
 ) -> Result<Record> {
-    #[cfg(feature = "paid-checkpoints")]
     let mut header = base.paid_template(&view, timestamp, payee)?;
-    #[cfg(not(feature = "paid-checkpoints"))]
-    let mut header = base.template(&view, timestamp)?;
     let bits = base.next_bits();
     for nonce in 0..=u32::MAX {
         header[80..].copy_from_slice(&nonce.to_le_bytes());
@@ -122,7 +104,6 @@ impl ProvingRequest {
         let mut builder = ExecutorEnv::builder();
         builder.segment_limit_po2(18).session_limit(Some(8 << 20));
         let mut previous_journal = genesis().journal(IMAGE.into()).to_vec();
-        #[cfg(feature = "paid-checkpoints")]
         previous_journal.resize(super::protocol::paid::PAID_LEN, 0);
         let mut state = if let Some(bytes) = self.previous {
             let (state, receipt) = verify_packet(&bytes)?;
@@ -133,25 +114,11 @@ impl ProvingRequest {
             genesis()
         };
         let start = Instant::now();
-        let row = mine(
-            &state,
-            self.view,
-            self.timestamp,
-            #[cfg(feature = "paid-checkpoints")]
-            &self.payee,
-        )?;
+        let row = mine(&state, self.view, self.timestamp, &self.payee)?;
         let search = start.elapsed();
         builder.write_slice(&previous_journal);
-        #[cfg(feature = "paid-checkpoints")]
-        {
-            builder.write_slice(&self.payee).write_slice(&row.bytes());
-            state.paid_append(row, &self.payee)?;
-        }
-        #[cfg(not(feature = "paid-checkpoints"))]
-        {
-            builder.write_slice(&[1u32]).write_slice(&row.bytes());
-            state.append(row)?;
-        }
+        builder.write_slice(&self.payee).write_slice(&row.bytes());
+        state.paid_append(row, &self.payee)?;
         let env = builder.build()?;
         let prover = ExternalProver::new("ipc", r0vm);
         let start = Instant::now();
@@ -162,7 +129,6 @@ impl ProvingRequest {
             user_cycles: info.stats.user_cycles,
             total_cycles: info.stats.total_cycles,
         };
-        #[cfg(feature = "paid-checkpoints")]
         ensure!(
             info.receipt.journal.bytes.as_slice() == state.paid_journal(IMAGE.into(), &self.payee),
             "wrong paid checkpoint journal"

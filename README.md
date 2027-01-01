@@ -13,13 +13,13 @@ The console opens no network sockets.
 - 📨 **Pay an offline recipient.** Each input puts the real source in a ring with 15 decoys. The recipient scans for the payment later.
 - ⛏️ **Mine across eight strands.** The last three bits of a successful RandomX ticket select the strand. Each strand targets one master block every two minutes.
 - ✂️ **Renew before expiry.** Each strand periodically discards old blocks. Renew an old receipt privately on your own before the cutoff.
-- 🧮 **Check the supply.** Nodes track public backing in whole atoms. Wallets decrypt individual payments and renewals.
+- 🧮 **Check the supply.** Anyone can check issuance and balance ranges in whole atoms. Wallets decrypt their own amounts.
 
 [Run XAD](#build-and-run) · [Payment sizes](#transaction-sizes) · [Node and wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md) · [Security limits](#security-disclaimer)
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. The v15 node rejects older payments. Keep old snapshots,
+> chain. The v16 node rejects older masters. Keep old snapshots,
 > validation pins, payment bodies and wallets with pending swaps separate.
 > Use the same version on every node in a test network.
 
@@ -29,7 +29,7 @@ Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
 On x86-64 Ubuntu 24.04 or Linux Mint 22, install the system dependencies
 with `sudo apt install git build-essential librandomx-dev`.
 
-The console keeps its data under `.xad-expiry/private-renewals-v15/`.
+The console keeps its data under `.xad-expiry/master-pools-v16/`.
 Build it from the repository root. If the
 [locked dependencies](Cargo.lock) are already cached, you can add
 `--offline` to the build command.
@@ -54,18 +54,21 @@ quit
 
 `status` shows strands 0 through 7. On an empty queue, the two relay
 quotes on strand 2 should be **one atom** and **two atoms**. `supply all`
-replays the eight ledgers and totals their public backing. The last query
+replays the eight ledgers and totals the lower and upper bounds. The last query
 rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut).
 
 ## What keeps the supply in check?
 
-Each ordinary debit has a one-use serial. The payment proof ties it to a
-ring member and checks that the inputs cover the outputs and fee exactly.
-Each strand tracks public backing for two periods. For a renewal it
-takes the largest of the 16 public input limits and transfers that much
-backing between periods. This limit can exceed every actual input value.
-That can leave too little backing for a later renewal, even when the owner
-has enough money.
+Each debit has a one-use serial. The payment proof checks that the
+inputs cover the outputs and fee. A renewal moves the same hidden
+amount out of the old pool and into the current one. A miner can
+update both commitments from the signed payments alone.
+
+**Only miners and qualifying ZeroSync provers earn rewards.** Miner
+fees are public. The master pays nothing for a conservation proof.
+The public accounting tracks a range for each pool. A decoy worth
+200 atoms no longer makes a 100-atom renewal spend 200 atoms of
+public backing. Tight capacity can still prevent a renewal.
 
 The eight strands together have a **147,573,952.5896 XAD** ceiling on live
 backing. Expiry and reductions make room for ongoing issuance. There is
@@ -81,7 +84,7 @@ public backing.
 
 ## Transaction sizes
 
-The node and wallet use **v15**. Plain payments have four fixed signed
+The v16 node keeps the **v15 payment format**. Plain payments have four fixed signed
 lengths, including every mandatory proof and signature. Change counts as
 an output. Sending a different amount with the same shape keeps the same
 size.
@@ -105,10 +108,11 @@ Then use `renew alice 2 HEIGHT INDEX` for self-payment or append `bob`
 to send the new receipt to Bob. The owner signs alone. The 15 decoy
 owners and recipient can all be offline. The fee starts at two atoms.
 
-The signed renewal is **10,414 bytes**, or **15,306 bytes** when the old
-amount needs conversion after a reduction. Its public fields include the
-ring, fee and renewal marker. Known source amounts can still reveal the
-payment by inference. [Read the rules and limits](src/transaction/RENEWALS.md).
+The signed renewal is **10,414 bytes**, or **15,306 bytes** after a
+reduction. When the ring’s upper bound would use too much room, the
+wallet can attach a **1,049-byte** proof in the same submission. The
+miner puts that proof in the master. No second signature is needed.
+[Read the rules and limits](src/transaction/RENEWALS.md).
 
 ### Which amounts can an observer see?
 
@@ -121,19 +125,14 @@ involved. An observer does not see those private wallet records.
 |---|---|---|
 | Miner payout | The miner receives 16,500 | The payout is 16,500 |
 | Payment in month eight | Bob receives 10,000 and the miner keeps 6,499 in change | Fee 1, two outputs sharing 16,499, and 16 ring members |
-| Bob renews in the next period | Bob spends 10,000 and receives 9,998 | Fee 2, one output, 16 ring members and a backing transfer of 16,499 |
-| After the cutoff | Bob can recover 9,998 with his keys | The new receipt has an upper limit of 16,497 |
+| Bob renews in the next period | Bob spends 10,000 and receives 9,998 | Fee 2, one output, 16 ring members and a gross range of 3 to 16,498 |
+| After the cutoff | Bob can recover 9,998 with his keys | The new receipt has an upper limit of 16,496 |
 
-The public limit can cover the entire earlier payment, even though its
-two outputs must both be positive. The [master](src/ledger/LIVE_SUPPLY.md)
-subtracts 16,499 from the old period and adds 16,499 to the new one.
-That moves the maximum backing that could be needed past the cutoff.
-Only the subsidy and any checkpoint award create new money. The payment
-proof separately checks that Bob’s 9,998 and the miner’s fee of 2 use
-exactly 10,000. Nobody receives the 6,499 difference as an extra output.
-The exact split and renewal amount are omitted. Other information may
-still give them away. To try other amounts, open the local example in
-`research/renewal-inference/amounts.html`.
+Each output in the split needs at least one atom. Either can therefore
+hold at most 16,498. The [master](src/ledger/LIVE_SUPPLY.md) commits to
+the 10,000 actually moved. The public upper bound is a limit, never an
+extra credit. A full replay can sometimes narrow the range to a single
+value. For example, all eligible inputs might be equal public rewards.
 
 ### Sender work and fees
 
@@ -190,29 +189,26 @@ Unit tests mirror the source tree. For example, the wallet checks for
 
 ### Zero-knowledge master pools
 
-The [one-Send implementation](src/transaction/master/README.md) lives in
-the same Rust crate as the wallet. It tests how a miner can update two
-hidden balances without asking the sender for a second signature. The
-node still uses v15 public reservations.
-
-With the local tests restored, run the master accounting checks only.
+The [accounting rules](src/ledger/LIVE_SUPPLY.md) apply to every master.
+With the local tests restored, exercise the hidden transfers, the last
+atom of available room and replay after pruning.
 
 ```sh
-cargo test --release --locked --offline --features experimental-master-pools \
-  --lib transaction::master:: -- --test-threads=1
+cargo test --release --locked --offline --lib -- --test-threads=1 \
+  pool:: ledger::pools:: ledger::live:: transaction::renewal::
 ```
 
 ## Verify the payment sizes
 
 With the [local files](#local-tests-and-research) installed, run the payment tests.
 They check all four lengths, reject malformed encodings and exercise
-different amounts and rings. The v15 suite also verifies the payments
+different amounts and rings. The suite also verifies the payments
 in a fresh process.
 
 ```sh
 cargo test --release --locked --offline --lib transaction::tests::privacy
 cargo test --release --locked --offline --lib -- --test-threads=1 \
-  solo_renewal private_renewal private_reservations
+  solo_renewal private_renewal one_send_limit
 ```
 
 For a complete payment from wallet creation through mining and sync between
@@ -225,7 +221,7 @@ Fixed lengths still reveal the number of inputs and outputs. Ring members,
 fees and work levels are public. If all possible inputs have the same
 known value, an observer can infer the total after fees.
 
-Nodes check [public backing balances](src/ledger/LIVE_SUPPLY.md) and can
+Nodes check [public balance bounds](src/ledger/LIVE_SUPPLY.md) and can
 [halt on verified evidence](GUIDE.md#reporting-a-verified-failure) across
 all eight strands. Detecting every instance of hidden inflation under
 total cryptographic failure and proving every forged authorization

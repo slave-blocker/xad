@@ -2,14 +2,14 @@
 
 [Back to XAD](README.md) · [Benchmarks and tests](BENCHMARKS.md)
 
-The examples use the v15 node. Start with [a fresh local chain](#build-and-run).
+The examples use the v16 node. Start with [a fresh local chain](#build-and-run).
 The first session needs no wallet. The payment and renewal examples assume
 you already have mature test funds on the selected strand.
 
 [Sizes](#transaction-sizes) · [Run XAD](#build-and-run) · [Pay](#paying-an-offline-recipient) · [Fees](#sender-work-and-fees) · [Mine](#protocol) · [Expiry](#when-do-my-coins-expire) · [Renew](#renewing-a-balance) · [Swap](#wallets-and-swaps) · [ZeroSync](#zerosync-across-eight-strands) · [Supply](#supply-and-storage) · [Security](#security-disclaimer)
 
 <a name="transaction-sizes"></a>
-## 📏 Four fixed transaction sizes in v15
+## 📏 Four fixed transaction sizes in the v15 payment format
 
 A plain payment has one exact length for each combination of inputs
 and outputs, including change. The signed size includes every mandatory
@@ -78,11 +78,11 @@ cargo test --release --locked --offline --jobs 1 --lib wallet_to_block -- --igno
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. Upgrade every node together. v15 rejects older transaction formats.
-> Keep earlier snapshots, validation pins, payment bodies and wallets
-> with saved pre-v15 swap funding transactions separate.
-> The default paid network also requires dedicated ZeroSync proof slaves
-> and the [current checkpoint verifier](zerosync/PAID.md).
+> chain. Upgrade every node together. Each node requires the v16 master
+> format, dedicated proof slaves for new checkpoints and the
+> [current verifier](zerosync/PAID.md). Keep old snapshots, validation
+> pins and wallets with pending swaps separate.
+
 > The console simulates peers in one process with no network sockets.
 
 Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
@@ -98,7 +98,7 @@ cargo build --release --locked --offline
 ./target/release/xad shell
 ```
 
-The console uses `.xad-expiry/private-renewals-v15/`. Node 0 starts with mining off. You can try these commands without a wallet.
+The console uses `.xad-expiry/master-pools-v16/`. Node 0 starts with mining off. You can try these commands without a wallet.
 
 | At the `xad>` prompt | What to look for |
 |---|---|
@@ -107,7 +107,7 @@ The console uses `.xad-expiry/private-renewals-v15/`. Node 0 starts with mining 
 | `relay 2 18720` | A two-atom quote for 2 → 2 on the same queue |
 | `scale 2 691200` | The final 26.4000 XAD subsidy before the first cut |
 | `scale 2 after-cut` | Block 1 again, now paying 0.6000 XAD |
-| `supply 2 live` | The actual [public balances](#checking-live-supply-after-a-cut) on strand 2 |
+| `supply 2 live` | The [public balance ranges](#checking-live-supply-after-a-cut) on strand 2 |
 | `help` or `quit` | List commands or leave the console |
 
 The `relay` and `scale` commands preview the rules without sending a
@@ -258,7 +258,7 @@ on each strand allow no ordinary payments. This startup rule runs once.
 | First 691,200 masters | 26.4000 XAD | 19,008 | 152,064 |
 | Every master thereafter | 0.6000 XAD | 432 | 3,456 |
 
-On the default network a single coinbase splits the subsidy and miner
+A single coinbase splits the subsidy and miner
 fees across **16 outputs** as evenly as whole atoms allow. A positive
 [prover reward](#who-gets-paid-for-a-proof) adds a 17th output for the
 address in the proof. The table counts only miner subsidies.
@@ -327,11 +327,11 @@ renewal marker. The receiver decrypts and checks the exact amount, even
 after restoring a backup made before payment, as long as the new output
 is still retained and the wallet has its keys.
 
-The node reserves backing for the largest eligible input in the ring.
-This can use more budget than the actual transfer. **Renew early and
-check confirmation.** A signed receipt can still fail to fit, and there
-is no fallback that discloses the amount.
-[Protocol and test cases](src/transaction/RENEWALS.md)
+If a ring includes a large decoy and little room remains, the wallet
+can prove the renewal fits a smaller public limit. It does this before
+sending. The limit proof adds 1,049 bytes to relay and master weight.
+**Renew early and check confirmation.** Another renewal or a prover
+award may use the available room first. [How renewal works](src/transaction/RENEWALS.md)
 
 ### How does a cutoff happen?
 
@@ -390,7 +390,7 @@ can check `locked amount = new credit + fee`.
 <details>
 <summary>🔐 Wallet files and recovery</summary>
 
-Keep `.xad-expiry/private-renewals-v15/` private. The [wallet](src/wallet/vault.rs) stages
+Keep `.xad-expiry/master-pools-v16/` private. The [wallet](src/wallet/vault.rs) stages
 encrypted data in `.pending` before replacing `.current` and keeps one
 `.previous` backup. An interrupted save can leave a staging file that
 blocks another save. Preserve all three files. A backup can lack recent
@@ -409,7 +409,7 @@ mining ticket. RandomX still selects the strand and determines native
 [fork choice](src/node/choice.rs).
 
 **Measured on a short history.** In five [fresh-node runs](BENCHMARKS.md#fresh-node-sync),
-the median time to sync 21 masters across eight strands was **6.250 seconds**.
+the median time to sync 21 masters across eight strands was **6.332 seconds**.
 Each run used one local peer and a warm RandomX engine. The timer covered
 receipt verification and native replay. It excluded mining and proof
 generation. A full post-cut history remains unmeasured.
@@ -470,32 +470,37 @@ open wallet. Proving is manual. [Checkpoint rules and payouts](zerosync/PAID.md)
 
 ### Checking live supply after a cut
 
-Run `supply all` for the total live backing across the eight local tips
-and its **147,573,952.5896 XAD** ceiling. Run `supply 2` for strand 2's
-retained issuance, remaining backing and latest cutoff losses.
-Both commands replay the public master amounts from genesis or the
-retained boundary and compare the result with the node's accounts.
+Run `supply all` to see the range of live backing across the eight
+local tips. Together they have a **147,573,952.5896 XAD** ceiling.
+Run `supply 2` for strand 2’s miner and prover issuance, the limits on
+remaining and expired balances and the latest reduction. The node
+replays the signed masters from genesis or the pinned boundary and
+compares the result with its accounts.
 
-Run `supply 2 live` to rebuild strand 2's public balance from retained
-masters. Each strand tracks one pool for the previous period and one
-for the current period. A renewal transfers a public reservation between
-them. The miner receives the exact fee. Neither pool may go negative.
+Run `supply 2 live` to use only retained masters. This can give a wider
+range when the initial balance is unknown. A renewal moves the same
+hidden amount from the old pool to the new pool. It cancels out in
+their sum. The previous period’s imports can still affect that sum.
 
 ```text
-live backing = retained miner and prover subsidies
-             + reservations imported from discarded history
+live backing = retained miner and prover issuance
+             + value renewed from discarded history
              − reduction at the retained cut
 ```
 
-Transfers between two visible periods cancel out. Each strand caps live
-backing at **18,446,744.0737 XAD**. The paid network reserves 207,360 XAD
-for the next period’s miner subsidies and 1,935.36 XAD for one maximum-span
-proof. A private reservation must leave room for all scheduled subsidies
-through the cut. The node refuses a reservation that would force a
-reduction based on an unknown exact amount.
+Each strand caps live backing at **18,446,744.0737 XAD**. At a cut it
+keeps room for 207,360 XAD of tail mining rewards and 1,935.36 XAD
+for one maximum-span proof. Every accepted renewal must leave room
+for scheduled miner rewards through the next cut. This keeps the
+reduction calculable from public issuance.
 
-Public backing can include unused capacity, immature funds and rounding
-residue. It does not reveal the sum of private wallet balances.
+The report also counts masters where some combination of the public
+ranges could overdraw a pool. A positive count means the payment
+records matter to the funding argument. It does not show inflation.
+
+Wallet balances can be lower because of expiry and rounding. Some
+receipts may still be immature.
+
 [Public pool arithmetic](src/ledger/LIVE_SUPPLY.md) ·
 [From a debit serial to the supply ceiling](src/ledger/CONSERVATION.md)
 
@@ -544,7 +549,7 @@ ceiling.
 | [CLSAG on Curve41417](src/crypto/clsag.rs) | Ring authorization and key images for detecting repeated spends |
 | [Commitments and Bulletproofs+](src/crypto/range.rs) | Commitment balance including the public fee, and amount ranges |
 | [Ordinary payments and swap funding](src/transaction/fail_stop/funding/compact.rs) | Selected credits match one-use serials and balance against outputs plus fee |
-| [Private renewal](src/transaction/expiry.rs) | One older input funds a new receipt plus the fee. The ring sets the public reservation. |
+| [Private renewal](src/transaction/expiry.rs) | One older input funds a new receipt plus the fee. The ring and any attached limit proof bound the debit. |
 | [Claims and refunds](src/transaction/fail_stop/funding/compact.rs) | The named lock is consumed once and its binding matches the new credit plus fee |
 | [Public accounting](src/ledger/pools.rs) | Only scheduled miner subsidies and eligible prover payments add issuance |
 

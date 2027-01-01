@@ -8,7 +8,7 @@ use crate::{Error, Result, require};
 
 /// Gross debit minima in the units of the master that paid them.
 /// Private renewals contribute their fee and one guaranteed net atom.
-/// Exact deductions of public backing are in the signed master.
+/// The signed master limits the combined renewal amount.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Spend {
     pub previous: u64,
@@ -61,6 +61,14 @@ impl SpendPool {
         require(
             spend.current_minimum <= self.current_ceiling,
             "debit exceeds current spend pool",
+        )?;
+        let required = u128::from(spend.previous)
+            + u128::from(spend.current_minimum)
+            + u128::from(self.locked_rewards)
+            + u128::from(self.locked_payments_minimum);
+        require(
+            required <= u128::from(self.backing),
+            "combined debits exceed backing",
         )
     }
 }
@@ -92,15 +100,13 @@ impl Trail {
         pools: &PoolLedger,
     ) -> Result<SpendPool> {
         let boundary = previous_period(next_height);
-        let backing = pools.supply().remaining;
-        let previous_ceiling = pools.pool_balance(boundary).unwrap_or(0);
+        let backing = pools.supply().remaining.high;
+        let previous_ceiling = pools.previous().high;
         let mut pool = SpendPool {
             next_height,
             backing,
             previous_ceiling,
-            current_ceiling: backing
-                .checked_sub(previous_ceiling)
-                .ok_or(Error("excess previous backing"))?,
+            current_ceiling: pools.current().high,
             ..SpendPool::default()
         };
         let scale = pools.scale(next_height);

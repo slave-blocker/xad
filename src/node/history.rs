@@ -82,7 +82,6 @@ impl History {
         Ok(history)
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn from_checkpoint(
         ledgers: [Ledger; STRANDS],
         proof: &crate::zerosync::Checkpoint,
@@ -134,7 +133,6 @@ impl History {
             for (index, master) in chain.masters().enumerate() {
                 let covered = index < authenticated[chain.strand().index()];
                 require(self.ready(master), "unknown ticket side reference")?;
-                #[cfg(feature = "paid-checkpoints")]
                 if master.checkpoint_id() != [0; 32] {
                     let proof = chain
                         .checkpoint_at(master.height())
@@ -240,7 +238,6 @@ impl History {
         // difficulty-weighted rule cannot vouch for a ten-confirmation release.
         // Paid snapshots also pin every signed tip, transitively binding
         // checkpoint IDs and lags whose side parents may expire later.
-        #[cfg(feature = "paid-checkpoints")]
         for tip in self.tips() {
             bytes.extend_from_slice(&tip);
         }
@@ -265,7 +262,7 @@ impl History {
         (self
             .chains
             .iter()
-            .any(|l| l.needs_side_pins() || (cfg!(feature = "paid-checkpoints") && l.floor() != 0))
+            .any(|l| l.needs_side_pins() || l.floor() != 0)
             || self.older.iter().any(|set| !set.is_empty()))
         .then(|| (self.floors, self.side_digest()))
     }
@@ -288,7 +285,6 @@ impl History {
     pub fn append(&mut self, block: Block, engine: &mut impl VerifyWork, now: u64) -> Result<()> {
         let strand = block.strand();
         require(self.ready(block.master()), "unknown ticket side reference")?;
-        #[cfg(feature = "paid-checkpoints")]
         {
             if let Some(proof) = self
                 .ledger(strand)
@@ -372,12 +368,7 @@ impl History {
         fork: &Fork,
         peer: Option<&Self>,
         mut fetch: impl FnMut(Strand, u64) -> Result<Block>,
-        #[cfg(feature = "paid-checkpoints")] mut fetch_receipt: impl FnMut(
-            &SignedMaster,
-            usize,
-        ) -> Result<
-            crate::block::Slave,
-        >,
+        mut fetch_receipt: impl FnMut(&SignedMaster, usize) -> Result<crate::block::Slave>,
         engine: &mut impl VerifyWork,
         now: u64,
     ) -> Result<Self> {
@@ -389,7 +380,6 @@ impl History {
             {
                 next.ledger_mut(s)
                     .begin_branch(fork.ancestors[i], fork.heights[i])?;
-                #[cfg(feature = "paid-checkpoints")]
                 next.ledger_mut(s)
                     .recover_live_receipts(&mut fetch_receipt)?;
                 let kept = next.ledger(s).masters().len();

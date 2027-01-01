@@ -107,7 +107,6 @@ impl MergeRequest {
         }
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn bind_checkpoint(&mut self, node: &crate::node::Node) -> Result<()> {
         self.candidate.bind_checkpoint(node)
     }

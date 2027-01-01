@@ -1,4 +1,4 @@
-# From one debit to eight public balances
+# From one debit to eight supply limits
 
 A serial answers **can this source pay twice?** The amount equations answer
 **how much can it pay?** The public accounts answer **how much backing
@@ -7,8 +7,10 @@ sources cannot establish the amount of a private receipt by itself.
 
 The [local research archive](../../README.md#local-tests-and-research) contains
 the report and proofs for the original serial accounting model.
-The Lean model in `research/renewal-inference/Reservation.lean`
-separates the public backing in v15 from the exact hidden transfers.
+The model in `research/zero-knowledge-pools/` studies the bounds on
+hidden transfers and the information a replay can reveal.
+The local `Maturity.lean` model checks how locked subsidies change the
+renewal limit and when a single sender can use the available room.
 These models assume checked equations and records. They do not certify
 the Rust implementation or every cryptographic assumption.
 
@@ -25,14 +27,14 @@ Also assume the monetary equations bind each accepted credit to one
 integer value, each debit consumes a distinct valid source, and the
 public limit for every ring position covers its true value. Under these
 conditions the total outstanding credits on a strand are bounded by the
-sum of the public budgets. Who can authorize a spend, privacy and renewal
+upper limit on combined backing. Who can authorize a spend, privacy and renewal
 availability are separate questions.
 
 The [payment verifier](../transaction.rs) checks the [range proof](../crypto/range.rs)
 and the [monetary proof](../transaction/fail_stop/funding/compact.rs)
 separately. The earlier theorem uses a fixed, nondegenerate
 amount encoding in `research/serial-conservation/Xad/Encoding.lean`.
-The reservation argument below assumes valid funding relations.
+The interval argument below assumes valid funding relations.
 
 There is a separate, unconditional integer identity **for the public
 accounts** given the public inputs. If history can be substituted, an
@@ -157,60 +159,64 @@ bounded by strand capacity `C`. The intermediate values satisfy
 
 ## 3. Induct over the public accounts
 
-Let `P,Q` be the previous and current public budgets, `D` the sum of
-renewal reservations, `M` the actual converted amounts spent in those
-renewals, `F` all transaction fees and `J` authorized issuance.
-The [miner schedule](../protocol.rs) pays 264,000 atoms at
-heights 1 through 691,200 and 6,000 per master thereafter. On the paid
-network, [coverage](../zerosync/consensus.rs) is recomputed against the
-ticket's eight histories and the prior settled checkpoint. The
-[paying strand](checkpoints.rs) checks that the amount is zero or the
-eligible new coverage, at one atom per master. A public balance replay
-checks the numerical bounds and reserve. Authenticating checkpoint
-history and eligibility also requires the consensus checks.
+Let `P` and `Q` be the older and current backing at a particular
+opening of the commitments. Let `M` be the exact sum renewed in one
+master after any conversions. Let `F` be the validated fees and `J`
+the authorized issuance. The [miner](../protocol.rs) earns 264,000
+atoms at heights 1 through 691,200 and 6,000 per master thereafter,
+plus `F`. The [checkpoint verifier](../zerosync/consensus.rs) checks
+any award against all eight ticket histories and the prior settlement.
+Only the [paying strand](checkpoints.rs) pays for new coverage.
+The public counters alone cannot authenticate that history.
 
-[Block validation](../block.rs) recomputes the signed fees and each
-[reservation](../transaction/expiry.rs) from the payment bodies and
-authenticated sources. For an eligible source, conversion rounds down
-and is monotonic. Taking the maximum over its ring therefore ensures
-`M ≤ D` under the source-limit assumption. The [pool transition](pools.rs)
-checks ordered positive deductions, the full current carry, maturity
-holds, `D ≤ P` and `F ≤ Q + D`.
+[Block validation](../block.rs) recomputes the signed fees, aggregate
+commitment and limits from the bodies. Each renewed receipt contributes
+at least its fee plus one. Floor conversion is monotone. For a pair of
+positive outputs with a shared nominal limit `S`, either alone can
+contribute at most `floor(r × (S − 1))`, where `r` is the conversion
+ratio. Together they contribute at most `floor(r × S)` and at most
+twice the single limit. The [split calculation](../pool/splits.rs)
+uses these two increments once per distinct group. The largest `n`
+increments cover any assignment of `n` distinct inputs. The sum of
+the individual row ceilings also covers that assignment, so the
+smaller of the two bounds is safe under the stated assumptions.
+
+Count each unconsumed credit at its effective value. Ordinary payments
+replace current inputs by new credits less fees. Renewals remove `M`
+of old claims and create `M` less their fees in current claims. The
+miner receives every fee once. Before expiry the exact balances obey
 
 ```text
-P' = P − D
-Q' = Q + D + J
+P' = P − M
+Q' = Q + M + J
+P' + Q' = P + Q + J
 ```
 
-Count each unconsumed credit at its effective value, even if nobody can
-spend it. Ordinary payments replace current inputs by outputs less their
-fees. Renewals remove `M` from the old claims and create current claims
-less their fees. The miner receives the subsidy plus `F`. This changes
-the total by precisely `J` and the current claims by `M + J`. Hence
-current claims remain bounded by `Q'` and all claims by `P' + Q'`.
-**Old claims can exceed `P'`.** The excess reservation `D − M` has
-moved to the current budget. The node never issues it to a wallet.
+The [ledger](pools.rs) combines the lower and upper limits on cumulative
+renewals with the common opening range. Distinct mature sources ensure
+the true cumulative amount fits the available opening. Intersecting
+the upper bound with that opening cannot exclude the real value.
+A lower bound that exceeds the opening is a contradiction. Bounding
+the total uses the opening plus issuance, so choosing the maximum
+of each pool independently cannot inflate the total.
 
-At a cut, old claims cease to be spendable and `E = P'` of public backing
-expires. Only current credits survive. A period containing reservations
-must leave room for every scheduled miner subsidy up to the cut. Its
-reduction `R` is zero. In the general transition `R = max(0, Q' − RETAINED_LIMIT)`.
-If a reduction applies, individual conversions round down, so the sum of
-floors is at most the floor of the sum. The new budgets are `(Q' − R, 0)`.
-At the first seal and between cuts, `E = R = 0`. The public stock check
-uses u128 atoms and this step’s losses.
+At the cut `E = P'` expires. Active renewals must leave room for every
+scheduled miner reward through the cut. In that case the reduction
+`R` is zero. Otherwise the surviving pool contains only public issuance
+and `R = max(0, Q' − RETAINED_LIMIT)`. Each surviving receipt rounds
+down separately. Their sum cannot exceed the floor of their combined
+value. The next opening is `Q' − R`, with no current balance yet.
 
 ```text
 old backing + J = new backing + E + R
 ```
 
-All changes are staged. An invalid debit, credit, reserve or arithmetic
-result discards the candidate. A valid transition satisfies the identity
-by substitution, including on the last permissible renewal. The
-[retained audit](LIVE_SUPPLY.md) recomputes the surviving stock before
-discarding history. Spent markers outlive every source they retire.
-A reorganization applies the same argument to the replacement branch.
-Local pruning relies on the exact previously validated records.
+Between cuts `E = R = 0`. The identity applies to each consistent
+opening. A header can bound `E` even when its exact value is unknown.
+The [retained audit](LIVE_SUPPLY.md) compares both the old and surviving
+periods before discarding data. Spent markers outlive every source
+they retire. A reorganization applies the same checks to the replacement
+branch. Local pruning relies on the previously validated records.
 
 The [capacity](../amount.rs) is 184,467,440,737 atoms per strand.
 Eight times that at 10,000 atoms per XAD gives **147,573,952.5896 XAD**.
@@ -249,15 +255,13 @@ repository's Rust toolchain and cached dependencies.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
-cargo test --release --locked --offline --lib signed_master_cannot_invent
+cargo test --release --locked --offline --lib rejected_money_never_changes_the_parent
 cargo test --release --locked --offline --lib -- ledger::pools:: ledger::live:: ledger::trail::
 cargo test --release --locked --offline --lib -- transaction::tests::privacy transaction::fail_stop::funding::compact::digits::
 cargo test --release --locked --offline --lib wallet_to_block -- --ignored --test-threads=1
 ```
 
-The signed master test changes both sides
-of a carry by one atom and checks that the original parent still accepts
-a correct successor. The accounting tests inject local
-corruption and use a test work verifier. The wallet test runs
-RandomX, sends the four plain payment shapes, synchronizes two nodes
-and compares balances and spent markers after pruning one node.
+The accounting tests inject local corruption, verify peer replay and
+check that a failed transition leaves the parent unchanged. The wallet
+test runs RandomX, sends the four plain payment shapes, synchronizes
+two nodes and compares balances and spent markers after pruning one node.

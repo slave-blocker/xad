@@ -178,7 +178,7 @@ impl Graph<'_> {
     }
 
     /// The public debit of a renewal can be anywhere between its
-    /// minimum and its reservation. An opened receipt fixes both ends.
+    /// minimum and its upper bound. An opened receipt fixes both ends.
     fn renewal_debit(&self, payment: Origin) -> Span {
         let tx = self.payment(payment);
         let frame = self.frame(payment.height).expect("retained renewal");
@@ -405,7 +405,7 @@ impl Graph<'_> {
         let (low, high) = if claims.complete {
             require(
                 (1..=high).contains(&claims.known),
-                "receipt exceeds private reservation",
+                "receipt exceeds renewal limit",
             )?;
             (claims.known, claims.known)
         } else {

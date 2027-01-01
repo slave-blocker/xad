@@ -8,7 +8,7 @@ pub type Work = [u8; 40]; // Big endian so byte order is numeric order.
 pub const STRANDS: usize = 8;
 pub const PERIOD: u64 = 345_600;
 pub const MAX_HEIGHT: u64 = 7 * PERIOD;
-pub const MAX_BATCH: usize = 64;
+// Each strand contributes a logical height, tip and boundary seal.
 const SLOT: usize = 8 + 32 + 32;
 pub const RECORD_LEN: usize = 84 + SLOT * STRANDS;
 pub const JOURNAL_LEN: usize = 128 + RECORD_LEN;
@@ -236,7 +236,7 @@ impl State {
         header[76..80].copy_from_slice(&self.next_bits().to_le_bytes());
         Ok(header)
     }
-
+    #[cfg(test)]
     pub fn append(&mut self, record: Record) -> Result<()> {
         let expected = self.template(&record.view, record.timestamp())?;
         ensure!(
@@ -301,6 +301,5 @@ impl State {
     }
 }
 
-#[cfg(feature = "paid-checkpoints")]
 #[path = "protocol/paid.rs"]
 pub mod paid;

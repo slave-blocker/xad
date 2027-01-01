@@ -63,7 +63,6 @@ pub struct Node {
     announce_halt: bool,
     funding_mode: FundingMode,
     funding: [FundingCache; STRANDS],
-    #[cfg(feature = "zerosync")]
     pub(crate) checkpoint: Option<crate::zerosync::Checkpoint>,
 }
 
@@ -92,7 +91,6 @@ impl Node {
             announce_halt: false,
             funding_mode: FundingMode::Off,
             funding: Default::default(),
-            #[cfg(feature = "zerosync")]
             checkpoint: None,
         }
     }
@@ -116,10 +114,7 @@ impl Node {
         proof.verify(self)?;
         self.halt.get_or_insert(proof);
         self.pools = std::array::from_fn(|_| Pool::default());
-        #[cfg(feature = "zerosync")]
-        {
-            self.checkpoint = None;
-        }
+        self.checkpoint = None;
         Ok(())
     }
 
@@ -157,7 +152,6 @@ impl Node {
         self.history.ledger_mut(strand).set_slave_window(heights)
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn set_zerosync_window(&mut self, strand: Strand, heights: u64) -> Result<()> {
         self.history.ledger_mut(strand).set_zerosync_window(heights)
     }
@@ -338,7 +332,6 @@ impl Node {
             "unknown ticket side reference",
         )?;
         let tips = Strand::all().map(|s| solution.ticket().parent(s));
-        #[cfg(feature = "paid-checkpoints")]
         let solution = {
             let mut solution = solution;
             if let Some(proof) = solution.candidate.receipt.as_deref() {
@@ -357,14 +350,10 @@ impl Node {
             solution
         };
         let ages = self.history.ticket_ages(strand, chain.next_height(), tips);
-        #[cfg(feature = "paid-checkpoints")]
         let prover = solution.candidate.prover_reward;
-        #[cfg(not(feature = "paid-checkpoints"))]
-        let prover = 0;
         let (packing, _) =
             self.pools[strand.index()].select(chain, solution.extra_bytes(), prover, ages);
         let block = Block::assemble(solution, timestamp, miner, packing, &mut OsRng)?;
-        #[cfg(feature = "paid-checkpoints")]
         chain.resolve_checkpoint(block.master(), block.checkpoint_statement())?;
         // Every selected payment passed its own trail check at admission.
         // A new tip or stricter side confirmations recheck the pool. Only
@@ -404,7 +393,6 @@ impl Node {
         let before = Strand::all().map(|s| self.ledger(s).next_spend_ages());
         self.history.append(block, engine, now)?;
         self.guard_supply()?;
-        #[cfg(feature = "zerosync")]
         self.retain_zerosync();
         for side in Strand::all() {
             if side != strand
@@ -500,7 +488,6 @@ impl Node {
                 omissions.extend(self.omission(&block));
                 Ok(block)
             },
-            #[cfg(feature = "paid-checkpoints")]
             |_, _| Err(Error("branch requires a pruned checkpoint slave")),
             engine,
             now,
@@ -523,7 +510,6 @@ impl Node {
             next.ledger(strand).check_pool_tip()?;
         }
         let previous = std::mem::replace(&mut self.history, next);
-        #[cfg(feature = "zerosync")]
         self.retain_zerosync();
         for strand in Strand::all() {
             let old = previous.ledger(strand);

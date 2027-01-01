@@ -157,7 +157,6 @@ impl Replay {
         history: Option<&crate::node::History>,
     ) -> Result<()> {
         for block in &self.blocks {
-            #[cfg(feature = "paid-checkpoints")]
             {
                 if let Some(proof) =
                     ledger.resolve_checkpoint(block.master(), block.checkpoint_statement())?
@@ -185,7 +184,6 @@ impl Replay {
 impl Ledger {
     /// Build an untrusted candidate from wire data. Only the eight-strand
     /// checkpoint check can authenticate its opening seal and side links.
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn stage_retained(
         &self,
         window: u64,
@@ -276,7 +274,6 @@ impl Ledger {
             self.entries.len(),
         )?;
         check.window = 0;
-        #[cfg(feature = "paid-checkpoints")]
         check.set_zerosync_window(0)?;
         let parent_height = check.height;
         let mut verified_transactions = 0;
@@ -288,7 +285,6 @@ impl Ledger {
                 if let Some(record) = entry.block.compact() {
                     record.check_recovered(&recovered)?;
                 }
-                #[cfg(feature = "paid-checkpoints")]
                 if entry.block.missing_proof_bytes() != 0 {
                     let slot = entry
                         .block

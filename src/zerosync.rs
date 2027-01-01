@@ -2,16 +2,10 @@
 //!
 //! The receipt authenticates a guest computation. Only independent XAD
 //! validation establishes which masters, transactions and work are valid.
-#[cfg(feature = "paid-checkpoints")]
 mod consensus;
-#[cfg_attr(
-    any(not(feature = "zerosync-prover"), feature = "paid-checkpoints"),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "zerosync-prover"), allow(dead_code))]
 mod protocol;
-#[cfg(feature = "paid-checkpoints")]
 pub(crate) use consensus::{ReceiptRef, read_attachment, write_attachment};
-#[cfg(feature = "paid-checkpoints")]
 pub use protocol::paid::MIN_CHECKPOINT_MASTERS;
 #[cfg(feature = "zerosync-prover")]
 mod prover;
@@ -26,16 +20,10 @@ use bincode::Options;
 use protocol::{JOURNAL_LEN, State};
 use risc0_zkvm::{Digest, InnerReceipt, Receipt, ReceiptClaim, SuccinctReceipt, digest};
 
-#[cfg(feature = "paid-checkpoints")]
 const MAGIC: &[u8; 8] = b"XADpkt03";
-#[cfg(not(feature = "paid-checkpoints"))]
-const MAGIC: &[u8; 8] = b"XADpkt02";
 const ENVELOPE: usize = 16;
 pub const MAX_PACKET_BYTES: usize = ENVELOPE + (1 << 20);
-#[cfg(feature = "paid-checkpoints")]
 const IMAGE: Digest = digest!("a3c4af59d91c3f33f1c442e5a29dbe012924d4939f30bdd6e4c1618d995c7fbc");
-#[cfg(not(feature = "paid-checkpoints"))]
-const IMAGE: Digest = digest!("bfb835a32558307f3a1f5ac341cccee124b9a1cc10b739955beff5a9c8702360");
 const _: () =
     assert!(STRANDS == protocol::STRANDS && crate::protocol::MAX_HEIGHT == protocol::MAX_HEIGHT);
 
@@ -48,7 +36,6 @@ fn genesis() -> State {
 #[derive(Clone)]
 pub struct Statement {
     state: State,
-    #[cfg(feature = "paid-checkpoints")]
     payee: [u8; protocol::paid::ADDRESS],
 }
 
@@ -98,7 +85,6 @@ impl Checkpoint {
 
 impl Statement {
     fn read(journal: &[u8]) -> Result<Self> {
-        #[cfg(feature = "paid-checkpoints")]
         let payee = {
             let bytes = &journal[JOURNAL_LEN..];
             crate::output::Address::from_bytes(bytes)?;
@@ -111,14 +97,9 @@ impl Statement {
         require(image == Hash::from(IMAGE), "wrong ZeroSync guest")?;
         require(state.network == genesis().network, "wrong ZeroSync genesis")?;
         require(state.count != 0, "empty ZeroSync checkpoint")?;
-        Ok(Self {
-            state,
-            #[cfg(feature = "paid-checkpoints")]
-            payee,
-        })
+        Ok(Self { state, payee })
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn beneficiary(&self) -> crate::output::Address {
         crate::output::Address::from_bytes(&self.payee).expect("validated payee")
     }
@@ -162,7 +143,6 @@ impl Statement {
 
     fn retained_by(&self, node: &Node) -> bool {
         // The guest pins the root even when the first prover joins after a cut.
-        #[cfg(feature = "paid-checkpoints")]
         if self.checkpoints() == 1 {
             return self.state.last.view == genesis().last.view;
         }
@@ -209,7 +189,6 @@ impl Statement {
     /// Local mining and relay policy. Only siblings have the same baseline
     /// for the payment, so comparing their height sums cancels the parent.
     pub(crate) fn preferred_offer_to(&self, prior: &Self) -> bool {
-        #[cfg(feature = "paid-checkpoints")]
         if self.chainwork() == prior.chainwork()
             && self.state.last.header[4..36] == prior.state.last.header[4..36]
         {
@@ -243,10 +222,7 @@ fn verify_packet(wire: &[u8]) -> Result<(Statement, Receipt)> {
         size == input.remaining() && size > JOURNAL_LEN,
         "wrong ZeroSync length",
     )?;
-    #[cfg(feature = "paid-checkpoints")]
     let journal = input.take(protocol::paid::PAID_LEN)?;
-    #[cfg(not(feature = "paid-checkpoints"))]
-    let journal = input.take(JOURNAL_LEN)?;
     let statement = Statement::read(journal)?;
     let seal = input.take(input.remaining())?;
     let inner: SuccinctReceipt<ReceiptClaim> = bincode::options()
@@ -266,7 +242,6 @@ fn verify_packet(wire: &[u8]) -> Result<(Statement, Receipt)> {
 }
 
 impl Node {
-    #[cfg(any(feature = "paid-checkpoints", feature = "zerosync-prover"))]
     fn checkpoint_heights(&self, prior: Option<&Checkpoint>) -> Result<[u64; STRANDS]> {
         let mut heights = self.history.heights();
         if let Some(previous) = prior {
@@ -281,38 +256,32 @@ impl Node {
     /// One local, replaceable receipt. A matching prefix remains useful
     /// as the starting point for the next local proof while the node grows.
     pub fn zerosync(&self) -> Option<&Checkpoint> {
-        #[cfg(feature = "paid-checkpoints")]
-        {
-            let committed = self.history.watermark();
-            if self.halt_proof().is_some() {
-                return None;
-            }
-            let mut best = committed;
-            for proof in self.checkpoint.iter().chain(
-                Strand::all()
-                    .into_iter()
-                    .filter_map(|s| self.ledger(s).active_checkpoint()),
-            ) {
-                // An unpaid receipt may outlive one of its native tips.
-                // Keep the settled watermark, but only offer usable successors.
-                if proof.follows(committed.map(Checkpoint::statement))
-                    && best.is_none_or(|old| proof.preferred_offer_to(old))
-                    && proof.retained_by(self)
-                    && self.checkpoint_terms(proof).is_ok()
-                {
-                    best = Some(proof);
-                }
-            }
-            best
+        let committed = self.history.watermark();
+        if self.halt_proof().is_some() {
+            return None;
         }
-        #[cfg(not(feature = "paid-checkpoints"))]
-        self.checkpoint.as_ref()
+        let mut best = committed;
+        for proof in self.checkpoint.iter().chain(
+            Strand::all()
+                .into_iter()
+                .filter_map(|s| self.ledger(s).active_checkpoint()),
+        ) {
+            // An unpaid receipt may outlive one of its native tips.
+            // Keep the settled watermark, but only offer usable successors.
+            if proof.follows(committed.map(Checkpoint::statement))
+                && best.is_none_or(|old| proof.preferred_offer_to(old))
+                && proof.retained_by(self)
+                && self.checkpoint_terms(proof).is_ok()
+            {
+                best = Some(proof);
+            }
+        }
+        best
     }
 
     /// Once the paying strand settles, no sibling can displace its receipt.
     /// A peer with more work may still be a source of missing native blocks.
     pub(crate) fn prefers_offer(&self, next: &Checkpoint) -> bool {
-        #[cfg(feature = "paid-checkpoints")]
         if self
             .history
             .watermark()
@@ -335,7 +304,6 @@ impl Node {
         if !self.prefers_offer(&next) {
             return Ok(false);
         }
-        #[cfg(feature = "paid-checkpoints")]
         self.checkpoint_terms(&next)?;
         self.checkpoint = Some(next);
         Ok(true)

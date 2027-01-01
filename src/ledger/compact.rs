@@ -25,7 +25,6 @@ pub(super) enum Stored {
 #[derive(Clone)]
 pub(super) struct Compact {
     master: SignedMaster,
-    #[cfg(feature = "paid-checkpoints")]
     proof: Option<Slave>,
     // These deliveries and output keys remain necessary for every wallet.
     coinbase: Slave,
@@ -36,6 +35,8 @@ pub(super) struct Compact {
     outputs: Vec<Output>,
     // Swap funding IDs in output order.
     swap_ids: Vec<Hash>,
+    // Only proofs need the original transaction ID after body pruning.
+    limited_ids: Vec<Hash>,
     settlements: Vec<Action>,
     serials: Vec<Serial>,
     // Keep the public inputs and credits needed to rebuild the trail.
@@ -46,7 +47,6 @@ impl Compact {
     pub(super) fn check_recovered(&self, block: &Block) -> Result<()> {
         let weight = block.original_weight();
         let projected = Self::project(block, weight);
-        #[cfg(feature = "paid-checkpoints")]
         let projected = {
             let mut projected = projected;
             if self.proof.as_ref().is_some_and(|p| p.missing_bytes() != 0)
@@ -66,9 +66,13 @@ impl Compact {
         let mut fees = 0;
         let mut outputs = Vec::new();
         let mut swap_ids = Vec::new();
+        let mut limited_ids = Vec::new();
         let mut settlements = Vec::new();
         for tx in block.transactions() {
             fees += tx.fee();
+            if tx.limit.is_some() {
+                limited_ids.push(tx.id());
+            }
             for output in tx.outputs() {
                 if output.terms().is_some() {
                     swap_ids.push(tx.id());
@@ -79,7 +83,6 @@ impl Compact {
         }
         Self {
             master: block.master().clone(),
-            #[cfg(feature = "paid-checkpoints")]
             proof: block
                 .master()
                 .checkpoint_slave_index()
@@ -90,6 +93,7 @@ impl Compact {
             fees,
             outputs,
             swap_ids,
+            limited_ids,
             settlements,
             serials: block
                 .transactions()
@@ -97,6 +101,38 @@ impl Compact {
                 .collect(),
             trail: block.transactions().map(Transfer::project).collect(),
         }
+    }
+
+    fn check_renewals(&self) -> Result<()> {
+        let pool = self.master.pool();
+        let mut limits = pool.limits().iter();
+        let mut ids = self.limited_ids.iter();
+        let mut outputs = crate::crypto::curve::Point::IDENTITY;
+        let mut fees = 0u64;
+        let mut slot = 0;
+        for tx in self.trail.iter() {
+            if tx.solo_ring().is_some() {
+                let output = self
+                    .outputs
+                    .get(slot)
+                    .ok_or(Error("missing renewal output"))?;
+                let value = output.commitment();
+                outputs += value;
+                fees = fees
+                    .checked_add(tx.fee)
+                    .ok_or(Error("renewal fee overflow"))?;
+                if let Some(proof) = limits.next().ok_or(Error("missing renewal slot"))? {
+                    let id = ids.next().ok_or(Error("missing renewal ID"))?;
+                    proof.verify(*id, tx.fee, value + crate::pool::public(tx.fee))?;
+                }
+            }
+            slot += tx.output_count();
+        }
+        require(
+            limits.next().is_none() && ids.next().is_none(),
+            "unused renewal records",
+        )?;
+        pool.check_debit(fees, outputs)
     }
 
     /// Rebuild indexes from pinned state. Missing proofs cannot be rechecked
@@ -132,6 +168,7 @@ impl Compact {
                 "spent swap lock",
             )?;
         }
+        self.check_renewals()?;
         for ring in self.trail.iter().filter_map(Transfer::solo_ring) {
             let ring: &crate::protocol::References = ring
                 .try_into()
@@ -154,7 +191,6 @@ impl Compact {
 impl Encode for Compact {
     fn encode(&self, out: &mut Vec<u8>) {
         self.master.encode(out);
-        #[cfg(feature = "paid-checkpoints")]
         if let Some(proof) = &self.proof {
             u8::from(proof.missing_bytes() != 0).encode(out);
             proof.encode(out);
@@ -164,6 +200,9 @@ impl Encode for Compact {
         self.fees.encode(out);
         put_list(&self.outputs, out);
         put_list(&self.swap_ids, out);
+        for id in &self.limited_ids {
+            id.encode(out);
+        }
         put_list(&self.settlements, out);
         put_list(&self.serials, out);
         put_list(&self.trail, out);
@@ -173,7 +212,6 @@ impl Encode for Compact {
 impl Decode for Compact {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         let master = SignedMaster::decode(input)?;
-        #[cfg(feature = "paid-checkpoints")]
         let proof = if let Some(index) = master.checkpoint_slave_index() {
             Some(match u8::decode(input)? {
                 0 => {
@@ -207,6 +245,13 @@ impl Decode for Compact {
             !outputs.is_empty() && outputs.iter().all(|o| o.binding.is_some()),
             "invalid compact outputs",
         )?;
+        let limited_ids = master
+            .pool()
+            .limits()
+            .iter()
+            .flatten()
+            .map(|_| input.array())
+            .collect::<Result<Vec<_>>>()?;
         let settlements = input.list(images)?;
         let serials = input.list(images)?;
         require(
@@ -226,13 +271,13 @@ impl Decode for Compact {
         )?;
         Ok(Self {
             master,
-            #[cfg(feature = "paid-checkpoints")]
             proof,
             coinbase,
             weight,
             fees,
             outputs,
             swap_ids,
+            limited_ids,
             settlements,
             serials,
             trail: trail.into(),
@@ -241,7 +286,6 @@ impl Decode for Compact {
 }
 
 impl Stored {
-    #[cfg(feature = "paid-checkpoints")]
     pub fn proof_slave(&self) -> Option<&Slave> {
         let index = self.master().checkpoint_slave_index()?;
         match self {
@@ -250,17 +294,14 @@ impl Stored {
         }
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn receipt(&self) -> Option<&crate::zerosync::ReceiptRef> {
         self.proof_slave()?.receipt()
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn statement(&self) -> Option<&crate::zerosync::Statement> {
         self.proof_slave()?.statement()
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub fn proof_slave_mut(&mut self) -> Option<&mut Slave> {
         match self {
             Self::Full(block) => Arc::make_mut(block).proof_slave_mut(),
@@ -269,10 +310,7 @@ impl Stored {
     }
 
     pub fn missing_proof_bytes(&self) -> usize {
-        #[cfg(feature = "paid-checkpoints")]
         return self.proof_slave().map_or(0, Slave::missing_bytes);
-        #[cfg(not(feature = "paid-checkpoints"))]
-        0
     }
 
     pub fn full(&self) -> Option<&Arc<Block>> {
@@ -387,9 +425,7 @@ pub struct StorageStats {
     pub compact_masters: usize,
     pub local_slaves: usize,
     pub pruned_slaves: usize,
-    #[cfg(feature = "paid-checkpoints")]
     pub local_zerosync_slaves: usize,
-    #[cfg(feature = "paid-checkpoints")]
     pub pruned_zerosync_slaves: usize,
     pub original_bytes: u64,
     pub stored_bytes: u64,
@@ -416,14 +452,12 @@ impl Ledger {
         require(stored.full().is_none(), "slaves already present")?;
         let age = crate::protocol::distance(height, self.height).ok_or(Error("unknown height"))?;
         let master = stored.master();
-        #[cfg(feature = "paid-checkpoints")]
         let proof = stored.missing_proof_bytes() != 0 && age < self.zerosync_window;
         if age < self.window
             && let Some(record) = stored.compact()
         {
             let mut bodies = Vec::new();
             for i in 0..master.slave_count() - 1 {
-                #[cfg(feature = "paid-checkpoints")]
                 if Some(i) == master.checkpoint_slave_index() && !proof {
                     bodies.push(
                         stored
@@ -444,7 +478,6 @@ impl Ledger {
                 block: Stored::Full(Arc::new(block)),
             });
         }
-        #[cfg(feature = "paid-checkpoints")]
         if proof {
             let i = master.checkpoint_slave_index().expect("pruned checkpoint");
             let mut block = stored.clone();
@@ -494,7 +527,6 @@ impl Ledger {
     }
 
     pub(super) fn prune_next(&mut self) {
-        #[cfg(feature = "paid-checkpoints")]
         self.prune_checkpoint_next();
         if let Some(i) = self.entries.len().checked_sub(self.window as usize + 1) {
             self.entries[i].prune(&mut self.trail);
@@ -507,7 +539,6 @@ impl Ledger {
             stats.masters += 1;
             stats.original_bytes += entry.sample.bytes as u64;
             let missing = entry.block.missing_proof_bytes();
-            #[cfg(feature = "paid-checkpoints")]
             if entry.block.proof_slave().is_some() {
                 stats.local_zerosync_slaves += usize::from(missing == 0);
                 stats.pruned_zerosync_slaves += usize::from(missing != 0);
@@ -521,7 +552,6 @@ impl Ledger {
                 Stored::Compact(record) => {
                     stats.compact_masters += 1;
                     let local = 1;
-                    #[cfg(feature = "paid-checkpoints")]
                     let local = local + usize::from(entry.block.receipt().is_some());
                     stats.local_slaves += local;
                     stats.pruned_slaves += record.master.slave_count() - local;

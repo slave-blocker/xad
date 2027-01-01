@@ -42,12 +42,7 @@ fn warning(height: u64, reason: &'static str) -> Option<ScanWarning> {
 }
 
 fn renewal_backing(master: &SignedMaster) -> u128 {
-    let boundary = previous_period(master.height());
-    master
-        .pool()
-        .deductions()
-        .find(|&(source, _)| source == boundary)
-        .map_or(0, |(_, amount)| u128::from(amount))
+    u128::from(master.pool().renewal_ceiling())
 }
 
 // Balances are queried by physical label. After a wrap the older pool
@@ -205,22 +200,22 @@ impl Observations {
 
     fn check(&self, chain: &Ledger) -> Result<Option<ScanWarning>> {
         let mut period = Period::default();
-        let mut slack = 0u128;
+        let mut known_excess = 0u128;
         for master in chain.masters() {
             let height = master.height();
             let boundary = previous_period(height);
             if height == boundary + 1 {
                 period = Period::default();
-                slack = 0;
+                known_excess = 0;
             }
             let change = self.changes.get(&height).copied().unwrap_or_default();
             let pool = master.pool();
-            if pool.has_reservations() {
+            if pool.renewal_count() > 0 {
                 let debit = chain
                     .spend_debit(height)
                     .ok_or(Error("missing renewal debit"))?;
                 let known = u128::from(debit.previous).max(change.migrated);
-                slack += renewal_backing(master).saturating_sub(known);
+                known_excess += known.saturating_sub(u128::from(pool.renewal_minimum()));
             }
             if change.migrated > renewal_backing(master) {
                 return Ok(warning(height, "known older spends exceed renewal backing"));
@@ -264,11 +259,9 @@ impl Observations {
                 return Ok(Some(issue));
             }
         }
-        // The reservation debited from the older pool can exceed the
-        // actual spend. Those atoms may still back other old receipts.
-        // Count that uncertainty only on the older side, and check both
-        // sides together against the single public stock.
-        if self.live.values().sum::<u128>() > u128::from(chain.supply().remaining) {
+        // A wallet may know more than the public minimum moved.
+        // Tighten the older side by that excess and check the joint stock.
+        if self.live.values().sum::<u128>() > u128::from(chain.supply().remaining.high) {
             return Ok(warning(
                 chain.height(),
                 "unspent wallet claims exceed live backing",
@@ -276,29 +269,39 @@ impl Observations {
         }
         for (&height, &claims) in &self.live {
             let available = chain
-                .pool_balance(height)
+                .pool_bounds(height)
                 .ok_or(Error("missing live pool"))?;
-            let extra = if height == chain.height() { 0 } else { slack };
-            if claims > u128::from(available) + extra {
+            let extra = if height == chain.height() {
+                0
+            } else {
+                known_excess
+            };
+            if claims + extra > u128::from(available.high) {
                 return Ok(warning(height, "unspent wallet claims exceed live pool"));
             }
         }
-        self.check_older_rewards(chain, slack)
+        self.check_older_rewards(chain, known_excess)
     }
 
     // At a rollover the last rewards of the older period are still locked.
-    // Walk back from the tip, undoing each renewal reservation and the subset
+    // Walk back from the tip, undoing the minimum moved and the subset
     // of spends we saw. Add other miners' rewards as they become immature.
-    fn check_older_rewards(&self, chain: &Ledger, slack: u128) -> Result<Option<ScanWarning>> {
+    fn check_older_rewards(
+        &self,
+        chain: &Ledger,
+        known_excess: u128,
+    ) -> Result<Option<ScanWarning>> {
         let Some(start) = super::older_period(chain.first_height(), chain.height()) else {
             return Ok(None);
         };
         let boundary = start + RETAIN;
-        let Some(balance) = chain.pool_balance(boundary) else {
+        let Some(balance) = chain.pool_bounds(boundary) else {
             // Genesis or a pool already discarded at the cutoff.
             return Ok(None);
         };
-        let mut available = u128::from(balance) + slack;
+        let Some(mut available) = u128::from(balance.high).checked_sub(known_excess) else {
+            return Ok(warning(boundary, "older spends exceed available backing"));
+        };
         let mut required = self.live.get(&boundary).copied().unwrap_or_default();
         let mut reward_height = boundary;
         let current = previous_period(chain.height());
@@ -335,7 +338,7 @@ impl Observations {
                 ));
             }
             let spent = self.changes.get(&height).map_or(0, |c| c.migrated);
-            available += if master.pool().has_reservations() {
+            available += if master.renewal_count() > 0 {
                 let debit = chain
                     .spend_debit(height)
                     .ok_or(Error("missing renewal debit"))?;
@@ -354,6 +357,7 @@ impl Observations {
 /// additional public minimum because it is already in the wallet total.
 #[derive(Default)]
 struct Period {
+    credit: u64,
     wallet: u128,
     locked: u128,
     own_locked: u128,
@@ -404,17 +408,24 @@ impl Period {
         self.own_locked += mined;
     }
 
-    fn check(&mut self, master: &SignedMaster, change: Changes) -> Option<ScanWarning> {
-        let height = master.height();
-        let credit = master.pool().created();
+    fn advance_master(&mut self, master: &SignedMaster, mined: u128) {
+        let issued = subsidy(master.height()) + master.prover_reward();
+        self.credit =
+            crate::amount::CAPACITY.min(self.credit + issued + master.pool().renewal_ceiling());
         self.advance_with_prover(
-            height,
+            master.height(),
             master.spend_ages().reward,
             master.reward(),
             master.reward_outputs(),
-            change.mined,
+            mined,
             master.prover_reward(),
         );
+    }
+
+    fn check(&mut self, master: &SignedMaster, change: Changes) -> Option<ScanWarning> {
+        let height = master.height();
+        self.advance_master(master, change.mined);
+        let credit = self.credit;
         if self.locked > u128::from(credit) {
             return warning(height, "fees exceed potentially mature backing");
         }

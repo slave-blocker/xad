@@ -12,21 +12,17 @@ pub(super) fn help() {
                                      Save or check {}/zerosync/NAME.packet",
         files::DATA_DIR
     );
-    #[cfg(feature = "paid-checkpoints")]
     println!(
         "  window zerosync STRAND|all HEIGHTS|full
                                      Keep proof slaves for {} masters by default
                                      Live receipts and boundary proofs stay available",
         xad::ledger::DEFAULT_ZEROSYNC_WINDOW
     );
-    #[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
+    #[cfg(feature = "zerosync-prover")]
     println!("  zerosync prove WALLET              Prove for this public reward address");
-    #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
-    println!("  zerosync prove                     Prove the current view locally on CPU");
 }
 
 pub(super) fn status(node: &Node) {
-    #[cfg(feature = "paid-checkpoints")]
     if let Some(settled) = node.settled_checkpoint() {
         println!(
             "Settled checkpoint {}   cumulative SHA-256d work 0x{}",
@@ -71,7 +67,6 @@ impl Console {
         match words {
             [] => (),
             ["sync"] => {
-                #[cfg(feature = "paid-checkpoints")]
                 if self.network.node(local)?.retained_work()? == 0 {
                     println!(
                         "After a cut, sync trusts the strongest available settled SHA-256d history for discarded data and rechecks retained blocks."
@@ -107,23 +102,15 @@ impl Console {
                 files::export_checkpoint(name, proof)?;
                 println!("Saved {}/zerosync/{name}.packet", files::DATA_DIR);
             }
-            #[cfg(all(feature = "zerosync-prover", feature = "paid-checkpoints"))]
+            #[cfg(feature = "zerosync-prover")]
             ["prove", wallet] => {
                 let address = self.wallet(wallet)?.address();
                 prove(self.network.node_mut(local)?, address)?;
             }
-            #[cfg(all(feature = "zerosync-prover", not(feature = "paid-checkpoints")))]
-            ["prove"] => prove(self.network.node_mut(local)?)?,
-            #[cfg(all(not(feature = "zerosync-prover"), feature = "paid-checkpoints"))]
+            #[cfg(not(feature = "zerosync-prover"))]
             ["prove"] | ["prove", _] => {
                 return Err(Error(
                     "start ./zerosync/run.sh shell and use zerosync prove WALLET",
-                ));
-            }
-            #[cfg(all(not(feature = "zerosync-prover"), not(feature = "paid-checkpoints")))]
-            ["prove"] => {
-                return Err(Error(
-                    "start the CPU prover with ./zerosync/run.sh v2-shell",
                 ));
             }
             _ => return Err(Error("invalid zerosync command, type help")),
@@ -137,7 +124,6 @@ impl Console {
         status(node);
         if let Some(proof) = node.zerosync() {
             println!("SHA-256d checkpoint ID   {}", mining::hex(&proof.id()));
-            #[cfg(feature = "paid-checkpoints")]
             match node.paid_terms() {
                 Ok((covered, atoms)) => println!(
                     "New coverage {covered} masters, claimable {atoms} atoms on strand {}",
@@ -152,14 +138,8 @@ impl Console {
 }
 
 #[cfg(feature = "zerosync-prover")]
-fn prove(
-    node: &mut Node,
-    #[cfg(feature = "paid-checkpoints")] address: xad::output::Address,
-) -> Result<()> {
-    let request = node.zerosync_request(
-        #[cfg(feature = "paid-checkpoints")]
-        address,
-    )?;
+fn prove(node: &mut Node, address: xad::output::Address) -> Result<()> {
+    let request = node.zerosync_request(address)?;
     let guest = files::guest()?;
     let server = std::env::var_os("RISC0_SERVER_PATH")
         .ok_or(Error("start the console with ./zerosync/run.sh shell"))?;

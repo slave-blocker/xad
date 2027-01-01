@@ -166,8 +166,7 @@ impl Pool {
         prover: u64,
         ages: crate::protocol::SpendAges,
     ) -> (Packing<'a>, BTreeSet<Hash>) {
-        let mut selected = Packing::for_ticket(chain, proof_bytes, prover > 0);
-        selected.prover_bound = prover;
+        let mut selected = Packing::for_ticket(chain, proof_bytes, prover);
         selected.ages = ages;
         let ranks: BTreeMap<_, _> = self
             .agreement
@@ -253,7 +252,6 @@ impl Node {
     /// Latest window, qualifying peers and reviewed payments for native work.
     pub fn template_status(&self, strand: Strand) -> (u64, usize, usize) {
         let pool = &self.pools[strand.index()];
-        #[cfg(feature = "paid-checkpoints")]
         let (extra, prover) = {
             let terms = self.paid_terms().ok();
             let proof = self.zerosync().filter(|_| terms.is_some());
@@ -269,8 +267,6 @@ impl Node {
             };
             (crate::block::checkpoint_bytes(attachment), pays)
         };
-        #[cfg(not(feature = "paid-checkpoints"))]
-        let (extra, prover) = (0, 0);
         let (_, ids) = pool.select(
             self.ledger(strand),
             extra,

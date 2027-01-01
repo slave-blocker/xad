@@ -6,24 +6,15 @@ After the unpaid genesis receipt, a ZeroSync proof must cover at least
 **20 new masters across all eight strands combined**. Settlement pays
 the prover one atom for each of those masters. SHA-256d adds checkpoint
 work and has no separate subsidy.
-Both amounts enter the same public expiry pools.
+The [master accounts](../src/ledger/LIVE_SUPPLY.md) include both
+amounts. Conservation checks earn no reward.
 
-The default Cargo feature `paid-checkpoints` enables these rules in
-ordinary builds. Masters use formats 0x58 and 0x48 with version 3 receipts
-(`XADpkt03`). [Version 2](README.md#version-2-reference) uses different
-genesis IDs and master encoding. Run that network separately with
-`--no-default-features --features zerosync`.
-
-The [combined minimum](../src/zerosync/protocol/paid.rs) changes the
-[pinned guest](../src/zerosync.rs) while keeping the version 3 wire format.
-Receipts from the previous guest fail verification, including its unpaid
-genesis receipts. Dedicated proof slaves keep this guest and the native
-genesis IDs. Their signed master hashes change. Upgrade all paid nodes
-together and start a fresh development history. Paid nodes reject the old
-inline master formats 0x50 and 0x40. With [v15 payments](../src/transaction/WORK.md),
-paid snapshots use `XADDEV28` and `XADLOC28` to distinguish records validated
-under the new encoding. The version 3 checkpoint guest is unchanged.
-Keep earlier snapshots and their pins separate.
+Every build checks the [pinned guest](../src/zerosync.rs) and the
+[combined minimum](../src/zerosync/protocol/paid.rs). A v16 master
+uses format bits `0x60` and version 3 receipts (`XADpkt03`).
+Snapshots use `XADDEV30` and `XADLOC30`. Earlier masters and snapshots
+are rejected. Upgrade every node together and use a fresh development
+history. The checkpoint guest and ordinary payment encoding are unchanged.
 
 ## Try it
 
@@ -268,29 +259,11 @@ validation pins. Initialized nodes keep native fork choice and ordinary
 
 ## Timing and limits
 
-These two-thread CPU measurements use the same guest. Both successors
-start from the same genesis receipt and cover masters on seven strands.
-The winning proof pays on strand 1. These samples do not establish a
-steady-state average.
-
-| Receipt | SHA-256d search | Recursive proving | Packet bytes |
-|---|---:|---:|---:|
-| Genesis | 1.70 s | 106.98 s | 280,464 |
-| 20 new masters | 0.75 s | 164.18 s | 280,466 |
-| 21 new masters | 2.08 s | 155.52 s | 280,456 |
-
-The version 3 benchmark runs with
-`./zerosync/run.sh timings`. With 20 masters and a settled genesis receipt,
-median capture of the eight tips took 295 µs and snapshot encoding took
-139.80 ms over 101 runs. A single restore took 5.60 s and importing the
-successor took 25.08 ms.
-
-The second stage settles that successor on strand 1, bringing the total
-to 21 masters across all eight strands. Five fresh receivers each connected
-to one local source. Median bootstrap took **6.250 s** with a warm RandomX
-engine, including receipt verification and replay through all eight tips.
-The benchmark checks the tips and prover issuance after each run. It
-excludes setup, mining and proof generation. No cutoff occurs in this run.
+[Measured v16 samples](../BENCHMARKS.md#generating-receipts) cover
+20 and 21 new masters from the same settled genesis receipt. Each
+verified packet paid the full miner subsidy plus a separate prover
+award when presented to an eligible paying strand. A short proof run
+cannot predict the cost of replaying a complete retained period.
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
 The target can change every 16 checkpoints. A span below 2,250 seconds
@@ -298,19 +271,11 @@ raises the difficulty by one bit and a span above 9,000 lowers it by one.
 The first window excludes the untimed genesis. These are checkpoint
 timestamps. The target does not directly adjust the CPU cost of recursion.
 
-At 15 seconds per master, 164 seconds corresponds to about 11 masters.
 Masters added during proving can earn a reward in the next checkpoint.
-The strand can keep mining. The CPU prover parallelizes
-parts of one proof. A prior comparison measured 442.53, 228.08 and 158.99
-seconds on one, two and three physical cores for the same statement.
-
-Only the nonce search has a random number of trials. Recursive proving
-runs a prescribed computation. Two provers can compete on hardware speed,
-coverage and delivery time. A miner chooses which eligible receipt
-to bind. Finishing first gives no automatic right to payment. The signed
-20-master sample occupies 384,906 bytes, including one 280,480-byte
-genesis proof slave. Each of the eight strands can require its own copy
-of a receipt.
+Producing the first proof does not guarantee settlement. The miner
+selects a receipt and binds it to a ticket. The signed 20-master sample
+occupies 384,338 bytes, including one 280,480-byte genesis proof slave.
+Each of the eight strands can require its own copy of a receipt.
 
 The guest checks SHA-256d linkage, work and the committed view. Nodes still
 validate native ancestry, RandomX, signatures, payments and fees. A receipt

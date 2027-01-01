@@ -113,37 +113,46 @@ fn prior_units(moved: u64, scale: DecimalScale) -> Result<u64> {
 }
 
 impl Trail {
-    pub(super) fn source_limit(&self, ledger: &Ledger, id: OutputId) -> Option<u64> {
+    pub(super) fn source(&self, ledger: &Ledger, id: OutputId) -> Option<crate::pool::Source> {
+        use crate::pool::Source;
         if let Some(frame) = frame_at(&self.frames, id.height) {
             if let Some(reward) = frame.miner(id.index) {
-                return Some(reward);
+                return Some(Source::single(id, reward));
             }
-            let group = frame.group(id.index)?;
-            return Some(frame.groups[group].available.min(crate::amount::CAPACITY));
+            let n = frame.group(id.index)?;
+            let group = &frame.groups[n];
+            let first = if n == 0 {
+                FIRST_PAYMENT_INDEX
+            } else {
+                frame.groups[n - 1].end
+            };
+            return Some(Source {
+                first: OutputId {
+                    height: id.height,
+                    index: first,
+                },
+                pair: group.end - first == 2,
+                total: group.available.min(crate::amount::CAPACITY),
+            });
         }
-        // Historical replay keeps only authenticated records of referenced
-        // old slots. Sparse test parents also use this path.
+        // A retained replay authenticates each referenced older slot.
         if let Some(amount) = ledger
             .master(id.height)
             .and_then(|m| m.reward_amount(id.index))
         {
-            return Some(amount);
+            return Some(Source::single(id, amount));
         }
-        ledger.boundary()?.witnesses.get(&id).map(|w| w.limit)
+        ledger.boundary()?.witnesses.get(&id)?.source(id)
     }
 
     pub fn prepare(&self, stored: &Stored, ledger: &Ledger) -> Result<Changes> {
         let scale = ledger.pools.scale(stored.master().height());
-        let frame = Frame::read(stored, scale, |id| self.source_limit(ledger, id))?;
+        let frame = Frame::read(stored, scale, |id| self.source(ledger, id))?;
         self.check_frame(frame, &ledger.pools)
     }
 
     fn check_frame(&self, frame: Frame, pools: &super::PoolLedger) -> Result<Changes> {
         let pool = self.spend_pool(frame.height, frame.ages, pools)?;
-        require(
-            frame.reserved()? <= pool.previous_ceiling,
-            "reservation exceeds previous spend pool",
-        )?;
         let changes = self.stage(frame, pools.scale(pool.next_height), &BTreeMap::new())?;
         pool.check(changes.frame.debit)?;
         Ok(changes)
@@ -381,9 +390,9 @@ impl Ledger {
         ages: crate::protocol::SpendAges,
     ) -> Result<()> {
         let mut frame = Frame::pending(self.next_height(), ages, txs)?;
-        frame.limits(self.next_scale(), |id| self.trail.source_limit(self, id))?;
+        let limits = frame.limits(self.next_scale(), |id| self.trail.source(self, id))?;
         require(
-            self.renewals_fit(frame.reserved()?, ages, 0),
+            self.renewals_fit(limits.minimum(), limits.upper(self.next_scale())?, ages, 0),
             "insufficient private renewal room",
         )?;
         self.trail.check_frame(frame, &self.pools).map(|_| ())
@@ -413,14 +422,14 @@ impl Ledger {
             let height = block.master().height();
             let scale = pools.scale(height);
             // A wallet's observations may tighten a local bound, but never
-            // alter the public reservation checked against a signed master.
+            // alter the public ceiling checked against a signed master.
             let public = if held.is_empty() && receipts.is_empty() {
                 &trail
             } else {
                 &self.trail
             };
-            let frame = Frame::read(block, scale, |id| public.source_limit(self, id))
-                .map_err(|e| (height, e))?;
+            let frame =
+                Frame::read(block, scale, |id| public.source(self, id)).map_err(|e| (height, e))?;
             report.masters += 1;
             report.payments += frame.groups.len() as u64;
             for ordinal in 0..frame.groups.len() {

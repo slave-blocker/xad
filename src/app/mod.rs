@@ -1,7 +1,6 @@
 mod files;
 mod mining;
 mod renewals;
-#[cfg(feature = "zerosync")]
 mod zerosync;
 
 use files::Unlocked;
@@ -94,9 +93,9 @@ fn scan_wallet(wallet: &Wallet, chain: &Ledger, automatic_after: Option<u64>) ->
 pub const HELP: &str = "XAD isolated development console
   status                             Show all eight strands
   scale STRAND [NUMBER|after-cut]    Preview subsidy, scale slot and next cut
-  supply STRAND                      Replay public pools and show issuance, remaining and losses
-  supply all                         Audit all eight strands and show total public backing
-  supply STRAND live                 Rebuild live backing from retained masters alone
+  supply STRAND                      Replay pools and show issuance, balance ranges and losses
+  supply all                         Audit all eight strands and show the total balance range
+  supply STRAND live                 Bound live backing using retained masters alone
   trail STRAND                       Check distinct sources and shared funding on retained payments
   spend-pool STRAND                  Show spend ceilings and minimum timed holds
   pool STRAND HEIGHT                 Show a pool and its source deductions
@@ -315,7 +314,6 @@ impl Console {
             "Retained work across all strands   {}",
             node.retained_work()?
         );
-        #[cfg(feature = "zerosync")]
         zerosync::status(node);
         println!("strand   height   retained   difficulty   public pool");
         for s in Strand::all() {
@@ -439,7 +437,7 @@ impl Console {
                 let pool = ledger.spend_pool()?;
                 let xad = |n: u64| ledger.next_scale().format_xad(n.into());
                 println!(
-                    "Before height {}   backing {}   locked rewards {}   locked payments at least {}",
+                    "Before height {}   stock ceiling {}   locked rewards {}   locked payments at least {}",
                     block_number(pool.next_height),
                     xad(pool.backing),
                     xad(pool.locked_rewards),
@@ -469,22 +467,27 @@ impl Console {
                     }
                 };
                 let xad = |n: u64| ledger.next_scale().format_xad(n.into());
+                let range = |v: xad::ledger::Interval| format!("{} to {}", xad(v.low), xad(v.high));
                 println!(
-                    "Height {}   retained subsidies {}   imported backing {}   reduction {}",
+                    "Height {}   retained issuance {}   imported {}   reduction {}",
                     ledger.number(),
                     xad(live.subsidies),
-                    xad(live.imported),
+                    range(live.imported),
                     xad(live.reduction)
                 );
                 println!(
-                    "Unallocated previous backing {}   current backing {}   live backing {}",
-                    xad(live.previous),
-                    xad(live.current),
-                    xad(live.remaining())
+                    "Older pool {}   current pool {}   combined {}",
+                    range(live.previous),
+                    range(live.current),
+                    range(live.remaining())
                 );
-                if live.imported != 0 {
+                println!(
+                    "Masters where the ranges alone cannot guarantee funding for every value   {}",
+                    live.source_dependent_masters
+                );
+                if live.imported.high != 0 {
                     println!(
-                        "Prior backing needed for imports and locked subsidies ≥ {}   prior subsidy floor {}",
+                        "Earlier stock needed for imports and locked subsidies ≥ {}   earlier subsidy floor {}",
                         xad(live.required_opening),
                         xad(live.opening_floor)
                     );
@@ -498,16 +501,18 @@ impl Console {
                 }
             }
             ["supply", "all"] => {
-                let mut total = 0u128;
+                let (mut low, mut high) = (0u128, 0u128);
                 for strand in Strand::all() {
-                    let supply = self.network.audit_supply(self.selected, strand)?;
-                    total += u128::from(supply.remaining);
+                    let stock = self.network.audit_supply(self.selected, strand)?.remaining;
+                    low += u128::from(stock.low);
+                    high += u128::from(stock.high);
                 }
                 let units = DecimalScale::default();
                 let ceiling = u128::from(xad::amount::CAPACITY) * xad::protocol::STRANDS as u128;
                 println!(
-                    "Live public backing {}   capacity {}",
-                    units.format_xad(total),
+                    "Live supply {} to {}   capacity {}",
+                    units.format_xad(low),
+                    units.format_xad(high),
                     units.format_xad(ceiling)
                 );
             }
@@ -515,18 +520,19 @@ impl Console {
                 let strand = strand(s)?;
                 let supply = self.network.audit_supply(self.selected, strand)?;
                 let ledger = self.network.node(self.selected)?.ledger(strand);
-                #[cfg(feature = "paid-checkpoints")]
                 println!(
                     "RandomX subsidies {} atoms   ZeroSync subsidies {} atoms",
                     supply.issued - supply.prover_issued,
                     supply.prover_issued
                 );
                 println!(
-                    "Height {}   retained subsidies {}   remaining backing {}   last expired backing {}   last reduction {} atoms",
+                    "Height {}   retained issuance {}   remaining {} to {}   last expired {} to {}   last reduction {} atoms",
                     ledger.number(),
                     supply.issued,
-                    supply.remaining,
-                    supply.expired,
+                    supply.remaining.low,
+                    supply.remaining.high,
+                    supply.expired.low,
+                    supply.expired.high,
                     supply.reduced
                 );
             }
@@ -579,31 +585,30 @@ impl Console {
                     .ok_or(Error("master outside retained history"))?
                     .pool();
                 let remaining = ledger
-                    .pool_balance(height)
-                    .ok_or(Error("missing pool balance"))?;
+                    .pool_bounds(height)
+                    .ok_or(Error("missing pool bounds"))?;
                 println!(
-                    "Master {h}   created backing {}   unallocated {remaining} atoms at height {}",
-                    pool.created(),
-                    ledger.number()
+                    "Master {h}   pool at height {} holds {} to {} atoms",
+                    ledger.number(),
+                    remaining.low,
+                    remaining.high
                 );
-                let fees = pool.fees();
-                let reward = xad::protocol::subsidy(height)
-                    .checked_add(fees)
-                    .ok_or(Error("miner reward overflow"))?;
-                let payments = pool
-                    .created()
-                    .checked_sub(reward)
-                    .and_then(|n| n.checked_sub(pool.prover_reward()))
-                    .ok_or(Error("unfunded miner fees"))?;
-                #[cfg(feature = "paid-checkpoints")]
-                println!("ZeroSync {} atoms", pool.prover_reward());
+                if let Some(commitment) = ledger.pool_commitment(height) {
+                    println!("Pool commitment {}", mining::hex(&commitment));
+                }
                 println!(
-                    "Miner {reward} atoms including {fees} in fees   backing after miner allocation {payments} atoms",
+                    "Miner {} atoms including {} in fees   ZeroSync {} atoms",
+                    xad::protocol::subsidy(height) + pool.fees(),
+                    pool.fees(),
+                    pool.prover_reward()
                 );
-                for (source, debit) in pool.deductions() {
+                if let Some(commitment) = pool.renewal_commitment() {
                     println!(
-                        "Deducted {debit} atoms of backing from master {}",
-                        block_number(source)
+                        "{} renewals   combined amount {} to {} atoms   commitment {}",
+                        pool.renewal_count(),
+                        pool.renewal_minimum(),
+                        pool.renewal_ceiling(),
+                        mining::hex(&commitment)
                     );
                 }
             }
@@ -644,7 +649,6 @@ impl Console {
                     "{} observations, {} basis points",
                     score.observations, score.basis_points
                 );
-                #[cfg(feature = "zerosync")]
                 {
                     let (count, span) = self.network.checkpoint_service(self.selected, amount(id)?);
                     println!("{count} verified checkpoint advances over {span} ms");
@@ -702,7 +706,6 @@ impl Console {
                         "No chain update"
                     }
                 );
-                #[cfg(feature = "zerosync")]
                 zerosync::status(self.network.node(self.selected)?);
             }
             ["save", name] => files::save(name, self.network.node(self.selected)?)?,
@@ -753,7 +756,6 @@ impl Console {
             ["window", scope, limit] => {
                 self.set_window(scope, limit, "Payment", Node::set_slave_window)?;
             }
-            #[cfg(feature = "paid-checkpoints")]
             ["window", "zerosync", scope, limit] => {
                 self.set_window(scope, limit, "ZeroSync", Node::set_zerosync_window)?;
             }
@@ -772,7 +774,6 @@ impl Console {
                     "Encoded records {} bytes   complete {} bytes",
                     stats.stored_bytes, stats.original_bytes
                 );
-                #[cfg(feature = "paid-checkpoints")]
                 println!(
                     "ZeroSync window {}   local proofs {}   pruned proofs {}",
                     chain.zerosync_window(),
@@ -1114,12 +1115,10 @@ impl Console {
                     "{PRIVACY_WARNING}\nData directory  {}\n{HELP}",
                     files::DATA_DIR
                 );
-                #[cfg(feature = "zerosync")]
                 zerosync::help();
                 Ok(())
             }
             ["status"] => self.status(),
-            #[cfg(feature = "zerosync")]
             ["zerosync", rest @ ..] => self.zerosync(rest),
             ["prove-exclusion", name, s] => {
                 let chain = self.network.node(self.selected)?.ledger(strand(s)?);

@@ -1,4 +1,4 @@
-# Private solo renewals in XAD v15
+# Private solo renewals in XAD v16
 
 A renewal spends one mature receipt from the preceding period and sends
 the converted value less a fee to one ordinary address on the same strand.
@@ -32,7 +32,7 @@ period and minimum fee. It cannot guarantee that the chosen ring will
 fit the remaining backing or that a miner will include the transaction.
 The node never switches to a public amount as a fallback.
 
-## What travels on the wire
+## What the wallet signs
 
 The [v15 encoder](wire.rs) writes one shared payment statement, one
 proof bundle and the input authorization. The last signed byte selects
@@ -59,72 +59,60 @@ independently. The miner receives the scheduled subsidy plus the exact
 signed fees. Native and merged mining both use the same RandomX ticket
 rules. There is no separate renewal job or pre-mining commitment.
 
-## What a node can check publicly
+## A renewal of 100 atoms
 
-For each of the 16 positions, take its authenticated nominal upper
-limit. A public reward has a known share. A private credit can have a
-limit as large as the entire payment that created it. Convert the
-largest limit using the previous period’s integer ratio, rounding down.
-Call that reservation `R`. The signed proof checks the selected input,
-conversion if required, fee and new credit. For a valid opening,
+Alice owns a 100-atom receipt. She pays a fee of two atoms and renews
+to Bob. Suppose the largest candidate in the ring has a public limit
+of 200 atoms, there is no reduction and at least 200 atoms of headroom
+remain. Alice presses Send once.
+
+| Participant | What changes |
+|---|---|
+| Alice | Spends one 100-atom receipt |
+| Bob | Decrypts a fresh 98-atom receipt |
+| Miner | Collects two atoms in fees |
+| Owners of the 15 decoys | Keep their outputs |
+| Validator | Checks that the gross debit is between 3 and 200 atoms and moves its commitment |
+
+The exact debit is 100. The master never books 200 as an actual debit.
+A full replay sees the ring, the fee, the new output commitment and a
+public upper bound. An observer who knows all candidate values may
+learn more. In a ring of equal public rewards the debit is already known.
+
+### When the ring’s limit is too high
+
+Now suppose the current period can take only 150 more atoms after
+allowing for future mining. The wallet still has the fresh output mask
+while it signs. It uses that mask to prove two values are nonnegative.
 
 ```text
-fee + 1 ≤ converted input ≤ R
-new receipt = converted input − fee
+gross − fee − 1
+150 − gross
 ```
 
-The [master](../pool/expiry.rs) subtracts the sum of reservations from
-the previous budget and adds it to the current budget. The node checks
-available mature backing and leaves room for all scheduled subsidies
-through the cut. Unallocated old backing expires. Public counters track
-these budgets. In general they cannot tell an auditor the exact sum of
-private balances.
+The [limit proof](limit.rs) uses one aggregated Bulletproofs+ range
+proof. A public shift binds each side to the signed transaction ID, the
+upper bound and its position. The 8-byte limit and 1,041 proof bytes
+travel with the submission. A relay preserves them in both stem and
+fluff. The miner stores them once in the signed master. The base
+payment and its ID stay unchanged.
 
-### What happens to 100 atoms?
+A limit of 150 covers Alice’s 100. A limit of 100 also works. A limit
+of 99 fails. A miner has no private mask with which to make a tighter
+proof. Two independent renewals can each fit alone and exceed the
+remaining room together. A stale submission may need to be rebuilt.
 
-Open `research/renewal-inference/amounts.html` in the local archive.
-Change the wallet’s private amount, advance through twelve renewal
-periods or change how many renewals confirm in a period.
+### How several renewals share a limit
 
-Suppose Alice owns 100 atoms and signs a renewal to Bob with a fee of
-two atoms. One of the 15 decoys came from an earlier 200-atom split.
-That split might have produced 80 and 120. The public record gives
-the node an upper limit of 200 for either output. Suppose the other
-limits are no larger and there was no reduction.
+The [validator](../pool/splits.rs) looks up each ring position in
+the parent. A payment with two positive outputs and a total limit of
+200 gives either output a limit of 199. Together they can use at most
+200. A position appearing in several rings counts once. After a
+reduction, the node rounds each bound down in the new units.
 
-| View | What changes |
-|---|---|
-| Alice’s wallet | Spends one 100-atom receipt |
-| Bob’s wallet | Receives 98 atoms |
-| Miner | Collects two atoms in fees |
-| Owners of all 15 decoys | Keep their outputs |
-| Node | Moves 200 units of backing between the period budgets |
-
-The wallets account for exactly `98 + 2 = 100` atoms. The node’s upper
-limit protects against choosing the wrong input value. The unused
-100 units of backing give nobody an extra receipt. If only 150 units
-of backing are available, this particular ring fails the check and
-Alice keeps the unspent receipt until expiry. A different ring may
-fit if a decoy caused the high limit. If the limit on Alice's own
-output exceeds the available room, every ring containing it will
-fail until conditions change. See the [integer checks](../ledger/LIVE_SUPPLY.md)
-and the local examples in `research/renewal-inference/NODE.md`.
-
-## Privacy and verification
-
-The public sees the ring, fee, timing, transaction shape, work and
-backing. If all 16 possible inputs have the same known value, the
-net amount follows from that value and the fee. Independent signing
-does not guarantee anonymity. The funding and hiding assumptions are
-separate from the [public backing identity](../ledger/CONSERVATION.md).
-
-The [local tests](../../README.md#local-tests-and-research) exercise every
-possible signer in a ring, two renewals on a RandomX ticket, expiry, a
-conversion and restoration from a key backup after pruning. The wallet
-test spends a renewed receipt in an ordinary payment. The notes in
-`research/renewal-inference/NODE.md` describe the synthetic histories and
-limits. Run these checks from the project root with the local Rust cache.
-
-```sh
-./research/renewal-inference/node.sh
-```
+The node combines these constraints with any sender proofs. The
+result bounds the possible total. It can still overestimate the
+actual debit. The [ledger](../ledger/LIVE_SUPPLY.md) also checks
+maturity, issuance, retention room and the common opening balance.
+See [conservation and assumptions](../ledger/CONSERVATION.md) for what
+the arithmetic can establish under cryptographic failure.

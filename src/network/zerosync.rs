@@ -1,5 +1,4 @@
 //! Direct links carry the same bounded packet as an offline import.
-#[cfg(feature = "paid-checkpoints")]
 mod bootstrap;
 use super::Network;
 use crate::relay::Peer;
@@ -30,7 +29,6 @@ impl Network {
         now: u64,
     ) -> Result<Option<Peer>> {
         self.node(local)?.ensure_running()?;
-        #[cfg(feature = "paid-checkpoints")]
         if let Some(peer) = self.bootstrap(local, engine, now)? {
             return Ok(Some(peer));
         }

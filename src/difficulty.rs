@@ -74,7 +74,6 @@ fn median(values: &mut [u64]) -> u64 {
 }
 
 impl History {
-    #[cfg(feature = "zerosync")]
     pub(crate) fn last_timestamp(&self) -> Option<u64> {
         self.0.back().map(|sample| sample.timestamp)
     }

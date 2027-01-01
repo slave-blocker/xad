@@ -130,7 +130,6 @@ impl Node {
 impl History {
     /// A checkpoint must describe one possible past view. Looking up
     /// eight independent IDs alone would allow omitting a side dependency.
-    #[cfg(feature = "zerosync")]
     pub(crate) fn matches_checkpoint(&self, heights: &[u64; STRANDS], tips: &Tips) -> bool {
         self.closed_view(heights, tips, false)
             && Strand::all().into_iter().all(|s| {
@@ -140,7 +139,6 @@ impl History {
             })
     }
 
-    #[cfg(feature = "zerosync")]
     pub(crate) fn closed_view(&self, heights: &[u64; STRANDS], tips: &Tips, replay: bool) -> bool {
         let Some(reached) = self.index.ancestors(self, tips) else {
             return false;

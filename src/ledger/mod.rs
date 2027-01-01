@@ -1,7 +1,6 @@
 //! One strand's active chain. No initial balance, premined rewards or test
 //! acceptance path is available in normal builds.
 mod boundary;
-#[cfg(feature = "paid-checkpoints")]
 mod checkpoints;
 mod compact;
 mod live;
@@ -9,7 +8,6 @@ mod pools;
 mod replay;
 mod storage;
 mod trail;
-#[cfg(feature = "paid-checkpoints")]
 pub use checkpoints::DEFAULT_ZEROSYNC_WINDOW;
 pub(crate) use trail::FundingPayment;
 pub use trail::{Spend, SpendPool, TrailReport};
@@ -31,7 +29,7 @@ pub(crate) use compact::Refill;
 pub use compact::StorageStats;
 use compact::Stored;
 pub use live::LiveSupply;
-pub use pools::{PoolLedger, Supply};
+pub use pools::{Interval, PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -39,7 +37,6 @@ pub use storage::Pins;
 
 #[derive(Clone)]
 struct Entry {
-    #[cfg(feature = "paid-checkpoints")]
     origins: checkpoints::Origins,
     block: Stored,
     id: Hash,
@@ -62,7 +59,6 @@ pub struct Ledger {
     pools: PoolLedger,
     trail: trail::Trail,
     window: u64,
-    #[cfg(feature = "paid-checkpoints")]
     zerosync_window: u64,
     images: BTreeMap<Compressed, u64>,
     keys: BTreeMap<Compressed, u64>,
@@ -97,7 +93,6 @@ impl Ledger {
             pools: PoolLedger::default(),
             trail: trail::Trail::default(),
             window: HISTORY_LIMIT,
-            #[cfg(feature = "paid-checkpoints")]
             zerosync_window: DEFAULT_ZEROSYNC_WINDOW,
             images: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -136,7 +131,6 @@ impl Ledger {
 
     // Replay can use the authenticated parent at rank zero. Never put it in
     // positions: the confirmation index has rows only for retained masters.
-    #[cfg(feature = "zerosync")]
     pub(crate) fn checkpoint_block_id(&self, height: u64, replay: bool) -> Option<Hash> {
         if (replay || self.replaying) && height != 0 && height == self.floor() {
             // start_replay checked the seal. The first retained master
@@ -150,7 +144,6 @@ impl Ledger {
         self.block_id(height)
     }
 
-    #[cfg(feature = "paid-checkpoints")]
     pub(crate) fn checkpoint_position(&self, id: &Hash, replay: bool) -> Option<u64> {
         self.position(id).or_else(|| {
             let floor = self.floor();
@@ -158,7 +151,6 @@ impl Ledger {
         })
     }
 
-    #[cfg(feature = "zerosync")]
     pub(crate) fn checkpoint_time(&self, height: u64) -> Option<u64> {
         if height == 0 {
             return Some(0);
@@ -371,7 +363,6 @@ impl Ledger {
     /// pruning the payment proofs.
     pub fn slave(&self, height: u64, index: usize) -> Option<&Slave> {
         let stored = &self.entry(height)?.block;
-        #[cfg(feature = "paid-checkpoints")]
         if Some(index) == stored.master().checkpoint_slave_index() {
             return stored.proof_slave().filter(|s| s.checkpoint().is_some());
         }
@@ -445,7 +436,6 @@ impl Ledger {
         verifier: &mut impl VerifyWork,
         now: u64,
     ) -> Result<()> {
-        #[cfg(feature = "paid-checkpoints")]
         require(
             block.master().checkpoint_slave_index().is_some() == block.receipt().is_some(),
             "new block requires a full checkpoint slave",
@@ -478,16 +468,13 @@ impl Ledger {
             .checked_add(u128::from(difficulty))
             .ok_or(Error("work overflow"))?;
         block.verify(self.tip, difficulty, verifier)?;
-        #[cfg(feature = "paid-checkpoints")]
-        {
-            if let Some(proof) = self.resolve_checkpoint(block, stored.statement())? {
-                stored.miner_slave().check_prover(
-                    block.paid_ticket(),
-                    proof,
-                    self.next_scale(),
-                    block.prover_reward(),
-                )?;
-            }
+        if let Some(proof) = self.resolve_checkpoint(block, stored.statement())? {
+            stored.miner_slave().check_prover(
+                block.paid_ticket(),
+                proof,
+                self.next_scale(),
+                block.prover_reward(),
+            )?;
         }
         let ages = block.spend_ages();
         require(
@@ -523,10 +510,8 @@ impl Ledger {
         self.locks
             .extend(effects.locks.into_iter().map(|id| (id, self.height)));
         self.tip = block.master().raw_id();
-        #[cfg(feature = "paid-checkpoints")]
         let origins = self.next_origins(&block);
         self.entries.push_back(Entry {
-            #[cfg(feature = "paid-checkpoints")]
             origins,
             block,
             id: self.tip,
@@ -574,7 +559,6 @@ impl Ledger {
         Arc::make_mut(&mut boundary).witnesses = witnesses;
         self.entries
             .retain(|entry| crate::protocol::previous_period(entry.block.master().height()) == cut);
-        #[cfg(feature = "paid-checkpoints")]
         for entry in &mut self.entries {
             entry.origins.rebase(cut);
         }
@@ -623,8 +607,11 @@ impl View for Ledger {
             .map(|output| self.ring_record(id, output))
             .or_else(|| self.historical()?.witnesses.get(&id).map(|w| w.member))
     }
-    fn renewal_limit(&self, id: OutputId) -> Option<u64> {
-        self.trail.source_limit(self, id)
+    fn renewal_source(&self, id: OutputId) -> Option<crate::pool::Source> {
+        self.trail.source(self, id)
+    }
+    fn renewal_budget(&self) -> (u64, u64) {
+        self.pools.renewal_budget(self.next_spend_ages())
     }
     fn retained_output(&self, id: OutputId) -> Option<&Output> {
         self.output(id)

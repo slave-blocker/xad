@@ -11,11 +11,7 @@ use xad::wallet::Wallet;
 use xad::{Error, Pins, Result};
 use zeroize::Zeroizing;
 
-pub(super) const DATA_DIR: &str = if cfg!(feature = "paid-checkpoints") {
-    ".xad-expiry/private-renewals-v15"
-} else {
-    ".xad-expiry/private-renewals-v15-unpaid"
-};
+pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v16";
 
 fn directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -92,7 +88,6 @@ pub fn import(name: &str) -> Result<Block> {
     Block::from_bytes(&read(&path("blocks", name)?, 32 * 1024 * 1024)?)
 }
 
-#[cfg(feature = "zerosync")]
 fn write_checkpoint(path: &Path, proof: &xad::zerosync::Checkpoint) -> Result<()> {
     let mut file = create(path)?;
     file.write_all(proof.as_bytes())
@@ -100,12 +95,10 @@ fn write_checkpoint(path: &Path, proof: &xad::zerosync::Checkpoint) -> Result<()
         .map_err(|_| Error("ZeroSync packet write failed"))
 }
 
-#[cfg(feature = "zerosync")]
 pub fn export_checkpoint(name: &str, proof: &xad::zerosync::Checkpoint) -> Result<()> {
     write_checkpoint(&path("zerosync", name)?.with_extension("packet"), proof)
 }
 
-#[cfg(feature = "zerosync")]
 pub fn import_checkpoint(name: &str) -> Result<Vec<u8>> {
     read(
         &path("zerosync", name)?.with_extension("packet"),
@@ -133,7 +126,6 @@ pub fn save(name: &str, node: &Node) -> Result<()> {
         .and_then(|_| separate.sync_all())
         .map_err(|_| Error("pin write failed"))?;
     // The optional receipt is separate from the native checkpoint and pins.
-    #[cfg(feature = "zerosync")]
     if let Some(proof) = node.zerosync()
         && let Err(error) = write_checkpoint(&location.with_extension("zerosync"), proof)
     {
@@ -147,12 +139,10 @@ pub fn restore(name: &str, engine: &mut RandomX, now: u64) -> Result<Node> {
     let pins = Pins::from_bytes(&read(&location.with_extension("pins"), 544)?)?;
     let mut file = BufReader::new(open(&location.with_extension("chain"))?);
     let node = Node::restore(&mut file, &pins, engine, now)?;
-    #[cfg(feature = "zerosync")]
     let node = restore_checkpoint(node, &location.with_extension("zerosync"));
     Ok(node)
 }
 
-#[cfg(feature = "zerosync")]
 fn restore_checkpoint(mut node: Node, file: &Path) -> Node {
     if !matches!(file.try_exists(), Ok(false)) {
         let result = read(file, xad::zerosync::MAX_PACKET_BYTES as u64)
@@ -176,36 +166,6 @@ pub struct Unlocked {
     expected: Option<xad::Hash>,
 }
 
-// A gap can hide later swap state. Refuse to silently resume an older
-// revision or create an unrelated wallet under an existing name.
-fn legacy_revision(location: &Path) -> Result<u64> {
-    let error = Error("cannot inspect wallet revisions");
-    let entries = fs::read_dir(location.parent().ok_or(error)?).map_err(|_| error)?;
-    let mut latest = 0u64;
-    let mut count = 0u64;
-    for entry in entries {
-        let file = entry.map_err(|_| error)?.path();
-        if file.file_stem() != location.file_name() {
-            continue;
-        }
-        let Some(suffix) = file.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Ok(revision) = suffix.parse::<u64>() else {
-            continue;
-        };
-        if revision == 0 || revision.to_string() != suffix {
-            return Err(Error("invalid wallet revision"));
-        }
-        count += 1;
-        latest = latest.max(revision);
-    }
-    if latest != count {
-        return Err(Error("missing wallet revision"));
-    }
-    Ok(latest)
-}
-
 fn wallet_bytes(location: &Path) -> Result<Option<Vec<u8>>> {
     let head = location.with_extension("current");
     let limit = 16 * 1024 * 1024;
@@ -222,11 +182,20 @@ fn wallet_bytes(location: &Path) -> Result<Option<Vec<u8>>> {
     {
         return Err(Error("missing current wallet, preserve the backup"));
     }
-    let old = legacy_revision(location)?;
-    if old == 0 {
-        return Ok(None);
+    // A numeric revision can contain pending swaps. Never silently replace it.
+    let error = Error("cannot inspect wallet revisions");
+    for entry in fs::read_dir(location.parent().ok_or(error)?).map_err(|_| error)? {
+        let path = entry.map_err(|_| error)?.path();
+        if path.file_stem() == location.file_name()
+            && path
+                .extension()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(Error("unsupported wallet revision, preserve the original"));
+        }
     }
-    read(&location.with_extension(old.to_string()), limit).map(Some)
+    Ok(None)
 }
 
 fn fingerprint(bytes: &[u8]) -> xad::Hash {

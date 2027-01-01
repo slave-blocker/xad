@@ -57,34 +57,17 @@ impl Decode for RingPolicy {
     }
 }
 
-/// Bound an old receipt using every ring position and the publicly
-/// checked conversion. This calculation never selects a real position.
-pub(crate) fn ring_reserve(
-    ring: &[crate::protocol::OutputId],
-    fee: u64,
-    scale: crate::amount::DecimalScale,
-    mut nominal: impl FnMut(crate::protocol::OutputId) -> Option<u64>,
-) -> Result<u64> {
-    require(ring.len() == crate::RING_SIZE, "missing renewal references")?;
-    let mut largest = 0;
-    for &id in ring {
-        let limit = nominal(id).ok_or(Error("missing renewal limit"))?;
-        require(limit <= crate::amount::CAPACITY, "invalid renewal limit")?;
-        largest = largest.max(limit);
-    }
-    let gross = scale.ratio().divide(largest).0;
-    require(gross > fee, "renewal cannot fund a positive output")?;
-    Ok(gross)
-}
-
 impl Transaction {
-    pub(crate) fn private_reserve(&self, view: &impl View) -> Result<u64> {
-        if !self.is_renewal() {
-            return Ok(0);
-        }
-        ring_reserve(self.possible_sources(0), self.fee(), self.scale(), |id| {
-            view.renewal_limit(id)
-        })
+    /// Use the same candidate limits as a validating node.
+    pub(crate) fn ring_ceiling(&self, view: &impl View) -> Result<u64> {
+        require(self.is_renewal(), "expected a renewal")?;
+        crate::pool::Ceilings::default().include(
+            self.possible_sources(0),
+            self.fee(),
+            None,
+            self.scale(),
+            |id| view.renewal_source(id),
+        )
     }
 
     pub fn is_renewal(&self) -> bool {
