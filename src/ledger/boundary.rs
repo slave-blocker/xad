@@ -83,7 +83,7 @@ impl Ledger {
 }
 
 fn member_digest(id: OutputId, member: Witness) -> Hash {
-    hash(b"boundary/member/v16", &[&id.bytes(), &member.bytes()])
+    hash(b"boundary/member/v17", &[&id.bytes(), &member.bytes()])
 }
 
 fn spend_digest(image: &Compressed) -> Hash {
@@ -173,7 +173,7 @@ impl Boundary {
         let mut header = Vec::new();
         self.header(&mut header);
         hash(
-            b"boundary/master-pools/v16",
+            b"boundary/master-pools/v17",
             &[&header, self.hashes.as_flattened()],
         )
     }

@@ -2,7 +2,7 @@
 
 [Back to XAD](README.md) · [Benchmarks and tests](BENCHMARKS.md)
 
-The examples use the v16 node. Start with [a fresh local chain](#build-and-run).
+The examples use the v17 node. Start with [a fresh local chain](#build-and-run).
 The first session needs no wallet. The payment and renewal examples assume
 you already have mature test funds on the selected strand.
 
@@ -36,9 +36,9 @@ for one and two outputs. The tables add 97,248 bytes once per build.
 Every ordinary output proves the same range from one atom to the strand
 capacity. A wallet can still narrow that range using public history.
 
-A one-input, one-output [renewal](#renewing-a-balance) uses the same
-10,414 bytes unless the previous period closed with a reduction.
-An invoice, swap or conversion changes the layout.
+A [renewal](#renewing-a-balance) normally uses 10,414 signed bytes.
+A tighter public limit can shorten the proof. An invoice, swap or
+conversion changes the layout.
 
 <details>
 <summary>🔬 Check the byte counts and reproduce the measurements</summary>
@@ -78,7 +78,7 @@ cargo test --release --locked --offline --jobs 1 --lib wallet_to_block -- --igno
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. Upgrade every node together. Each node requires the v16 master
+> chain. Upgrade every node together. Each node requires the v17 master
 > format, dedicated proof slaves for new checkpoints and the
 > [current verifier](zerosync/PAID.md). Keep old snapshots, validation
 > pins and wallets with pending swaps separate.
@@ -98,7 +98,7 @@ cargo build --release --locked --offline
 ./target/release/xad shell
 ```
 
-The console uses `.xad-expiry/master-pools-v16/`. Node 0 starts with mining off. You can try these commands without a wallet.
+The console uses `.xad-expiry/master-pools-v17/`. Node 0 starts with mining off. You can try these commands without a wallet.
 
 | At the `xad>` prompt | What to look for |
 |---|---|
@@ -328,8 +328,10 @@ after restoring a backup made before payment, as long as the new output
 is still retained and the wallet has its keys.
 
 If a ring includes a large decoy and little room remains, the wallet
-can prove the renewal fits a smaller public limit. It does this before
-sending. The limit proof adds 1,049 bytes to relay and master weight.
+can sign a smaller public limit. For a limit of 150 and a fee of two,
+the new receipt must contain between one and 148 atoms. The node checks
+this in the serial proof. The separate master proof adds 1,049 bytes
+to relay and master weight. Both travel in one submission.
 **Renew early and check confirmation.** Another renewal or a prover
 award may use the available room first. [How renewal works](src/transaction/RENEWALS.md)
 
@@ -390,7 +392,7 @@ can check `locked amount = new credit + fee`.
 <details>
 <summary>🔐 Wallet files and recovery</summary>
 
-Keep `.xad-expiry/master-pools-v16/` private. The [wallet](src/wallet/vault.rs) stages
+Keep `.xad-expiry/master-pools-v17/` private. The [wallet](src/wallet/vault.rs) stages
 encrypted data in `.pending` before replacing `.current` and keeps one
 `.previous` backup. An interrupted save can leave a staging file that
 blocks another save. Preserve all three files. A backup can lack recent
@@ -549,7 +551,7 @@ ceiling.
 | [CLSAG on Curve41417](src/crypto/clsag.rs) | Ring authorization and key images for detecting repeated spends |
 | [Commitments and Bulletproofs+](src/crypto/range.rs) | Commitment balance including the public fee, and amount ranges |
 | [Ordinary payments and swap funding](src/transaction/fail_stop/funding/compact.rs) | Selected credits match one-use serials and balance against outputs plus fee |
-| [Private renewal](src/transaction/expiry.rs) | One older input funds a new receipt plus the fee. The ring and any attached limit proof bound the debit. |
+| [Private renewal](src/ledger/CONSERVATION.md#the-renewal-limit) | One older input funds the receipt plus the fee. The serial equations enforce any signed limit, which must match the master. |
 | [Claims and refunds](src/transaction/fail_stop/funding/compact.rs) | The named lock is consumed once and its binding matches the new credit plus fee |
 | [Public accounting](src/ledger/pools.rs) | Only scheduled miner subsidies and eligible prover payments add issuance |
 

@@ -13,7 +13,7 @@ With the [local toolchain](#run-it) installed, use these commands
 from the repository root. The demo, timings and test commands use the
 [local test archive](../README.md#local-tests-and-research).
 
-| Command | XAD v16 with version 3 receipts |
+| Command | XAD v17 with version 3 receipts |
 |---|---|
 | `./zerosync/run.sh demo` | Check two saved receipts and the separate miner and prover payments on two nodes. |
 | `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore, receipt import and eight-strand bootstrap. |

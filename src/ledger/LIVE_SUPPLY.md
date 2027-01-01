@@ -48,7 +48,7 @@ opening key, a private balance database or a second message from Alice.
 
 ## What the master signs
 
-Every [master](../block.rs) uses format bits `0x60`. The high bit
+Every [master](../block.rs) uses format bits `0x68`. The high bit
 indicates merged mining and the low three bits select a strand.
 The [pool fields](../pool/mod.rs) have the following sizes.
 
@@ -72,7 +72,10 @@ binds the body hash, payment and renewal counts and ordered key images.
 2. Each renewal must cover its fee plus one positive output atom.
    The [source calculation](../pool/splits.rs) counts distinct ring
    positions and limits both outputs of a split to their shared total.
-   A [sender proof](../transaction/limit.rs) can narrow the range.
+   The signed ceiling must agree with the [master proof](../transaction/limit.rs)
+   slot, including absence. For a declared limit `U`, the independent
+   [serial verifier](../transaction/fail_stop/funding/compact.rs) checks
+   the new output minus one in `[0, U − fee − 1]`.
 3. Add the new minimum to `M.low`. Add the upper limit to `M.high`
    and cap it by the opening stock still eligible for renewal.
    Already locked rewards cannot fund a spend. Reject an empty range.
@@ -106,8 +109,10 @@ A [boundary](boundary.rs) commits to the opening interval, commitment,
 losses, maturity data and authenticated source records. It preserves
 which outputs share a payment limit. Local [pruning](compact.rs) keeps
 the signed master, output records, fees, payment references and IDs
-needed to recheck attached limits. A full historical proof audit still
-needs the original authenticated bodies. Expired outputs cannot return.
+needed to recheck the attached Curve41417 proofs. A compact restart
+relies on local v17 validation pins for the discarded serial proofs.
+A fresh audit needs the original authenticated bodies. Expired outputs
+cannot return.
 
 ## What a full replay establishes
 
@@ -137,10 +142,11 @@ spent serials, key images and the settled checkpoint for that branch.
 An observer can analyze public data without submitting anything.
 
 **Soundness.** Integer arithmetic checks issuance, caps and possible
-balances independently of curve arithmetic. It cannot certify that a
-hidden credit really lies within those bounds if every binding and
-proof can fail. The [conservation argument](CONSERVATION.md) lists
-the assumptions.
+balances. Exact serial equations link each declared ceiling to the
+selected source after conversion, even if every secret is known.
+This result needs correct arithmetic, fixed public parameters and
+the actual parent records. The [conservation argument](CONSERVATION.md)
+separates that result from history validation and the Curve41417 proof.
 
 **Availability.** One submission is enough for the protocol. Limits,
 maturity, contention, fees and expiry can still cause rejection. A

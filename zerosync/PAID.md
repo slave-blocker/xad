@@ -10,9 +10,9 @@ The [master accounts](../src/ledger/LIVE_SUPPLY.md) include both
 amounts. Conservation checks earn no reward.
 
 Every build checks the [pinned guest](../src/zerosync.rs) and the
-[combined minimum](../src/zerosync/protocol/paid.rs). A v16 master
-uses format bits `0x60` and version 3 receipts (`XADpkt03`).
-Snapshots use `XADDEV30` and `XADLOC30`. Earlier masters and snapshots
+[combined minimum](../src/zerosync/protocol/paid.rs). A v17 master
+uses format bits `0x68` and version 3 receipts (`XADpkt03`).
+Snapshots use `XADDEV31` and `XADLOC31`. Earlier masters and snapshots
 are rejected. Upgrade every node together and use a fresh development
 history. The checkpoint guest and ordinary payment encoding are unchanged.
 
@@ -34,11 +34,10 @@ snapshot restore, a synthetic cutoff boundary and the mempool ranking
 rule. The competing receipts cover 20 and 21 masters from the same
 settled genesis receipt. Seven strands advance before strand 1 pays.
 
-The fixture loader replays the proof slave
-fixtures in `batch.blocks` for `twenty.packet`.
-Adding `extra.block` permits `twenty-one.packet`. Earlier fixtures exercise
-rejection of the previous guest, inline masters and successors that
-reference a different native history.
+The local tests replay `tests/paid/v17/batch.blocks` for `twenty.packet`.
+Adding `extra.block` permits `twenty-one.packet`. Earlier recordings
+exercise rejection of the previous guest, inline masters, v16 masters
+and successors that reference a different native history.
 
 `./zerosync/run.sh prove-demo` generates genesis and a 20-master proof
 with disposable wallets and verifies both payments. It uses the local CPU and
@@ -259,7 +258,7 @@ validation pins. Initialized nodes keep native fork choice and ordinary
 
 ## Timing and limits
 
-[Measured v16 samples](../BENCHMARKS.md#generating-receipts) cover
+[Measured v17 samples](../BENCHMARKS.md#generating-receipts) cover
 20 and 21 new masters from the same settled genesis receipt. Each
 verified packet paid the full miner subsidy plus a separate prover
 award when presented to an eligible paying strand. A short proof run

@@ -30,7 +30,8 @@ const CHECKPOINT_SLAVE: u16 = 1 << 14;
 // An image-free summary normally encodes a coinbase age in 0..REWARD_AGE.
 // Reserve a distinct count for the optional slave immediately before it.
 const CHECKPOINT_SUMMARY: u8 = u8::MAX;
-const MASTER_FORMAT: u8 = 0x60;
+// A v17 master requires serial ranges for all declared renewal limits.
+const MASTER_FORMAT: u8 = 0x68;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
@@ -693,6 +694,7 @@ impl Block {
         for tx in bodies.iter_mut().flat_map(|b| &mut b.transactions) {
             if tx.is_renewal() {
                 tx.limit = limits.next().ok_or(Error("missing renewal slot"))?.clone();
+                tx.checked_limit()?;
             }
         }
         require(limits.next().is_none(), "unused renewal slot")?;

@@ -1,13 +1,29 @@
-//! A sender can prove a tighter ceiling before dropping the output mask.
-//! The proof binds the signed transaction ID. It never changes that ID.
+//! Decide the limit before signing. The serial proof uses it directly.
+//! The master also carries a Curve41417 proof bound to the finished ID.
 use super::*;
 use crate::{
     amount::CAPACITY,
     crypto::curve::{G, challenge},
 };
 
-/// A detachable statement about an already signed solo. The master
-/// contains the proof, never the gross value, its mask or a decryption key.
+/// The same candidate bounds the validator computes from the parent.
+pub(super) fn ring_ceiling(view: &impl View, ring: &[OutputId], fee: u64) -> Result<u64> {
+    crate::pool::Ceilings::default().include(ring, fee, None, view.next_scale(), |id| {
+        view.renewal_source(id)
+    })
+}
+
+// Renewals have no invoice attachment. Use eight bytes of their existing
+// nonce for the signed gross ceiling. Zero means no tighter limit.
+pub(super) fn signed_limit(policy: RingPolicy, nonce: &Hash) -> Option<u64> {
+    if policy == RingPolicy::Payment {
+        return None;
+    }
+    let upper = u64::from_le_bytes(nonce[..8].try_into().unwrap());
+    (upper != 0).then_some(upper)
+}
+
+/// The master contains the proof, never the gross value or its mask.
 #[derive(Clone)]
 pub(crate) struct LimitProof {
     pub upper: u64,
@@ -16,7 +32,7 @@ pub(crate) struct LimitProof {
 
 fn shift(tx_id: Hash, upper: u64, index: u8) -> Scalar {
     challenge(
-        b"master/v16/renewal-limit",
+        b"master/v17/renewal-limit",
         &[&tx_id, &upper.bytes(), &[index]],
     )
 }
@@ -85,6 +101,17 @@ impl Decode for LimitProof {
 }
 
 impl Transaction {
+    // A standalone slave carries the signed statement. A submission or
+    // joined block must also supply exactly the corresponding master slot.
+    pub(crate) fn checked_limit(&self) -> Result<Option<u64>> {
+        let signed = signed_limit(self.policy, &self.core.proof.nonce);
+        require(
+            signed == self.limit.as_ref().map(|proof| proof.upper),
+            "renewal limit differs from signed payment",
+        )?;
+        Ok(signed)
+    }
+
     pub(crate) fn verify_limit(&self) -> Result<()> {
         if let Some(proof) = &self.limit {
             require(self.is_renewal(), "limit on ordinary payment")?;
@@ -112,6 +139,7 @@ impl Transaction {
         if input.remaining() > 0 {
             tx.read_limit(&mut input)?;
         }
+        tx.checked_limit()?;
         require(input.remaining() == 0, "trailing submission bytes")?;
         Ok(tx)
     }

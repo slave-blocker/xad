@@ -13,8 +13,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 // Old snapshots do not carry the same validation rules or pruned records.
-const MAGIC: &[u8; 8] = b"XADDEV30";
-const LOCAL_MAGIC: &[u8; 8] = b"XADLOC30";
+const MAGIC: &[u8; 8] = b"XADDEV31";
+const LOCAL_MAGIC: &[u8; 8] = b"XADLOC31";
 const COMPACT: u64 = 1 << 63;
 const PRUNED_PROOF: u64 = 1 << 62;
 const MAX_MANIFEST: u64 = (8 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
@@ -116,7 +116,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // Pruning removes the sender work and settlement proofs. The local pin
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
-    let domain = b"snapshot/compact/master-pools/v16";
+    let domain = b"snapshot/compact/master-pools/v17";
     hash(domain, &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes])
 }
 

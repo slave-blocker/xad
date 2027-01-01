@@ -5,7 +5,7 @@ use xad::{Error, Result};
 
 fn run() -> Result<()> {
     eprintln!(
-        "XAD v16 with zero-knowledge master pools. Experiments only. Use isolated test funds."
+        "XAD v17 with zero-knowledge master pools. Experiments only. Use isolated test funds."
     );
     let mut console = app::Console::new()?;
     let args: Vec<_> = std::env::args().skip(1).collect();

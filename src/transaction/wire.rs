@@ -22,10 +22,15 @@ impl Core {
                 "invalid renewal fields",
             );
         }
-        // A solo has the ordinary 1-to-1 layout unless a prior reduction
-        // requires a conversion and a proof of the rounding remainder.
+        // A solo's signed ceiling fixes the exact number of digit rows.
+        // Check the size even before the master proof is reattached.
         let statement = match (self.inputs.len(), self.outputs.len()) {
-            (1, 1) if self.inputs[0].conversion.is_some() => 14_316,
+            (1, 1) if *policy == RingPolicy::Renewal => {
+                let upper = limit::signed_limit(*policy, &self.proof.nonce);
+                let reduction = self.inputs[0].conversion.map(|_| self.scale.ratio());
+                let fixed = if reduction.is_some() { 1_818 } else { 1_506 };
+                fixed + compact::Bounds::new(self.fee, upper)?.solo_bytes(reduction)?
+            }
             (1, 1) => 9_424,
             (1, 2) => 13_668,
             (2, 1) => 12_497,

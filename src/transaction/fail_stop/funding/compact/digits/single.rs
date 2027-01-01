@@ -39,9 +39,13 @@ fn plan(max: u64) -> Result<Vec<(usize, u64)>> {
         places.push((slot, covered));
         covered *= 27;
     }
-    if covered <= n / 9 {
-        places.push((7, covered));
-        covered *= 9;
+    // Three bits can cover up to 8 times the current interval. Just
+    // above that point a shortened nine-way digit and one bit cost
+    // less than four bits. Full capacity keeps its original weights.
+    if n > 8 * covered {
+        let weight = covered.min((n - covered) / 8);
+        places.push((7, weight));
+        covered += 8 * weight;
     }
     for slot in 8..ROWS {
         if covered == n {

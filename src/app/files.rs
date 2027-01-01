@@ -11,7 +11,7 @@ use xad::wallet::Wallet;
 use xad::{Error, Pins, Result};
 use zeroize::Zeroizing;
 
-pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v16";
+pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v17";
 
 fn directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();

@@ -11,6 +11,11 @@ The model in `research/zero-knowledge-pools/` studies the bounds on
 hidden transfers and the information a replay can reveal.
 The local `Maturity.lean` model checks how locked subsidies change the
 renewal limit and when a single sender can use the available room.
+The local `Coefficients.lean` file derives the polynomial identity
+from the individual coefficient checks. `SoloDigits.lean` checks which
+amounts the wallet can encode. `Projection.lean` removes the shared
+mask from the verifier's equations. `DebitLimit.lean` connects the
+v17 renewal limit to the selected source and the master interval.
 These models assume checked equations and records. They do not certify
 the Rust implementation or every cryptographic assumption.
 
@@ -157,6 +162,51 @@ This is exact floor division. Each amount, fee and ratio component is
 bounded by strand capacity `C`. The intermediate values satisfy
 `2 C² + C < 2^78`. The scalar modulus exceeds `2^254`.
 
+### The renewal limit
+
+The **actual monetary debit** is the effective integer value of the
+source selected by the serial equations. Call that value `D`, the
+one new credit `N` and the public fee `F`. For every accepted renewal
+with a declared gross limit `U`, the modeled equations imply
+
+```text
+D = N + F
+F + 1 ≤ D ≤ U
+```
+
+The [wallet](../transaction.rs) chooses the limit before signing.
+The [decoder](../transaction/wire.rs) reads it from the renewal nonce.
+The [verifier](../transaction/fail_stop/funding/compact.rs) requires the
+same limit in the master slot and checks `F < U ≤ C`. The ordinary
+output proof would only establish `1 ≤ N ≤ C`. A limited solo instead
+uses the same two coordinates as the debit equation to prove
+
+```text
+0 ≤ N − 1 ≤ U − F − 1
+```
+
+The [single-column schedule](../transaction/fail_stop/funding/compact/digits/single.rs)
+uses digits with 27, nine or two choices. Even when `U = F + 1`
+and no digit is needed, the two binding equations force the offset
+to zero. Adding back one and the fee gives the asserted interval.
+The selector fixes `D` directly for unchanged units. For a reduction
+the bounded remainder fixes the exact quotient above. Both cases
+use the very same `N + F`. Without a declared limit, the selector
+still restricts the debit to a candidate from the parent.
+
+The Lean theorem `ZeroPools.DebitLimit.declared_upper` does not assume
+that a Bulletproofs+ proof is sound, that any scalar is secret, or
+that a wallet supplied the true amount. The separate [master proof](../transaction/limit.rs)
+is still checked. An arbitrary opening of its Curve41417 point does
+not define spendable value. Only a credit that agrees with the
+monetary binding can be spent in this model.
+
+For several renewals, `master_interval` combines these limits with
+the shared bounds on distinct sources. The theorem `supply` applies
+that result at each step from genesis. It derives the debit interval
+for every master in the model. Correct parent records, grouping,
+maturity, fee funding and reward entitlement are still required.
+
 ## 3. Induct over the public accounts
 
 Let `P` and `Q` be the older and current backing at a particular
@@ -180,6 +230,11 @@ uses these two increments once per distinct group. The largest `n`
 increments cover any assignment of `n` distinct inputs. The sum of
 the individual row ceilings also covers that assignment, so the
 smaller of the two bounds is safe under the stated assumptions.
+
+`master_interval` derives both endpoints using the parent limits
+and grouping of distinct sources. `advance_history` supplies this
+interval to the maturity induction. Its separate premises include
+available old stock, locked funds, fee funding and authorized rewards.
 
 Count each unconsumed credit at its effective value. Ordinary payments
 replace current inputs by new credits less fees. Renewals remove `M`

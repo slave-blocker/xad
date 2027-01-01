@@ -44,14 +44,19 @@ impl Layout {
         self.g1(rows);
     }
 
-    pub(super) fn payment(inputs: usize, outputs: usize, reduction: Option<Ratio>) -> Result<Self> {
+    pub(super) fn payment(
+        inputs: usize,
+        outputs: usize,
+        reduction: Option<Ratio>,
+        max_offset: u64,
+    ) -> Result<Self> {
         let mut layout = Self::default();
         if let Some(ratio) = reduction {
             layout.g1(2);
             range_layout(&mut layout, 1, ratio.before - 1)?;
         }
         layout.selector(inputs);
-        range_layout(&mut layout, outputs, CREDIT_MAX_OFFSET)?;
+        range_layout(&mut layout, outputs, max_offset)?;
         Ok(layout)
     }
 
@@ -62,7 +67,7 @@ impl Layout {
         Ok(layout)
     }
 
-    fn encoded_len(&self) -> usize {
+    pub(super) fn encoded_len(&self) -> usize {
         self.0.len() * (ELEMENT - 1) + self.0.chunks(GROUP).map(width).sum::<usize>()
     }
 

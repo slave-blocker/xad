@@ -152,8 +152,8 @@ For the rule that determines the work level, see [Sender work and fees](README.m
 ### Other transaction types
 
 These are signed sizes for specific fixtures. The invoice row excludes
-the optional detached attachment. Both solo renewals use ordinary mining
-tickets and spend one old receipt with a 16-member ring.
+the optional detached attachment. Each solo renewal spends one old
+receipt with a 16-member ring.
 
 | Fixture | Signed v15 bytes |
 |---|---:|
@@ -162,6 +162,15 @@ tickets and spend one old receipt with a 16-member ring.
 | Swap refund | 7,068 |
 | Solo renewal | 10,414 |
 | Solo renewal with conversion after a reduction | 15,306 |
+| Solo with a 300-atom limit, fee two and no conversion | 7,552 |
+| Solo limited to one net atom | 6,598 |
+| Solo limited to one net atom after conversion | 11,488 |
+
+The last three rows use the v17 serial range check. Add **1,049 bytes**
+to the signed size for the limit and master proof in the submission.
+The 300-atom example therefore travels in 8,601 bytes, down from
+11,463 with the full-capacity serial proof. The master still uses
+1,128 bytes of pool fields for one limited renewal.
 
 ```sh
 cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_history_optional_attachment_and_respend payment_and_swap_settlement transaction::renewal
@@ -202,17 +211,22 @@ production-length cutoff remains unmeasured.
 
 ### Generating receipts
 
-These v16 CPU samples use one core and the same settled genesis receipt.
-Both runs checked the full 264,000-atom miner payment and the separate
-prover payment. The prover earned exactly 20 and 21 atoms respectively.
+Each pair uses one CPU core and the same settled genesis receipt.
+The v17 prover ran at low priority while a second worker checked tests
+or Lean proofs. Every run verified the full 264,000-atom miner payment
+and a separate prover payment of one atom per newly covered master.
 
-| Receipt | SHA-256d search | Recursive proving | Packet bytes |
-|---|---:|---:|---:|
-| 20 new masters | 1.93 s | 453.42 s | 280,462 |
-| 21 new masters | 0.30 s | 440.05 s | 280,464 |
+| Master format | New masters | SHA-256d search | Recursive proving | Packet bytes |
+|---|---:|---:|---:|---:|
+| v17 | 20 | 0.39 s | 504.90 s | 280,462 |
+| v17 | 21 | 1.61 s | 437.17 s | 280,460 |
+| v16 | 20 | 1.93 s | 453.42 s | 280,462 |
+| v16 | 21 | 0.30 s | 440.05 s | 280,464 |
 
 The nonce search varies with luck and difficulty. Each recursive proof
 covers all eight tips. These samples give no steady-state proving rate.
+The batches contain no renewals. The ZeroSync packet is separate from
+the renewal proofs in a transaction and its master.
 
 ### Pruning a proof slave
 

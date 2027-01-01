@@ -19,7 +19,7 @@ The console opens no network sockets.
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. The v16 node rejects older masters. Keep old snapshots,
+> chain. The v17 node rejects older masters. Keep old snapshots,
 > validation pins, payment bodies and wallets with pending swaps separate.
 > Use the same version on every node in a test network.
 
@@ -29,7 +29,7 @@ Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
 On x86-64 Ubuntu 24.04 or Linux Mint 22, install the system dependencies
 with `sudo apt install git build-essential librandomx-dev`.
 
-The console keeps its data under `.xad-expiry/master-pools-v16/`.
+The console keeps its data under `.xad-expiry/master-pools-v17/`.
 Build it from the repository root. If the
 [locked dependencies](Cargo.lock) are already cached, you can add
 `--offline` to the build command.
@@ -84,7 +84,7 @@ public backing.
 
 ## Transaction sizes
 
-The v16 node keeps the **v15 payment format**. Plain payments have four fixed signed
+The v17 node keeps the **v15 payment format**. Plain payments have four fixed signed
 lengths, including every mandatory proof and signature. Change counts as
 an output. Sending a different amount with the same shape keeps the same
 size.
@@ -108,10 +108,17 @@ Then use `renew alice 2 HEIGHT INDEX` for self-payment or append `bob`
 to send the new receipt to Bob. The owner signs alone. The 15 decoy
 owners and recipient can all be offline. The fee starts at two atoms.
 
-The signed renewal is **10,414 bytes**, or **15,306 bytes** after a
-reduction. When the ring’s upper bound would use too much room, the
-wallet can attach a **1,049-byte** proof in the same submission. The
-miner puts that proof in the master. No second signature is needed.
+| Renewal | Signed bytes | Extra bytes sent with it |
+|---|---:|---:|
+| Ring limit fits | 10,414 | 0 |
+| Ring limit fits after a reduction | 15,306 | 0 |
+| Smaller signed limit | 6,598–10,414 | 1,049 |
+| Smaller signed limit after a reduction | 11,488–15,306 | 1,049 |
+
+The wallet picks the smaller limit when the ring alone would use too
+much room. The serial proof checks that the new receipt plus the fee
+fits. The limit and fee determine the proof size for a given layout.
+The owner signs once and sends the master attachment with the payment.
 [Read the rules and limits](src/transaction/RENEWALS.md).
 
 ### Which amounts can an observer see?
@@ -198,6 +205,15 @@ cargo test --release --locked --offline --lib -- --test-threads=1 \
   pool:: ledger::pools:: ledger::live:: transaction::renewal::
 ```
 
+To replay the [renewal proof](src/ledger/CONSERVATION.md#the-renewal-limit)
+and the integer checks, use Lean 4.12.0, Python 3 and the local Git
+history containing `06769b6`. The script reads its dependencies from
+that commit without switching branches.
+
+```sh
+bash research/zero-knowledge-pools/verify.sh
+```
+
 ## Verify the payment sizes
 
 With the [local files](#local-tests-and-research) installed, run the payment tests.
@@ -208,7 +224,7 @@ in a fresh process.
 ```sh
 cargo test --release --locked --offline --lib transaction::tests::privacy
 cargo test --release --locked --offline --lib -- --test-threads=1 \
-  solo_renewal private_renewal one_send_limit
+  transaction::renewal solo_renewal private_renewal
 ```
 
 For a complete payment from wallet creation through mining and sync between
@@ -221,7 +237,10 @@ Fixed lengths still reveal the number of inputs and outputs. Ring members,
 fees and work levels are public. If all possible inputs have the same
 known value, an observer can infer the total after fees.
 
-Nodes check [public balance bounds](src/ledger/LIVE_SUPPLY.md) and can
+The [renewal theorem](src/ledger/CONSERVATION.md#the-renewal-limit)
+derives an upper bound on the actual serial debit from exact monetary
+equations. It requires no secret coefficients. Nodes also check
+[public balance bounds](src/ledger/LIVE_SUPPLY.md) and can
 [halt on verified evidence](GUIDE.md#reporting-a-verified-failure) across
 all eight strands. Detecting every instance of hidden inflation under
 total cryptographic failure and proving every forged authorization

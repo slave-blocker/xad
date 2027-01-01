@@ -115,14 +115,18 @@ proofs. No transaction carries zero padding.
 | 2 → 2 | 16,740 | 1,980 | 18,720 |
 | Solo renewal | 9,424 | 990 | 10,414 |
 | Solo renewal with conversion | 14,316 | 990 | 15,306 |
+| Solo with a signed limit | 5,608–9,424 | 990 | 6,598–10,414 |
+| Solo with a signed limit and conversion | 10,498–14,316 | 990 | 11,488–15,306 |
 
-Renewals use policy tag 10. Only a prior reduction adds the conversion
+Renewals use policy tag 10. Their first eight nonce bytes encode the
+gross limit in little-endian order, with zero for no declaration. The
+remaining 24 bytes are random. Only a prior reduction adds the conversion
 fields and remainder proof. The reader checks the corresponding size
 even if the inner proof length was changed to match a shorter or longer
 payload. Tests for the [proof layout](fail_stop/funding/compact/packed.rs)
 cover both ends of the permitted reduction interval.
 
-Use version 15 for all transaction types. Start a fresh development
+Use transaction version 15 with master format `0x68`. Start a fresh development
 chain and keep earlier payment bodies, snapshots and pins separate.
 
 ### Payment privacy requirements
@@ -215,8 +219,8 @@ Follow it with the 47-byte tails in order. Even the last short group
 uses its exact width. Neither the width nor the grouping depends on
 the digit values.
 
-The verifier uses the checked ring count, output count and public
-conversion or swap rules to reconstruct the layout. Reject a wrong
+The verifier uses the checked ring count, output count, signed renewal
+limit, fee and public conversion or swap rules to reconstruct the layout. Reject a wrong
 length or any code at or above its radix product. Restore the original
 BLS12-381 compressed point bytes before normal decoding, subgroup
 checks and verification of every proof equation. The optional detached
@@ -233,8 +237,11 @@ Ordinary outputs carry the amount commitment, encrypted delivery, independent
 binding and debit key. The verifier derives the range from the protocol's
 strand capacity. Every ordinary credit proves that its amount minus one is
 between zero and `CAPACITY - 1`, inclusive. The proof is mandatory for
-single-output payments as well as splits. A renewal that converts units
-also proves the remainder against the public conversion divisor.
+single-output payments as well as splits. A renewal with a signed
+limit `U` uses `U − fee − 1` for the maximum offset. Reject a limit
+at or below the fee, above capacity or different from the master slot.
+A renewal that converts units also proves the remainder against the
+public conversion divisor.
 
 Output tag 7 remains the public reward. Tags 14, 15 and 16 identify address,
 invoice and swap-lock outputs respectively. The decoder rejects any other

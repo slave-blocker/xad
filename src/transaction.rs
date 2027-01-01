@@ -622,26 +622,6 @@ pub(crate) fn renew_solo(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    let (mut tx, opening) = sign_renewal(view, spend, ring, recipient, fee, level, rng)?;
-    let (available, room) = view.renewal_budget();
-    if tx.ring_ceiling(view)?.min(available) > room {
-        let (gross, mask) = *opening;
-        tx.limit = Some(LimitProof::prove(&tx, room, gross, mask, rng)?.into());
-    }
-    Ok(tx)
-}
-
-// The wallet signs once and can use the opening
-// for a master limit proof before dropping it. It never goes on the wire.
-fn sign_renewal(
-    view: &impl View,
-    spend: Spend,
-    ring: References,
-    recipient: crate::output::Address,
-    fee: u64,
-    level: WorkLevel,
-    rng: &mut impl CryptoRngCore,
-) -> Result<(Transaction, Zeroizing<(u64, Scalar)>)> {
     check_fee_bounds(fee, RENEWAL_FEE)?;
     let moved = spend.units(view.next_scale())?;
     require(moved > fee, "renewal does not cover fee")?;
@@ -649,22 +629,35 @@ fn sign_renewal(
         matches!(spend.action, Action::Ordinary),
         "invalid renewal input",
     )?;
+    let (available, room) = view.renewal_budget();
+    let ceiling = limit::ring_ceiling(view, &ring, fee)?;
+    let upper = (ceiling.min(available) > room).then_some(room);
+    if let Some(bound) = upper {
+        require(moved <= bound, "solo outside offered limit")?;
+    }
+    let mut nonce = [0; 32];
+    nonce[..8].copy_from_slice(&upper.unwrap_or(0).to_le_bytes());
+    rng.fill_bytes(&mut nonce[8..]);
     let amount = moved - fee;
     let (output, mask) =
         Payment::ordinary(recipient, amount).seal(view.strand(), view.next_scale(), rng)?;
-    let tx = finish(
+    let mask = Zeroizing::new(mask);
+    let mut tx = finish(
         view,
         &[spend],
         &[ring],
         vec![output],
-        Zeroizing::new(vec![(amount, mask)]),
+        Zeroizing::new(vec![(amount, *mask)]),
         RingPolicy::Renewal,
-        None,
+        Some(nonce),
         fee,
         level,
         rng,
     )?;
-    Ok((tx, Zeroizing::new((moved, mask))))
+    if let Some(bound) = upper {
+        tx.limit = Some(LimitProof::prove(&tx, bound, moved, *mask, rng)?.into());
+    }
+    Ok(tx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,14 +668,13 @@ fn finish(
     outputs: Vec<Output>,
     mut openings: Zeroizing<Vec<(u64, Scalar)>>,
     policy: RingPolicy,
-    attachment: Option<Hash>,
+    nonce: Option<Hash>,
     fee: u64,
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    // Detached proofs commit their digest here. Ordinary payments and
-    // renewals use a fresh nonce in the same fixed-width field.
-    let nonce = attachment.unwrap_or_else(|| {
+    // Invoices supply a digest and renewals supply their signed limit.
+    let nonce = nonce.unwrap_or_else(|| {
         let mut bytes = [0; 32];
         rng.fill_bytes(&mut bytes);
         bytes
@@ -694,7 +686,8 @@ fn finish(
         require(spends.len() == 1, "single swap settlement required")?;
         compact::settle_swap(&spends[0], &outputs, &openings, rng)?
     } else {
-        compact::prove(view, spends, rings, &outputs, &openings, fee, rng)?
+        let bounds = compact::Bounds::new(fee, limit::signed_limit(policy, &nonce))?;
+        compact::prove(view, spends, rings, &outputs, &openings, bounds, rng)?
     };
     let mut remaining = openings
         .iter()

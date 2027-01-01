@@ -58,18 +58,6 @@ impl Decode for RingPolicy {
 }
 
 impl Transaction {
-    /// Use the same candidate limits as a validating node.
-    pub(crate) fn ring_ceiling(&self, view: &impl View) -> Result<u64> {
-        require(self.is_renewal(), "expected a renewal")?;
-        crate::pool::Ceilings::default().include(
-            self.possible_sources(0),
-            self.fee(),
-            None,
-            self.scale(),
-            |id| view.renewal_source(id),
-        )
-    }
-
     pub fn is_renewal(&self) -> bool {
         matches!(self.policy, RingPolicy::Renewal)
     }

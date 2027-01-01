@@ -57,6 +57,7 @@ impl Decode for Packet {
         if tag & 2 != 0 {
             transaction.read_limit(input)?;
         }
+        transaction.checked_limit()?;
         Ok(Self {
             phase,
             transaction: Arc::new(transaction),

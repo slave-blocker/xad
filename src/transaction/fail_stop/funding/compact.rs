@@ -1,5 +1,5 @@
-//! Mandatory credit proof. Every payment output proves the same interval
-//! independently of the input rings. Check all selectors and ranges.
+//! Mandatory credit proof. Every output proves a positive credit.
+//! A limited renewal uses the signed ceiling on the very same binding.
 //! This does not establish joint privacy or prove theft detection.
 use super::*;
 use crate::amount::{CAPACITY, Ratio};
@@ -8,9 +8,30 @@ pub(in crate::transaction) mod packed;
 
 use digits::{keys, layout as range_layout};
 
-// Prove value - 1 so that even a single output must be positive. The
-// verifier supplies the exact same limit for both columns and all rings.
+// Prove value - 1 so that even a single output must be positive.
 const CREDIT_MAX_OFFSET: u64 = CAPACITY - 1;
+
+pub(in crate::transaction) struct Bounds {
+    fee: u64,
+    max_offset: u64,
+}
+
+impl Bounds {
+    pub(in crate::transaction) fn new(fee: u64, limit: Option<u64>) -> Result<Self> {
+        let max_offset = match limit {
+            None => CREDIT_MAX_OFFSET,
+            Some(upper) => {
+                require(fee < upper && upper <= CAPACITY, "invalid solo limit")?;
+                upper - fee - 1
+            }
+        };
+        Ok(Self { fee, max_offset })
+    }
+
+    pub(in crate::transaction) fn solo_bytes(&self, reduction: Option<Ratio>) -> Result<usize> {
+        Ok(packed::Layout::payment(1, 1, reduction, self.max_offset)?.encoded_len())
+    }
+}
 
 // Store just the extra statement needed to verify a receipt after the
 // history cut. This is included in the authenticated boundary record.
@@ -135,9 +156,10 @@ pub(in crate::transaction) fn prove(
     rings: &[References],
     outputs: &[Output],
     openings: &[(u64, Scalar)],
-    fee: u64,
+    bounds: Bounds,
     rng: &mut impl CryptoRngCore,
 ) -> Result<FundingProof> {
+    let Bounds { fee, max_offset } = bounds;
     let plan = Plan::new(view, rings, outputs.len())?;
     require(
         openings.len() == outputs.len() && spends.len() == rings.len(),
@@ -196,7 +218,7 @@ pub(in crate::transaction) fn prove(
             rng,
         )?;
     }
-    keys(values.len())?.prove(&mut out, &values, CREDIT_MAX_OFFSET, rng)?;
+    keys(values.len())?.prove(&mut out, &values, max_offset, rng)?;
     packed::pack(&out)
 }
 
@@ -205,6 +227,7 @@ pub(in crate::transaction) fn verify(
     tx: &Transaction,
     proof: &FundingProof,
 ) -> Result<()> {
+    let bounds = Bounds::new(tx.fee(), tx.checked_limit()?)?;
     if let Some(lock) = tx.actions().find_map(|a| a.lock()) {
         require(
             tx.core.inputs.len() == 1 && matches!(tx.policy, RingPolicy::Payment),
@@ -224,8 +247,13 @@ pub(in crate::transaction) fn verify(
     }
     let plan = Plan::new(view, &rings, tx.outputs().len())?;
     let mut targets = Plan::targets(tx.outputs(), tx.fee())?;
-    let raw =
-        packed::Layout::payment(rings.len(), tx.outputs().len(), plan.reduction)?.unpack(proof)?;
+    let layout = packed::Layout::payment(
+        rings.len(),
+        tx.outputs().len(),
+        plan.reduction,
+        bounds.max_offset,
+    )?;
+    let raw = layout.unpack(proof)?;
     let mut r = Reader::new(&raw);
     if let Some(ratio) = plan.reduction {
         let prior = Binding::decode(&mut r)?;
@@ -247,7 +275,7 @@ pub(in crate::transaction) fn verify(
             Ok(raw - Binding::public(1))
         })
         .collect::<Result<Vec<_>>>()?;
-    keys(credits.len())?.verify(&mut r, &credits, CREDIT_MAX_OFFSET)?;
+    keys(credits.len())?.verify(&mut r, &credits, bounds.max_offset)?;
     require(r.remaining() == 0, "trailing compact proof")
 }
 
