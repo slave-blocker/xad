@@ -177,6 +177,121 @@ The 300-atom example therefore travels in 8,601 bytes, down from
 cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_history_optional_attachment_and_respend payment_and_swap_settlement transaction::renewal
 ```
 
+## Renewal capacity
+
+**The extra proof handles a large decoy at a fixed quote.** If the
+gross amount fits the quoted room, the [solo signer](src/transaction.rs)
+can use that room as a ceiling. No request in the simulation failed
+because its ring alone exceeded the quote. The separate question is
+how often earlier renewals leave too little guaranteed room.
+
+### Two signed renewals
+
+A local test started two branches with 150 atoms of room, ample mature
+backing and a ring ceiling of 200. The first owner renewed 100 atoms,
+paying two in fees. The recipient received 98 on both branches.
+
+| First signed ceiling | Remaining public room | Next owner renewing 50 |
+|---:|---:|---|
+| 150 | 0 | Wallet refused to sign |
+| 100 | 50 | Confirmed, recipient received 48 |
+
+The wallet automatically chose 150. For the control, the same owner
+signed against a 100-atom quote with identical source records and
+submitted that transaction where 150 was available. Both proofs
+passed validation. The test used a sparse parent, simulated ticket
+work and single-strand ledger validation for the second block.
+
+### First cutoff at month 32
+
+On one simulated strand, 90% participation produced 5,597,823 requests
+by the first cutoff. They totaled 8,210,452.1430 XAD against room for
+9,113,608.7137 XAD. The [public upper bound](src/ledger/LIVE_SUPPLY.md#checking-a-candidate)
+reached that limit after 5,523,249 simulated acceptances. Only one
+needed the extra proof. The remaining 74,574 requests could all
+have fit with exact accounting.
+
+Each row uses seed 202701, steady arrivals and room to process up to
+20 renewals per master. Participation is the probability that an eligible
+**receipt** requests renewal. The denominator is the number of requests.
+No request was left in the queue in these rows.
+
+| Splits per eligible master | Participation | Requests | Blocked by capacity | Share blocked |
+|---:|---:|---:|---:|---:|
+| 0 | 100% | 5,529,600 | 6,201 | 0.1121% |
+| 2 | 50% | 3,110,319 | 0 | 0% |
+| 2 | 80% | 4,976,403 | 0 | 0% |
+| 2 | 88% | 5,473,414 | 0 | 0% |
+| 2 | 89% | 5,535,381 | 12,132 | 0.2192% |
+| 2 | 90% | 5,597,823 | 74,574 | 1.3322% |
+| 2 | 100% | 6,220,680 | 697,431 | 11.2115% |
+| 4 | 80% | 5,529,372 | 6,037 | 0.1092% |
+
+With two splits, seeds 202701 through 202703 gave zero capacity
+refusals at 80% and 1.3299% to 1.3480% at 90%. The four-split row
+shows why the participation percentage alone cannot predict the result.
+
+With equal miner shares, the first row leaves only 3,637 atoms, too
+little for another 16,500-atom receipt.
+With two splits and 100% participation, the requests together exceed
+the budget by 10,231.2863 XAD. Public bounds stop renewals much earlier.
+Each refused receipt would fit individually alongside the accepted set,
+but accepting all of them would be impossible.
+
+Splitting a reward creates two receipts. Each can have a public limit
+close to the original reward. The [shared limit](src/pool/splits.rs)
+can tighten the bound within one master. When owners renew in different
+masters, both upper bounds can accumulate. The wallet can sign a tighter
+limit for its own renewal. It cannot retroactively tighten earlier ones.
+
+### Later cutoffs and waiting time
+
+With two splits and 50% participation, all 19,051,267 requests across
+months 32, 48, 64 and 80 succeeded in the steady run. Moving half the
+first window’s requests into its final month left **36.11%** waiting at
+expiry. The public capacity check refused none.
+
+At 80% participation, the steady workload outgrew the assumed 20 slots
+per master. The shares still waiting at the four cutoffs were **0%,
+22.85%, 34.22% and 34.20%**. Raising the assumed service rate to 25
+reduced the month-48 queue to 3.56%. These are queue outcomes under
+chosen service rates. XAD packs by bytes, fees and sender work. It has
+no fixed 20-renewal limit.
+
+To isolate the monetary check, a second run let every request reach
+that check before expiry. The table shows the share refused by the
+public capacity rule with two splits per eligible master.
+
+| Participation | Month 32 | Month 48 | Month 64 |
+|---:|---:|---:|---:|
+| 80% | 0% | 0% | 0% |
+| 90% | 1.33% | 0% | 0% |
+| 100% | 11.21% | 6.96% | 12.02% |
+
+This comparison required up to 50 renewals in a master. It isolates
+accounting pressure without asserting that a miner can pack that many
+at the default work level. More confirmations also create more receipts
+that owners can renew again at the next cutoff.
+
+### How to interpret the simulation
+
+Each period has 345,600 masters. Starting at the 61st master of each
+period, each ordinary split spends a distinct mature miner share and
+pays a one-atom fee. The two output amounts follow a random split with
+at least three atoms each. Renewals pay two atoms. The model samples
+15 distinct decoys using the wallet’s reward or payment preference,
+carries receipt limits and fees forward, and expires unrenewed outputs.
+The rows above assume no prover rewards. Each generated master passes
+the [v18 public accounting replay](src/zerosync/protocol/money.rs).
+
+The workload is synthetic. It approximates ordinary payment ring ages
+and assumes valid funding, a stable chain and a queue that retries in
+arrival order. It does not execute signatures, full payment validation,
+relay or byte-level mining. These are conditional results, with no
+measured failure rate for real wallets. The [local archive](README.md#local-tests-and-research)
+contains the simulator, additional seeds, service rates, prover payouts
+and raw results in `research/renewal-frequency/`.
+
 ## ZeroSync
 
 These [local measurements](zerosync/PAID.md#timing-and-limits)

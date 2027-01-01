@@ -61,13 +61,18 @@ rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut
 ## What keeps the supply in check?
 
 Each debit has a one-use serial. The payment proof checks that the
-inputs cover the outputs and fee. A renewal moves the same hidden
-amount out of the old pool and into the current one. A miner can
-update both commitments from the signed payments alone.
+inputs cover the outputs and fee. On each strand, a renewal moves the
+same hidden amount from the previous period’s pool to the current one.
+Validators update both pool commitments from the signed payments and
+track a [public range for each balance](src/ledger/LIVE_SUPPLY.md#two-balances-and-one-total).
 
-The public accounting tracks a range for each pool. A decoy worth
-200 atoms no longer makes a 100-atom renewal spend 200 atoms of
-public backing. Tight capacity can still prevent a renewal.
+**A large decoy alone cannot block a solo renewal that fits the current
+quote.** Alice renews a 100-atom receipt to Bob with a two-atom fee
+and no reduction. Bob receives 98 atoms and the miner collects two.
+If a decoy raises the
+ring’s upper bound to 200 atoms and only 150 atoms of room remain,
+Alice’s wallet [proves the debit fits](#private-solo-renewals) in
+one submission. Only 100 atoms move.
 
 The eight strands together have a **147,573,952.5896 XAD** ceiling on live
 backing. Expiry and reductions make room for ongoing issuance. There is
@@ -150,11 +155,31 @@ owners and recipient can all be offline. The fee starts at two atoms.
 | Smaller signed limit | 6,598–10,414 | 1,049 |
 | Smaller signed limit after a reduction | 11,488–15,306 | 1,049 |
 
-The wallet picks the smaller limit when the ring alone would use too
-much room. The serial proof checks that the new receipt plus the fee
-fits. The limit and fee determine the proof size for a given layout.
-The owner signs once and sends the master attachment with the payment.
-[Read the rules and limits](src/transaction/RENEWALS.md).
+The wallet checks how much the ring can raise the public upper bound
+on renewals, allowing for the mature backing in the old pool. If that
+increase fits after reserving scheduled mining rewards, the ring alone
+suffices. Otherwise the wallet signs the remaining room as a ceiling.
+The serial proof checks that the new receipt plus the fee fits. The
+wallet sends an additional range proof for the miner to include in
+the master.
+
+**What does the next sender see?** In Alice’s example, assume the old
+pool has ample backing. Her wallet signs a ceiling of 150. The proof
+certifies a debit of at most 150. The next sender sees zero guaranteed
+room. A ceiling of 100 would have left 50 available. The next sender
+cannot change the ceiling Alice signed.
+
+Another renewal or a prover reward can change the quote before
+confirmation. When several renewals share a master, validators
+[count each candidate output once](src/pool/splits.rs)
+and keep both outputs of a split payment within their shared limit.
+[See the worked example](src/transaction/RENEWALS.md#a-renewal-of-100-atoms).
+
+**How often does room run out?** In a [simulation of the first cutoff](BENCHMARKS.md#renewal-capacity)
+with two split payments per eligible master, public limits blocked
+no requests at 80% receipt participation and 1.33% to 1.35% at 90%.
+The exact amounts fit in both cases. These are synthetic workloads.
+There is no measured failure rate for real wallets.
 
 ### Which amounts can an observer see?
 
