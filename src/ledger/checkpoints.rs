@@ -133,11 +133,8 @@ impl Ledger {
     }
 
     pub(crate) fn claim_amount(&self, proof: &Statement, covered: u64) -> u64 {
-        if self.strand == proof.paying_strand()
-            && self
-                .settled_statement()
-                .is_none_or(|old| old.checkpoints() < proof.checkpoints())
-        {
+        let settled = self.settled_statement().map_or(0, Statement::checkpoints);
+        if self.strand == proof.paying_strand() && settled < proof.checkpoints() {
             covered
         } else {
             0
@@ -167,8 +164,9 @@ impl Ledger {
         require(proof.id() == id, "wrong checkpoint ID")?;
         if let Some(settled) = self.settled_statement() {
             require(
-                settled.id() == id
-                    || proof.checkpoints() > settled.checkpoints()
+                settled == proof
+                    || settled.id() != id
+                        && proof.checkpoints() > settled.checkpoints()
                         && proof.chainwork() > settled.chainwork(),
                 "checkpoint already superseded",
             )?;

@@ -78,9 +78,10 @@ The [conservation argument](src/ledger/CONSERVATION.md) explains the
 checks and their assumptions.
 
 The [local research archive](#local-tests-and-research) includes the
-illustrated report and Lean proofs in `research/serial-conservation/`.
-They explain the assumptions required to keep outstanding credits within
-public backing.
+illustrated serial report and the v17 proofs in
+`research/zero-knowledge-pools/`. One proof checks the public counters
+using integers alone. A second connects the credits to those counters
+using the payment equations and the records of the validated branch.
 
 ## Transaction sizes
 
@@ -206,13 +207,19 @@ cargo test --release --locked --offline --lib -- --test-threads=1 \
 ```
 
 To replay the [renewal proof](src/ledger/CONSERVATION.md#the-renewal-limit)
-and the integer checks, use Lean 4.12.0, Python 3 and the local Git
-history containing `06769b6`. The script reads its dependencies from
-that commit without switching branches.
+and the eight-strand accounting checks, use Lean 4.12.0, Python 3 and
+the local Git history containing `06769b6`. The script reads selected
+integer expressions from the current Rust files and earlier proofs
+from that commit. It leaves the working branch in place.
 
 ```sh
 bash research/zero-knowledge-pools/verify.sh
 ```
+
+With Rust 1.88.0 and the offline build dependencies, add `--rust` to
+check selected paths through the validator as well. This checks which
+calls must succeed before a block can enter the ledger. It leaves the
+compiler and the mapping from Rust arguments to the model open to review.
 
 ## Verify the payment sizes
 
@@ -239,7 +246,10 @@ known value, an observer can infer the total after fees.
 
 The [renewal theorem](src/ledger/CONSERVATION.md#the-renewal-limit)
 derives an upper bound on the actual serial debit from exact monetary
-equations. It requires no secret coefficients. Nodes also check
+equations. The [supply proof](src/ledger/CONSERVATION.md#what-lean-checks)
+follows those debits through fees, rewards, pruning and expiry.
+Neither proof needs the setup coefficients to stay secret. Both require
+correct arithmetic and the original validated records. Nodes also check
 [public balance bounds](src/ledger/LIVE_SUPPLY.md) and can
 [halt on verified evidence](GUIDE.md#reporting-a-verified-failure) across
 all eight strands. Detecting every instance of hidden inflation under

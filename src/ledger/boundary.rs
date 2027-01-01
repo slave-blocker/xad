@@ -22,6 +22,9 @@ pub(super) struct Witness {
 
 impl Witness {
     pub fn source(self, id: OutputId) -> Option<crate::pool::Source> {
+        if self.position > 2 || (self.position == 1 && id.index == u32::MAX) {
+            return None;
+        }
         let index = id.index.checked_sub(u32::from(self.position == 2))?;
         if self.position != 0 && index < crate::protocol::FIRST_PAYMENT_INDEX {
             return None;
@@ -199,6 +202,7 @@ impl Boundary {
     }
 
     pub fn check_witness(&self, id: OutputId, record: Witness) -> Result<()> {
+        use crate::protocol::{FIRST_PAYMENT_INDEX, PROVER_INDEX};
         require(
             (first_retained(self.height)..=self.height).contains(&id.height)
                 && record.source(id).is_some(),
@@ -209,7 +213,33 @@ impl Boundary {
                 .binary_search(&member_digest(id, record))
                 .is_ok(),
             "unauthenticated historical member",
-        )
+        )?;
+        if id.index < FIRST_PAYMENT_INDEX {
+            return require(
+                id.index <= PROVER_INDEX
+                    && record.limit > 0
+                    && record
+                        .member
+                        .credit
+                        .is_some_and(|c| c.matches_reward(record.limit)),
+                "historical reward differs from its public limit",
+            );
+        }
+        // Witnesses arrive in slot order. Either sibling may be absent.
+        // When both survive, their positions and shared limit must agree.
+        let previous = OutputId {
+            index: id.index - 1,
+            ..id
+        };
+        if let Some(left) = self.witnesses.get(&previous)
+            && (left.position == 1 || record.position == 2)
+        {
+            require(
+                left.position == 1 && record.position == 2 && left.limit == record.limit,
+                "inconsistent historical payment split",
+            )?;
+        }
+        Ok(())
     }
 }
 

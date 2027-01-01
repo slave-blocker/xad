@@ -3,6 +3,7 @@
 use super::super::Stored;
 use crate::block::Block;
 use crate::codec::{Decode, Encode, Reader, put_list};
+use crate::pool::Source;
 use crate::protocol::{FIRST_PAYMENT_INDEX, MIN_BLOCK_OUTPUTS, OutputId, RingPolicy, reward_share};
 use crate::transaction::Transaction;
 use crate::{Error, RING_SIZE, Result, require};
@@ -145,6 +146,35 @@ impl<'a> Payment<'a> {
             Self::Local(tx) => &tx.rows[index],
         }
     }
+
+    // At most two inputs. Check every possible distinct pair directly.
+    // Siblings share their parent's total even across different rings.
+    fn input_limit(self, mut source: impl FnMut(OutputId) -> Option<Source>) -> Result<u64> {
+        require(
+            (1..=2).contains(&self.count()),
+            "invalid payment input count",
+        )?;
+        let mut read = |id| source(id).ok_or(Error("missing payment parent"));
+        let mut second = Vec::new();
+        if self.count() == 2 {
+            for &id in self.row(1) {
+                second.push((id, read(id)?));
+            }
+        }
+        let mut high = 0;
+        for &id in self.row(0) {
+            let left = read(id)?;
+            if self.count() == 1 {
+                high = high.max(left.total);
+            }
+            for &(other, right) in &second {
+                if id != other {
+                    high = high.max(left.joint_limit(right));
+                }
+            }
+        }
+        Ok(high)
+    }
 }
 
 #[derive(Clone)]
@@ -191,6 +221,24 @@ impl Frame {
             groups,
             debit: super::Spend::default(),
         })
+    }
+
+    // The graph can reject impossible payments. A limit reused in a later
+    // renewal must also cover the direct calculation from the parent.
+    pub fn check_sources(&self, mut source: impl FnMut(OutputId) -> Option<Source>) -> Result<()> {
+        for (i, group) in self.groups.iter().enumerate() {
+            let tx = self.payment(i);
+            let gross = if tx.is_renewal() {
+                group.private_max
+            } else {
+                tx.input_limit(&mut source)?
+            };
+            require(
+                group.available >= gross.saturating_sub(tx.fee()).min(crate::amount::CAPACITY),
+                "payment limit excludes a possible input",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn limits(

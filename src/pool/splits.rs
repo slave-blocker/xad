@@ -3,7 +3,7 @@
 use crate::amount::{CAPACITY, DecimalScale};
 use crate::protocol::OutputId;
 use crate::{Error, RING_SIZE, Result, require};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Source {
@@ -25,11 +25,19 @@ impl Source {
         // Both credits must be positive before conversion.
         self.total.saturating_sub(u64::from(self.pair))
     }
+
+    pub fn joint_limit(self, other: Self) -> u64 {
+        if self.first == other.first {
+            self.total
+        } else {
+            self.total + other.total
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Ceilings {
-    slots: BTreeSet<OutputId>,
+    slots: BTreeMap<OutputId, OutputId>,
     groups: BTreeMap<OutputId, (Source, usize)>,
     count: usize,
     minimum: u64,
@@ -59,10 +67,11 @@ impl Ceilings {
                 "invalid renewal source",
             )?;
             largest = largest.max(item.slot_limit());
-            if self.slots.insert(id) {
-                let (prior, n) = self.groups.entry(item.first).or_insert((item, 0));
-                require(*prior == item, "inconsistent payment split")?;
-                *n += 1;
+            let (prior, n) = self.groups.entry(item.first).or_insert((item, 0));
+            require(*prior == item, "inconsistent payment split")?;
+            match self.slots.insert(id, item.first) {
+                Some(first) => require(first == item.first, "inconsistent payment origin")?,
+                None => *n += 1,
             }
         }
         let limit = scale
@@ -102,15 +111,24 @@ impl Ceilings {
                 values.push(both - one);
             }
         }
-        if values.len() > self.count {
-            values.select_nth_unstable_by(self.count, |x, y| y.cmp(x));
-        }
-        let joint = values
-            .into_iter()
-            .take(self.count)
-            .fold(0, |sum, x| CAPACITY.min(sum + x));
+        let joint = shared_limit(&mut values, self.count);
         let high = self.sum.min(joint);
         require(self.minimum <= high, "impossible joint renewal limits")?;
         Ok(high)
     }
+}
+
+// Charge a common price for each input, plus every increment above it.
+// Any price is safe. The first unused increment gives the tightest bound.
+fn shared_limit(values: &mut [u64], count: usize) -> u64 {
+    let price = if count < values.len() {
+        *values.select_nth_unstable_by(count, |x, y| y.cmp(x)).1
+    } else {
+        0
+    };
+    let mut total = (count as u64).saturating_mul(price).min(CAPACITY);
+    for &value in values.iter() {
+        total = (total + value.saturating_sub(price)).min(CAPACITY);
+    }
+    total
 }

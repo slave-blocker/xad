@@ -33,7 +33,7 @@ fn genesis() -> State {
 
 /// Public inputs used for historical coverage and reward checks. A statement
 /// alone cannot be imported, relayed or used as a recursive proving input.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Statement {
     state: State,
     payee: [u8; protocol::paid::ADDRESS],

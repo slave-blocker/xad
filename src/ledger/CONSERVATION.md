@@ -5,35 +5,45 @@ A serial answers **can this source pay twice?** The amount equations answer
 survives this master?** All three checks matter. A graph of possible
 sources cannot establish the amount of a private receipt by itself.
 
-The [local research archive](../../README.md#local-tests-and-research) contains
-the report and proofs for the original serial accounting model.
-The model in `research/zero-knowledge-pools/` studies the bounds on
-hidden transfers and the information a replay can reveal.
-The local `Maturity.lean` model checks how locked subsidies change the
-renewal limit and when a single sender can use the available room.
-The local `Coefficients.lean` file derives the polynomial identity
-from the individual coefficient checks. `SoloDigits.lean` checks which
-amounts the wallet can encode. `Projection.lean` removes the shared
-mask from the verifier's equations. `DebitLimit.lean` connects the
-v17 renewal limit to the selected source and the master interval.
-These models assume checked equations and records. They do not certify
-the Rust implementation or every cryptographic assumption.
+## What Lean checks
+
+The [local archive](../../README.md#local-tests-and-research) contains
+the proofs in `research/zero-knowledge-pools/`. Two questions matter.
+
+1. **Can the public counters exceed the cap?** `Accounts.public_bounds`
+   starts at zero and uses integer comparisons alone. At each step the
+   displayed upper bound plus the reserve for future miners fits the
+   strand cap. `Accounts.network_bounds` adds all eight, even at different
+   heights. This holds even if someone supplies misleading numbers that
+   pass the comparisons.
+2. **Do the spendable credits fit those counters?** `Execution.network`
+   starts with the checked payment equations and the records of the
+   branch. It bounds unspent credits by the backing, the backing by the
+   displayed upper bounds and their sum by the eight-strand cap. It
+   also accounts for every atom of issuance, expiry and reduction.
+
+The first result stands on its own. The second needs a reliable link
+between a private payment and an integer debit. Knowing the setup
+scalars leaves the equations in force. Accepting a false equation or
+substituting a different history would remove a premise of the proof.
 
 ## Claim and assumptions
 
-Take one branch per strand, starting at zero. Assume correct execution,
-canonical decoding, the checked public parameters, exact prime-order
-group and pairing arithmetic, and the actual parent records at each step.
-Assume the miner and checkpoint rewards are the amounts authorized by
-the issuance rules. For a node starting after a cut, this includes a
-correctly validated boundary and its source records.
+Take one consistent branch per strand, starting at zero. Use canonical
+decoding, the checked public parameters, exact field, group and pairing
+arithmetic, and the actual ordered parent records. Each checkpoint
+must refer to the branch positions and prior settlement actually seen
+by its ticket. A pruned node needs the validated boundary, including
+the original records of the slots it reads. A digest alone cannot
+establish that premise if the history it authenticates can be replaced.
 
-Also assume the monetary equations bind each accepted credit to one
-integer value, each debit consumes a distinct valid source, and the
-public limit for every ring position covers its true value. Under these
-conditions the total outstanding credits on a strand are bounded by the
-upper limit on combined backing. Who can authorize a spend, privacy and renewal
-availability are separate questions.
+The model computes the funding limits, the locked miner subsidies and
+the payment for newly covered masters. It checks which credits can be
+spent once and how fees reach the coinbase. The local verification
+script translates selected Rust expressions into Lean. The translator,
+the interpretation of records and the remaining Rust implementation
+still need review. The result is a proof about the stated checks,
+with no end-to-end certification of the executable.
 
 The [payment verifier](../transaction.rs) checks the [range proof](../crypto/range.rs)
 and the [monetary proof](../transaction/fail_stop/funding/compact.rs)
@@ -201,11 +211,20 @@ is still checked. An arbitrary opening of its Curve41417 point does
 not define spendable value. Only a credit that agrees with the
 monetary binding can be spent in this model.
 
-For several renewals, `master_interval` combines these limits with
-the shared bounds on distinct sources. The theorem `supply` applies
-that result at each step from genesis. It derives the debit interval
-for every master in the model. Correct parent records, grouping,
-maturity, fee funding and reward entitlement are still required.
+For several renewals, `References.interval` uses all the referenced
+slots. The [parent calculation](trail/records.rs) checks every possible
+single input or pair of distinct inputs for an ordinary payment. Two
+outputs of the same payment share one limit. It subtracts the fee once
+and checks that the stored limit covers the result. A solo uses its
+own renewal ceiling. The same check runs before relay and acceptance.
+
+For example, two positive outputs with a joint limit of 101 atoms
+can each be worth at most 100. If only the second output appears after
+pruning, its saved position and limit still give 100. If both appear,
+their combined limit stays at 101. Repeating an output as a decoy adds
+no capacity. `SlotIndex.complete` checks how the node counts each
+slot once. `Retention.complete` checks that the saved records give the
+same ceiling as the full records, even after a reduction.
 
 ## 3. Induct over the public accounts
 
@@ -231,10 +250,27 @@ increments cover any assignment of `n` distinct inputs. The sum of
 the individual row ceilings also covers that assignment, so the
 smaller of the two bounds is safe under the stated assumptions.
 
-`master_interval` derives both endpoints using the parent limits
-and grouping of distinct sources. `advance_history` supplies this
-interval to the maturity induction. Its separate premises include
-available old stock, locked funds, fee funding and authorized rewards.
+The code takes the first unused increment as a cutoff. It counts that
+cutoff once per renewal, then adds the excess of each increment above
+it. This gives the sum of the largest increments, including ties.
+Every cutoff gives a safe upper bound. An imperfect choice can waste
+room for a renewal. `Native.tight_cost` proves when the result is exact.
+
+`Execution.derive` combines this interval with the maturity check.
+It follows the youngest reward slots across a cut and counts only
+the subsidy they still cover after rounding. `Payments.charges`
+derives the available funds and fee coverage from distinct unspent
+sources. The proof uses no wallet observations.
+
+The [native checkpoint check](../zerosync/consensus.rs) recomputes
+the forward step on each strand. When both tips survive, the step
+must match the number of retained masters between them. Once the older
+tip expires, rotating height labels may lose whole laps. A prover can
+then receive less than the full elapsed count. `Awards.no_extra_lap`
+shows why the step cannot overpay an ordered branch. The checkpoint
+number selects one paying strand, which remembers its latest settlement.
+`Execution.paid_masters` bounds all prover payments by the number of
+masters reached across the eight branches.
 
 Count each unconsumed credit at its effective value. Ordinary payments
 replace current inputs by new credits less fees. Renewals remove `M`
@@ -273,6 +309,11 @@ periods before discarding data. Spent markers outlive every source
 they retire. A reorganization applies the same checks to the replacement
 branch. Local pruning relies on the previously validated records.
 
+The supply report counts rewards from the retained masters only.
+`Execution.issuance_report` shows that adding back the miner and prover
+rewards of the discarded masters recovers cumulative issuance. A coin
+can outlive the master that issued it if its owner renews it in time.
+
 The [capacity](../amount.rs) is 184,467,440,737 atoms per strand.
 Eight times that at 10,000 atoms per XAD gives **147,573,952.5896 XAD**.
 This is an upper bound on simultaneous public backing. Scheduled mining
@@ -310,8 +351,9 @@ repository's Rust toolchain and cached dependencies.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+bash research/zero-knowledge-pools/verify.sh
 cargo test --release --locked --offline --lib rejected_money_never_changes_the_parent
-cargo test --release --locked --offline --lib -- ledger::pools:: ledger::live:: ledger::trail::
+cargo test --release --locked --offline --lib -- pool:: ledger::pools:: ledger::live:: ledger::trail:: ledger::boundary:: zerosync::consensus::
 cargo test --release --locked --offline --lib -- transaction::tests::privacy transaction::fail_stop::funding::compact::digits::
 cargo test --release --locked --offline --lib wallet_to_block -- --ignored --test-threads=1
 ```

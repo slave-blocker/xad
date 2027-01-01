@@ -62,8 +62,9 @@ impl Statement {
 
     pub(super) fn follows(&self, parent: Option<&Self>) -> bool {
         match parent {
-            None => self.checkpoints() == 1,
-            Some(old) => self.id() == old.id() || self.extends(old),
+            None => self.checkpoints() == 1 && self.state.last.view == super::genesis().last.view,
+            Some(old) if self.id() == old.id() => self == old,
+            Some(old) => self.extends(old),
         }
     }
 }
@@ -122,13 +123,42 @@ impl History {
             proof.follows(best),
             "checkpoint does not extend ticket watermark",
         )?;
-        // The ticket establishes ancestry only. Use logical guest heights,
-        // never the ticket's distance from the local tips or the receipt.
         match best {
-            None => Ok(0), // the genesis receipt covers no masters
-            Some(parent) if proof.id() == parent.id() => Ok(0), // settled reference
-            Some(parent) => paid_coverage(parent.heights(), proof.heights()).map_err(Error),
+            None => Ok(0),                            // the genesis receipt covers no masters
+            Some(parent) if proof == parent => Ok(0), // settled reference
+            Some(parent) => self.new_coverage(parent, proof),
         }
+    }
+
+    // Recompute the guest's forward distance on the node. When both
+    // tips survive we can also count the actual masters between them.
+    // This rules out charging a backward step as a lap around the labels.
+    fn new_coverage(&self, parent: &Statement, proof: &Statement) -> Result<u64> {
+        for strand in Strand::all() {
+            let i = strand.index();
+            let old = parent.heights()[i];
+            let new = proof.heights()[i];
+            let label = protocol::label(new);
+            require(
+                protocol::advance(old, label) == Some(new)
+                    && (old == new) == (parent.tips()[i] == proof.tips()[i]),
+                "inconsistent checkpoint advance",
+            )?;
+            let chain = self.ledger(strand);
+            let prior = protocol::label(old);
+            if chain.checkpoint_block_id(prior, true) == Some(parent.tips()[i])
+                && let Some(start) = chain.rank(prior)
+            {
+                let end = chain.rank(label).ok_or(Error("missing checkpoint rank"))?;
+                require(
+                    end.checked_sub(start) == Some(new - old),
+                    "checkpoint advance differs from retained masters",
+                )?;
+            } else {
+                require(chain.floor() != 0, "missing settled checkpoint tip")?;
+            }
+        }
+        paid_coverage(parent.heights(), proof.heights()).map_err(Error)
     }
 
     pub(crate) fn check_paid_master(

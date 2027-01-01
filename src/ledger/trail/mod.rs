@@ -148,12 +148,14 @@ impl Trail {
     pub fn prepare(&self, stored: &Stored, ledger: &Ledger) -> Result<Changes> {
         let scale = ledger.pools.scale(stored.master().height());
         let frame = Frame::read(stored, scale, |id| self.source(ledger, id))?;
-        self.check_frame(frame, &ledger.pools)
+        self.check_frame(frame, ledger)
     }
 
-    fn check_frame(&self, frame: Frame, pools: &super::PoolLedger) -> Result<Changes> {
+    fn check_frame(&self, frame: Frame, ledger: &Ledger) -> Result<Changes> {
+        let pools = &ledger.pools;
         let pool = self.spend_pool(frame.height, frame.ages, pools)?;
         let changes = self.stage(frame, pools.scale(pool.next_height), &BTreeMap::new())?;
+        changes.frame.check_sources(|id| self.source(ledger, id))?;
         pool.check(changes.frame.debit)?;
         Ok(changes)
     }
@@ -395,7 +397,7 @@ impl Ledger {
             self.renewals_fit(limits.minimum(), limits.upper(self.next_scale())?, ages, 0),
             "insufficient private renewal room",
         )?;
-        self.trail.check_frame(frame, &self.pools).map(|_| ())
+        self.trail.check_frame(frame, self).map(|_| ())
     }
 
     /// Replay the public integer trails without consulting cached choices.
@@ -441,6 +443,12 @@ impl Ledger {
             let changes = trail
                 .stage_observed(frame, scale, held, receipts)
                 .map_err(|e| (height, e))?;
+            if held.is_empty() && receipts.is_empty() {
+                changes
+                    .frame
+                    .check_sources(|id| public.source(self, id))
+                    .map_err(|e| (height, e))?;
+            }
             trail
                 .spend_pool(height, block.master().spend_ages(), &pools)
                 .and_then(|pool| pool.check(changes.frame.debit))

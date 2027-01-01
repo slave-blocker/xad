@@ -98,15 +98,15 @@ impl History {
                 as usize;
         }
         let payer = proof.paying_strand();
+        let payments = history.ledger(payer);
         require(
             history
                 .watermark()
-                .is_some_and(|p| p.id() == proof.id() && p.chainwork() == proof.chainwork())
-                && history
-                    .ledger(payer)
-                    .masters()
-                    .skip(covered[payer.index()])
-                    .any(|m| m.checkpoint_id() == proof.id() && m.prover_reward() > 0),
+                .is_some_and(|p| p.statement() == proof.statement())
+                && payments.masters().skip(covered[payer.index()]).any(|m| {
+                    m.prover_reward() > 0
+                        && payments.checkpoint_at(m.height()) == Some(proof.statement())
+                }),
             "missing checkpoint settlement after covered tips",
         )?;
         if history.chains.iter().any(|c| c.floor() != 0) {

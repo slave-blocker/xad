@@ -60,6 +60,10 @@ impl Decode for Credit {
 }
 
 impl Credit {
+    pub(crate) fn matches_reward(self, atoms: u64) -> bool {
+        self.amount == Binding::public(atoms)
+    }
+
     pub(crate) fn from_output(o: &Output) -> Option<Self> {
         Some(Self {
             key: *o.debit.as_deref()?,
