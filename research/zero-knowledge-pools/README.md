@@ -57,8 +57,8 @@ Framing and signatures are listed separately in the experiment.
 
 The initial five Lean modules contain 44 theorem declarations in 833
 lines. [Constraints](Constraints.lean), [Ceilings](Ceilings.lean) and
-[Precision](Precision.lean) add 38, for 82 written theorems. This count
-excludes generated lemmas, the kernel replay checker and pinned imports.
+[Precision](Precision.lean) add 38. These [82 theorems](#lean-theorem-counts)
+are included in the repository total.
 
 ## What must remain true
 
@@ -268,3 +268,35 @@ ledgers can have different interfaces and assumptions.
 [The constructive study](ACCOUNTING.md) gives the public alternative,
 its exact joint bound, sequential limitation, pruning requirements and
 reproduction instructions.
+
+## Lean theorem counts
+
+At commit `031823c`, XAD contained **1,190 explicit theorem declarations**
+across **136 Lean files**. The file count includes support modules.
+
+| Research area | Lean files | Theorems |
+|---|---:|---:|
+| [Renewal inference](../renewal-inference/README.md) | 83 | 710 |
+| [Serial conservation](../serial-conservation/README.md) | 27 | 268 |
+| Zero-knowledge pools | 9 | 82 |
+| [Pool independence](../pool-independence/README.md) | 11 | 73 |
+| [Ordinal serials](../ordinal-serials/README.md) | 6 | 57 |
+| **Total** | **136** | **1,190** |
+
+The [kernel replay log](verification.txt) reports 1,880 theorem
+declarations for this study and its imports, including lemmas that Lean
+generated. That figure overlaps the source count. Counting declarations
+alone does not verify their proofs.
+
+Run these commands from the repository root to reproduce the table.
+The pattern matches the two declaration styles used at this revision,
+including three theorems marked `@[simp]`.
+
+```sh
+git ls-tree -r --name-only 031823c |
+  awk -F/ '/\.lean$/ { files[$2]++; total++ }
+    END { for (area in files) print area, files[area]; print "Total", total }'
+git grep --threads=1 -c -E '^(@\[simp\] )?theorem[[:space:]]' 031823c -- '*.lean' |
+  awk -F'[:/]' '{ count[$3] += $NF; total += $NF }
+    END { for (area in count) print area, count[area]; print "Total", total }'
+```
