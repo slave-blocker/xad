@@ -138,12 +138,6 @@ impl<'a> Packing<'a> {
         packing
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(height: u64, scale: DecimalScale, limit: usize) -> Self {
-        let carry = (height - previous_period(height) - 1) * subsidy(height);
-        Self::new(height, limit, limit / 2, scale, carry)
-    }
-
     fn new(height: u64, limit: usize, baseline: usize, scale: DecimalScale, carry: u64) -> Self {
         let carry_bytes = usize::from(carry > 0) * SLOT_BYTES;
         let fixed = EMPTY_MASTER + carry_bytes + SLAVE_HEADER + COINBASE_HEADER;
@@ -257,5 +251,5 @@ impl<'a> Packing<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/block/packing.rs");

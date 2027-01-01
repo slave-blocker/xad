@@ -7,9 +7,6 @@ use crate::protocol::{HISTORY_LIMIT, TARGET_SECONDS, distance, previous_period};
 use crate::zerosync::{Checkpoint, ReceiptRef, Statement};
 use crate::{Error, Result, require};
 
-#[cfg(test)]
-mod tests;
-
 /// Six target days of masters on each strand independently.
 pub const DEFAULT_ZEROSYNC_WINDOW: u64 = 6 * 86_400 / TARGET_SECONDS;
 
@@ -284,3 +281,6 @@ impl Ledger {
         self.check_live_receipts()
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/ledger/checkpoints.rs");

@@ -318,23 +318,5 @@ fn swap_credit(tx: &Transaction) -> Result<Binding> {
         .ok_or(Error("missing swap credit binding"))
 }
 
-#[test]
-fn ordinary_range_includes_one_atom_and_the_strand_ceiling() -> Result<()> {
-    // Test the endpoints of the independent range check, without assuming
-    // that a single transaction could fund both credits together.
-    let mut rng = rand_core::OsRng;
-    let values = [1, CAPACITY].map(|v| (v, super::scalar(&mut rng)));
-    let offsets = values.map(|(v, mask)| (v - 1, mask));
-    let credits = values
-        .map(|(v, mask)| Binding::public(v) + Binding::hidden([mask; 2]) - Binding::public(1));
-    let mut proof = Vec::new();
-    keys(offsets.len())?.prove(&mut proof, &offsets, CREDIT_MAX_OFFSET, &mut rng)?;
-    let mut layout = packed::Layout::default();
-    range_layout(&mut layout, credits.len(), CREDIT_MAX_OFFSET)?;
-    let restored = layout.unpack(&packed::pack(&proof)?)?;
-    assert_eq!(restored, proof);
-    let mut reader = Reader::new(&restored);
-    keys(credits.len())?.verify(&mut reader, &credits, CREDIT_MAX_OFFSET)?;
-    assert_eq!(reader.remaining(), 0);
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../../../tests/unit/transaction/fail_stop/funding/compact.rs");

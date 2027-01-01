@@ -162,23 +162,9 @@ pub(super) struct RangeSetup {
     pub right: Columns<G2>,
 }
 
-impl RangeSetup {
-    pub fn value_matrix(&self) -> [[G2; 2]; 2] {
-        [self.right.row(SMALL), self.right.row(SMALL - 1)]
-    }
-
-    pub fn amount(&self, value: u64, masks: &[Fr; 2]) -> Amount {
-        let [top, next] = self.value_matrix();
-        [
-            linear::dot(&top, masks),
-            linear::dot(&next, masks) + G2::generator() * Fr::from(value),
-        ]
-    }
-}
-
-/// Generate once, agree on the same bytes and pin them for the life of
-/// the book. Decoding validates both columns before they can be used.
+/// The node pins the encoded parameters. Decoding checks both columns.
 pub struct Parameters {
+    #[cfg(all(test, xad_local_tests))]
     pub(super) selection: Bases,
     pub(super) range: RangeSetup,
     left_proof: CertificateFor<G1>,
@@ -190,6 +176,7 @@ impl Parameters {
         let (left, left_proof) = CertificateFor::generate(LARGE, rng);
         let (right, right_proof) = CertificateFor::generate(SMALL, rng);
         Self {
+            #[cfg(all(test, xad_local_tests))]
             selection: Bases::protocol(),
             range: RangeSetup { left, right },
             left_proof,
@@ -212,6 +199,7 @@ impl Decode for Parameters {
         let (left, left_proof) = CertificateFor::read(input, LARGE)?;
         let (right, right_proof) = CertificateFor::read(input, SMALL)?;
         Ok(Self {
+            #[cfg(all(test, xad_local_tests))]
             selection: Bases::protocol(),
             range: RangeSetup { left, right },
             left_proof,

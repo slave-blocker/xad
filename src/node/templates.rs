@@ -128,23 +128,6 @@ impl Agreement {
     }
 }
 
-#[test]
-fn deferred_decisions_survive_the_old_round_limit() -> Result<()> {
-    let mut network = crate::network::Network::default();
-    let strand = Strand::all()[0];
-    let block = [42; 32];
-    let round = (1u64 << 24) - 1;
-    network.add(0, Node::new())?;
-    network.tick(round * INTERVAL_MS)?;
-    let node = network.node_mut(0)?;
-    assert!(node.review(vec![(strand, block)]).is_err());
-    network.tick(INTERVAL_MS)?;
-    let agreement = &network.node(0)?.pools[strand.index()].agreement;
-    assert_eq!(agreement.round, round + 1);
-    assert_eq!(agreement.deferred.get(&block), Some(&round));
-    Ok(())
-}
-
 /// The fourth public observation determines age. A single early report
 /// cannot move a payment ahead of others. Each ballot has unique IDs.
 fn supported(ballots: &[&Ballot]) -> Vec<Hash> {
@@ -171,15 +154,6 @@ pub(super) fn bid_order(a: (u64, usize), b: (u64, usize)) -> std::cmp::Ordering 
     let left = u128::from(a.0) * b.1 as u128;
     let right = u128::from(b.0) * a.1 as u128;
     right.cmp(&left)
-}
-
-#[test]
-fn fee_rate_bids_use_exact_integer_comparisons() {
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    assert_eq!(bid_order((10, 15_000), (8, 8_000)), Greater);
-    assert_eq!(bid_order((9, 15_000), (8, 15_000)), Less);
-    assert_eq!(bid_order((3, 15_000), (4, 20_000)), Equal);
-    assert_eq!(bid_order((u64::MAX, 10_000), (u64::MAX - 1, 10_000)), Less);
 }
 
 impl Pool {
@@ -358,3 +332,6 @@ impl Node {
         ))
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/node/templates.rs");

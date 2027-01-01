@@ -338,38 +338,5 @@ impl Node {
     }
 }
 
-#[test]
-fn rejects_other_snapshot_formats_and_local_pins() -> Result<()> {
-    let mut node = Node::new();
-    let pins = node.snapshot(&mut Vec::new())?;
-    node.set_slave_window(Strand::new(0)?, 0)?;
-    let mut bytes = Vec::new();
-    let mut local = node.snapshot(&mut bytes)?;
-    let manifest = read_manifest(&mut bytes.as_slice(), &local)?;
-    for version in 17..=28 {
-        let other = format!("XADDEV{version}");
-        let other_local = format!("XADLOC{version}");
-        if other.as_bytes() == MAGIC {
-            assert_eq!(other_local.as_bytes(), LOCAL_MAGIC);
-            continue;
-        }
-        assert_eq!(
-            read_manifest(&mut other.as_bytes(), &pins),
-            Err(Error("wrong snapshot format"))
-        );
-        assert_eq!(
-            read_manifest(&mut other_local.as_bytes(), &local),
-            Err(Error("expected local snapshot"))
-        );
-        // Relabeling another validator's manifest must not bypass validation.
-        local.manifest = Some(hash(
-            b"snapshot/manifest",
-            &[other_local.as_bytes(), &manifest],
-        ));
-        assert_eq!(
-            read_manifest(&mut bytes.as_slice(), &local),
-            Err(Error("unrecognized local manifest"))
-        );
-    }
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/ledger/storage.rs");

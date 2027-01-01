@@ -502,15 +502,5 @@ impl Network {
     }
 }
 
-#[test]
-fn relay_clock_rejects_overflow_without_advancing() -> Result<()> {
-    let mut network = Network {
-        clock: u64::MAX - 1,
-        ..Network::default()
-    };
-    assert_eq!(network.tick(2), Err(Error("relay clock overflow")));
-    assert_eq!(network.clock, u64::MAX - 1);
-    network.tick(1)?;
-    assert_eq!(network.clock, u64::MAX);
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/network.rs");

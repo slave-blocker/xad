@@ -119,8 +119,8 @@ proofs. No transaction carries zero padding.
 Renewals use policy tag 10. Only a prior reduction adds the conversion
 fields and remainder proof. The reader checks the corresponding size
 even if the inner proof length was changed to match a shorter or longer
-payload. The [layout tests](fail_stop/funding/compact/packed.rs) cover
-both ends of the permitted reduction interval.
+payload. Tests for the [proof layout](fail_stop/funding/compact/packed.rs)
+cover both ends of the permitted reduction interval.
 
 Use version 15 for all transaction types. Start a fresh development
 chain and keep earlier payment bodies, snapshots and pins separate.
@@ -140,8 +140,8 @@ chain and keep earlier payment bodies, snapshots and pins separate.
   conservation, Bulletproofs+ and the recipient's opening checks.
   Count every byte of mandatory evidence, including authorizations.
 
-The [privacy tests](tests/privacy.rs) cover the wire and the
-[wallet test](../node/funding/tests.rs) confirms the selected receipts.
+The privacy tests cover the wire and the
+wallet test confirms the selected receipts.
 Public ring members and fee information can still constrain amounts.
 
 ### Header and references
@@ -276,17 +276,18 @@ advantages, censorship or sustained growth of the rolling median.
 
 ## Reproduction
 
-The [full-block test](../block/packing/tests.rs) funds separate wallets
+The full-block test funds separate wallets
 on the first 90 masters and builds a candidate for height 91. It uses
 real payment proofs, signatures, wire encoding and ledger validation
 with a simulated ticket hash. The candidate exceeds 300,000 bytes by
 at most 10%. The node rejects it at level 0 and keeps its tip. The miner then
 skips an ineligible higher bid and includes a 7-atom level-1 bid ahead of
 a 3-atom level-2 bid. The test checks the final reward, the packer's byte
-estimate and the receiving node's acceptance. The [peer test](../node/funding/tests.rs)
+estimate and the receiving node's acceptance. The peer test
 checks the ranking when four voters endorse only the lowest bid.
 
-Run the focused tests from the repository root with local dependencies.
+Restore the [local tests](../../README.md#local-tests-and-research). Run the
+focused checks from the repository root with local dependencies.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2

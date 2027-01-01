@@ -132,21 +132,6 @@ impl Reputation {
     }
 }
 
-#[test]
-fn peer_observations_keep_counting_past_65535() {
-    let inventory = Inventory::new(Strand::all()[0], std::iter::once([1; 32]));
-    let mut score = Reputation {
-        observations: u64::from(u16::MAX),
-        basis_points: 6000,
-    };
-    score.observe(&inventory, &inventory);
-    assert_eq!(score.observations, 65_536);
-    assert_eq!(score.basis_points, 7000);
-    score.observations = u64::MAX;
-    score.observe(&inventory, &inventory);
-    assert_eq!(score.observations, u64::MAX);
-}
-
 struct Link {
     direction: Direction,
     score: Reputation,
@@ -318,3 +303,6 @@ impl Router {
         }
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/relay.rs");

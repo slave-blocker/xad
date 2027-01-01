@@ -2,3 +2,13 @@
 /.xad/
 /.xad-expiry/
 /target/
+
+# Keep the local research archive and test suite out of Git.
+/research/
+*.lean
+tests/
+tests.rs
+*_test.rs
+*_tests.rs
+/examples/paid_demo.rs
+/examples/zerosync.rs

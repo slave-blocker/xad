@@ -8,8 +8,6 @@ use crate::protocol::{FIRST_PAYMENT_INDEX, previous_period};
 use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, LazyLock};
 
-#[cfg(test)]
-mod benchmark;
 pub(crate) mod compact;
 mod link;
 
@@ -476,98 +474,5 @@ pub(crate) fn pay(
     Ok((tx, extra))
 }
 
-// Exercise the monetary verifier directly. These mutations leave the
-// attachment and its digest untouched and skip all authorization checks.
-#[cfg(test)]
-pub(crate) fn check_exact_transfer(chain: &Ledger, tx: &Transaction, proof: &FundingProof) {
-    assert_eq!(tx.outputs().len(), 1);
-    let mut changed = tx.clone();
-    changed.auth.clear();
-    proof.verify(chain, &changed).unwrap();
-    let credit = changed.core.outputs[0].binding.as_deref_mut().unwrap();
-    *credit = *credit + Binding::public(1);
-    assert_eq!(
-        proof.verify(chain, &changed),
-        Err(Error("wrong bound output"))
-    );
-    let mut changed = tx.clone();
-    changed.core.fee += 1;
-    assert_eq!(
-        proof.verify(chain, &changed),
-        Err(Error("funding amount mismatch"))
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::{HISTORY_LIMIT, RETAIN};
-    use rand_core::OsRng;
-
-    #[test]
-    fn normal_receipts_check_both_encodings() {
-        let owner = Account::generate(&mut OsRng);
-        let strand = Strand::new(1).unwrap();
-        let scale = DecimalScale::default();
-        let (output, mask) = Payment::ordinary(owner.address(), 42)
-            .seal(strand, scale, &mut OsRng)
-            .unwrap();
-        let mut bytes = Vec::new();
-        output.write_payment(&mut bytes);
-        assert_eq!(bytes.len(), 325);
-        let mut copy = Output::read_payment(&mut Reader::new(&bytes), scale).unwrap();
-        assert_eq!(
-            copy.open(&owner, strand, Role::Ordinary).unwrap().amount,
-            42
-        );
-        let key = copy.debit.take().unwrap();
-        copy.debit = Some(Box::new(*key + G1::generator()));
-        assert!(copy.open(&owner, strand, Role::Ordinary).is_none());
-        copy.debit = Some(key);
-        copy.binding = Some(Box::new(Binding::normalized(43, mask)));
-        assert!(copy.open(&owner, strand, Role::Ordinary).is_none());
-        let mut bad = bytes.clone();
-        let tag = 3 * WIDTH + 24;
-        for retired in 8..=13 {
-            bad[tag] = retired;
-            assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
-        }
-        bad[tag] = bytes[tag];
-        bad[tag + 1..].fill(0xff);
-        assert!(Output::read_payment(&mut Reader::new(&bad), scale).is_err());
-        assert!(Output::read_payment(&mut Reader::new(&bytes[..bytes.len() - 1]), scale).is_err());
-    }
-
-    #[test]
-    fn old_amount_rounding_is_bound_without_the_ordinary_commitment() {
-        let scale = DecimalScale::at_height(HISTORY_LIMIT + 1).with_shortfall(100);
-        let context = Context {
-            scale,
-            boundary: HISTORY_LIMIT,
-        };
-        let ids = std::array::from_fn(|i| OutputId {
-            height: RETAIN + 1 + i as u64,
-            index: FIRST_PAYMENT_INDEX,
-        });
-        let spend = Spend {
-            id: ids[1],
-            action: Action::Ordinary,
-            opening: Opening {
-                amount: 1000,
-                debit: nonzero(&mut OsRng),
-                mask: random(&mut OsRng),
-                secret: random(&mut OsRng),
-            },
-        };
-        let mut bytes = Vec::new();
-        let (debit, masks) = context.debit(&ids, &spend, &mut bytes, &mut OsRng).unwrap();
-        let mut input = Reader::new(&bytes);
-        let copy = Debit::read(&mut input, &ids, &context).unwrap();
-        assert_eq!(input.remaining(), 0);
-        assert!(copy.effective() == debit.effective());
-        assert!(copy.moved == Binding::public(999) + Binding::hidden(masks.moved));
-        let net = std::array::from_fn(|i| masks.original[i] - masks.prior[i] + masks.moved[i]);
-        assert!(copy.effective() == Binding::hidden(net) + Binding::public(999));
-        assert!(copy.effective() != Binding::hidden(net) + Binding::public(1000));
-    }
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../../tests/unit/transaction/fail_stop/funding.rs");

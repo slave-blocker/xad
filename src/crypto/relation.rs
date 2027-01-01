@@ -123,27 +123,5 @@ impl Proof {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{SafetyProof, node::Node};
-    use rand_core::OsRng;
-
-    #[test]
-    fn generator_evidence_requires_the_protocol_point() {
-        let secret = random(&mut OsRng);
-        let msg = crate::crypto::hash(b"safety/amount/v4", &[&[0]]);
-        let proof = Proof::sign(b"safety/generator/v4", &msg, secret, &mut OsRng);
-        assert!(proof.valid(b"safety/generator/v4", &msg, G * secret));
-        let mut wire = vec![0];
-        proof.encode(&mut wire);
-        let mut node = Node::new();
-        assert!(
-            node.report(SafetyProof::from_bytes(&wire).unwrap())
-                .is_err()
-        );
-        assert!(node.halt_proof().is_none());
-        wire[0] = 1;
-        assert!(SafetyProof::from_bytes(&wire).is_err());
-    }
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/crypto/relation.rs");

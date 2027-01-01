@@ -2,8 +2,6 @@
 use super::{Changes, Observations, Period, ScanWarning, ranked::Sources, warning};
 use crate::block::SignedMaster;
 use crate::ledger::{FundingPayment, Ledger};
-#[cfg(test)]
-use crate::protocol::RETAIN;
 use crate::protocol::{
     BOOTSTRAP_HEIGHTS, BOOTSTRAP_OUTPUTS, FIRST_PAYMENT_INDEX, MINER_SHARE, OutputId,
     previous_period,
@@ -50,36 +48,6 @@ impl Period {
         *room -= earlier as u64;
         None
     }
-}
-
-#[test]
-fn newly_mature_bootstrap_masters_contribute_all_their_slots_once() {
-    let mut period = Period::default();
-    period.unseen.push(u64::MAX);
-    let slots = BOOTSTRAP_OUTPUTS;
-    assert!(early_limits(1, slots, slots, &mut period).is_some());
-    period.unseen.push(u64::MAX);
-    let limits = early_limits(3, 2 * slots, 2 * slots, &mut period);
-    assert_eq!(
-        limits,
-        Some(((2 * slots) as u128 * u128::from(MINER_SHARE), MINER_SHARE))
-    );
-    assert!(early_limits(3, 1, 1, &mut period).is_none());
-}
-
-#[test]
-fn newly_mature_other_receipts_leave_the_required_reserve() {
-    let mut period = Period::default();
-    for (offset, age, room, minimum) in [
-        (1, 10, 300, 100),
-        (2, 10, 300, 200),
-        (3, 2, 200, 0),
-        (4, 1, 0, 0),
-    ] {
-        period.unseen.push(room);
-        assert_eq!(period.reserve_unseen(RETAIN + offset, age, minimum), None);
-    }
-    assert_eq!(period.unseen, [300, 200, 0, 0]);
 }
 
 impl Observations {
@@ -269,3 +237,6 @@ impl Observations {
         unseen.get(position).copied().unwrap_or(u64::MAX).min(cap)
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../../../tests/unit/wallet/scan/payments.rs");

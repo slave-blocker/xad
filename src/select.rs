@@ -10,13 +10,6 @@ use rand_core::CryptoRngCore;
 use rand_distr::{Distribution, Gamma};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The ordinary index includes spent outputs and excludes conditional
-/// locks. Count only candidates in the requested period.
-#[cfg(test)]
-pub fn has_ring(index: impl Iterator<Item = OutputId>, start: u64, at: u64) -> bool {
-    has_ring_with(index, start, at, SpendAges::default())
-}
-
 pub(crate) fn has_ring_with(
     index: impl Iterator<Item = OutputId>,
     start: u64,
@@ -239,15 +232,6 @@ pub(crate) fn index_position(index: &[OutputId], id: OutputId, at: u64) -> usize
     index.partition_point(|&item| position(item, at) < target)
 }
 
-pub fn rings(
-    index: &[OutputId],
-    inputs: &[OutputId],
-    at: u64,
-    rng: &mut impl CryptoRngCore,
-) -> Result<Vec<References>> {
-    rings_with(index, inputs, at, SpendAges::default(), rng)
-}
-
 pub(crate) fn rings_with(
     index: &[OutputId],
     inputs: &[OutputId],
@@ -326,149 +310,5 @@ pub(crate) fn rings_with(
     Err(Error("startup ring distribution failed sanity check"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::SPEND_AGE;
-    use crate::protocol::{
-        BLOCKS_PER_MONTH, FIRST_PAYMENT_INDEX, HISTORY_LIMIT, LOOP_START, MAX_HEIGHT, RETAIN,
-        advance, next_height, validate_references, validate_transaction_rings,
-    };
-    use rand_core::OsRng;
-
-    fn months(start: u64) -> References {
-        std::array::from_fn(|m| OutputId {
-            height: start + 1 + m as u64 * BLOCKS_PER_MONTH,
-            index: 0,
-        })
-    }
-
-    fn startup(start: u64) -> References {
-        std::array::from_fn(|i| OutputId {
-            height: start + 1,
-            index: FIRST_PAYMENT_INDEX + i as u32,
-        })
-    }
-
-    #[test]
-    fn solo_renewal_uses_mature_old_decoys_even_on_a_quiet_strand() -> Result<()> {
-        for start in [0, RETAIN, MAX_HEIGHT - RETAIN] {
-            let at = next_height(start + RETAIN);
-            let ages = SpendAges::default();
-            let real = OutputId {
-                height: start + 1,
-                index: FIRST_PAYMENT_INDEX,
-            };
-            let mut candidates = months(start).to_vec();
-            candidates.push(real);
-            candidates.push(OutputId {
-                height: start + RETAIN,
-                ..real
-            });
-            candidates.sort_unstable();
-            candidates.extend(startup(previous_period(at)));
-            let ring = renewal_ring(|| candidates.iter().copied(), real, at, ages, &mut OsRng)?;
-            assert!(ring.contains(&real));
-            crate::protocol::validate_rings_with(
-                [&ring],
-                at,
-                ages,
-                crate::protocol::RingPolicy::Renewal,
-            )?;
-            let all = startup(start);
-            assert_eq!(
-                renewal_ring(|| all.into_iter(), real, at, ages, &mut OsRng)?,
-                all
-            );
-            assert!(
-                renewal_ring(
-                    || all.into_iter().take(RING_SIZE - 1),
-                    real,
-                    at,
-                    ages,
-                    &mut OsRng
-                )
-                .is_err()
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn monthly_rule_uses_the_source_period_and_first_mature_reward() {
-        for start in [0, RETAIN, HISTORY_LIMIT, MAX_HEIGHT - RETAIN] {
-            let ring = months(start);
-            let at = ring.last().unwrap().height + REWARD_AGE;
-            let same_month = startup(start);
-            validate_references(&same_month, at - 1).unwrap();
-            assert!(validate_references(&same_month, at).is_err());
-            assert!(!has_ring(same_month.into_iter(), start, at));
-            assert!(has_ring(ring.into_iter(), start, at));
-            assert_eq!(rings(&ring, &[ring[2]], at, &mut OsRng).unwrap(), [ring]);
-            assert!(validate_references(&ring, at - 1).is_err());
-            let last = advance(start, HISTORY_LIMIT).unwrap();
-            validate_references(&ring, last).unwrap();
-            assert!(validate_references(&ring, next_height(last)).is_err());
-        }
-    }
-
-    #[test]
-    fn wrapped_index_keeps_exact_ids_and_restarts_gamma() {
-        let old = months(MAX_HEIGHT - RETAIN);
-        let earlier = months(LOOP_START - RETAIN);
-        let current = startup(LOOP_START);
-        let at = LOOP_START + 1 + SPEND_AGE;
-        let index = [old, current].concat();
-        assert_eq!(index_position(&index, current[0], at), RING_SIZE);
-        assert_eq!(
-            rings(&index, &[current[0]], at, &mut OsRng).unwrap(),
-            [current]
-        );
-        assert_eq!(rings(&index, &[old[3]], at, &mut OsRng).unwrap(), [old]);
-        assert!(rings(&index, &[earlier[3]], at, &mut OsRng).is_err());
-        let mut mixed = index;
-        mixed[3] = earlier[3];
-        assert!(rings(&mixed, &[current[0]], at, &mut OsRng).is_err());
-    }
-
-    #[test]
-    fn one_period_per_payment_including_its_decoys() {
-        let old = months(RETAIN);
-        let current = startup(HISTORY_LIMIT);
-        let at = HISTORY_LIMIT + 1 + SPEND_AGE;
-        let index = [old, current].concat();
-        let choices = rings(&index, &[current[0], current[1]], at, &mut OsRng).unwrap();
-        assert_eq!(choices, [current, current]);
-        validate_transaction_rings(&choices, at).unwrap();
-        assert_eq!(rings(&index, &[old[3]], at, &mut OsRng).unwrap(), [old]);
-        assert!(rings(&index, &[old[3], current[0]], at, &mut OsRng).is_err());
-        assert!(validate_transaction_rings([&old, &current], at).is_err());
-        assert!(validate_transaction_rings([&current, &old], at).is_err());
-        let mut mixed = old;
-        mixed[RING_SIZE - 1] = current[0];
-        assert!(validate_references(&mixed, at).is_err());
-        assert!(!has_ring(
-            index[..index.len() - 1].iter().copied(),
-            HISTORY_LIMIT,
-            at
-        ));
-    }
-
-    #[test]
-    fn gamma_distribution_restarts_at_the_new_period() {
-        let index: Vec<_> = (1..=99)
-            .map(|height| OutputId {
-                height: HISTORY_LIMIT + height,
-                index: FIRST_PAYMENT_INDEX,
-            })
-            .collect();
-        let at = HISTORY_LIMIT + 100;
-        let picker = GammaPicker::new(&index, HISTORY_LIMIT, at, SpendAges::default()).unwrap();
-        assert_eq!(picker.count(), 90);
-        assert_eq!(picker.cumulative.len(), 90);
-        assert_eq!(picker.mean_seconds, TARGET_SECONDS as f64);
-        let choice = rings(&index, &[index[0]], at, &mut OsRng).unwrap();
-        assert!(choice[0].contains(&index[0]));
-        validate_transaction_rings(&choice, at).unwrap();
-    }
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/select.rs");

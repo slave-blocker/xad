@@ -10,7 +10,9 @@ days at target. Use `window zerosync all full` to keep proof slaves
 throughout the retained history.
 
 With the [local toolchain](#run-it) installed, use these commands
-from the repository root.
+from the repository root. The demo, timings and test commands use the
+[local test archive](../README.md#local-tests-and-research). The version 2
+proof demo also needs its recorded input blocks.
 
 | Command | Default network (version 3) |
 |---|---|
@@ -248,7 +250,7 @@ This checks the header IDs and the second header's parent field. Run
 
 ## Measured example
 
-Run `./zerosync/run.sh v2-timings` to repeat the [measurement](../examples/zerosync.rs)
+Run `./zerosync/run.sh v2-timings` to repeat the measurement
 on the 15-master fixture. All eight strands have advanced by the second
 checkpoint. The prover already holds the first packet.
 
@@ -304,5 +306,5 @@ receipts above were generated separately under the regular parameters.
 
 The first 16 checkpoints spanned 1,800 seconds. That triggered the
 increase at checkpoint 17. The cutoff itself has no effect on difficulty.
-The regular unit test in [tests.rs](../src/zerosync/tests.rs) covers 180
+The regular unit test in `tests/unit/zerosync/tests.rs` covers 180
 synthetic months with a reduced test target, including two label wraps.

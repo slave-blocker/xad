@@ -314,5 +314,5 @@ impl Node {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/node/funding.rs");

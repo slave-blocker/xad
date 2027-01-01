@@ -199,6 +199,8 @@ backing of individual confidential receipts.
 
 ## Reproduce locally
 
+Restore the [local tests](../../README.md#local-tests-and-research) first.
+
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 cargo test --locked --offline --release --lib ledger::live::tests
@@ -206,9 +208,9 @@ cargo test --locked --offline --release --lib only_a_contradictory_history_accep
 cargo test --locked --offline --release --lib solo_renewal_needs_only_one_wallet_and_an_ordinary_block_after_wrap
 ```
 
-The [integer tests](live/tests.rs) compare public statements through
+The integer tests compare public statements through
 real period lengths against replay from genesis. Some fixtures use
 synthetic numeric transfers to exercise reductions and accounting limits.
-They do not represent signed v15 transaction histories. The [signed tests](../transaction/renewal.rs)
+They do not represent signed v15 transaction histories. The signed tests
 use synthetic parents, validate actual renewal proofs and exercise cutoff
 recovery. They do not simulate eight strands mining through multiple cuts.

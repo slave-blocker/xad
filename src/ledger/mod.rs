@@ -30,8 +30,6 @@ use boundary::Boundary;
 pub(crate) use compact::Refill;
 pub use compact::StorageStats;
 use compact::Stored;
-#[cfg(test)]
-pub(crate) use compact::check_pruned_solo;
 pub use live::LiveSupply;
 pub use pools::{PoolLedger, Supply};
 pub use replay::{Replay, SegmentReport};
@@ -440,20 +438,6 @@ impl Ledger {
         self.check_payment_trail([tx])
     }
 
-    #[cfg(test)]
-    pub(crate) fn append(
-        &mut self,
-        block: Block,
-        verifier: &mut impl VerifyWork,
-        now: u64,
-    ) -> Result<()> {
-        require(
-            block.master().spend_ages() == self.inherited_ages(self.next_height()),
-            "missing side confirmations",
-        )?;
-        self.append_confirmed(block, verifier, now)
-    }
-
     // Only History can authorize new releases against the other strands.
     pub(crate) fn append_confirmed(
         &mut self,
@@ -655,3 +639,6 @@ impl View for Ledger {
         self.keys.contains_key(key) || self.historical().is_some_and(|b| b.used(key))
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/ledger/mod.rs");

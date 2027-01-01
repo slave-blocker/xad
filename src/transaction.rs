@@ -31,9 +31,9 @@ pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
     references::BYTES + 1 + WIDTH + Signature::PAYMENT_BYTES;
 mod expiry;
 pub(crate) use expiry::ring_reserve;
+#[cfg(feature = "experimental-master-pools")]
+mod master;
 mod references;
-#[cfg(test)]
-mod renewal;
 mod wire;
 mod work;
 use fail_stop::funding::compact::{self, Credit};
@@ -543,26 +543,6 @@ impl Spend {
     }
 }
 
-#[cfg(test)]
-fn build(
-    view: &impl View,
-    index: &[OutputId],
-    spends: &[Spend],
-    payments: &mut [Payment],
-    fee: u64,
-    rng: &mut impl CryptoRngCore,
-) -> Result<Transaction> {
-    build_with_work(
-        view,
-        index,
-        spends,
-        payments,
-        fee,
-        WorkLevel::default(),
-        rng,
-    )
-}
-
 pub(crate) fn build_with_work(
     view: &impl View,
     index: &[OutputId],
@@ -639,6 +619,21 @@ pub(crate) fn renew_solo(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
+    let (tx, _) = sign_renewal(view, spend, ring, recipient, fee, level, rng)?;
+    Ok(tx)
+}
+
+// Both paths sign the same transaction. The wallet can use the opening
+// for a master limit proof before dropping it. It never goes on the wire.
+fn sign_renewal(
+    view: &impl View,
+    spend: Spend,
+    ring: References,
+    recipient: crate::output::Address,
+    fee: u64,
+    level: WorkLevel,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Transaction, Zeroizing<(u64, Scalar)>)> {
     check_fee_bounds(fee, RENEWAL_FEE)?;
     let moved = spend.units(view.next_scale())?;
     require(moved > fee, "renewal does not cover fee")?;
@@ -649,7 +644,7 @@ pub(crate) fn renew_solo(
     let amount = moved - fee;
     let (output, mask) =
         Payment::ordinary(recipient, amount).seal(view.strand(), view.next_scale(), rng)?;
-    finish(
+    let tx = finish(
         view,
         &[spend],
         &[ring],
@@ -660,7 +655,8 @@ pub(crate) fn renew_solo(
         fee,
         level,
         rng,
-    )
+    )?;
+    Ok((tx, Zeroizing::new((moved, mask))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,5 +740,5 @@ fn finish(
     Ok(tx)
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/transaction.rs");

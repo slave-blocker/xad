@@ -164,51 +164,5 @@ impl History {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sender_work_baseline_tracks_the_window_before_applying_the_cap() {
-        let mut history = History::default();
-        assert_eq!(history.weight_baseline(), MEDIAN_FLOOR);
-        let sample = |bytes| Sample {
-            timestamp: 0,
-            difficulty: 1,
-            bytes,
-        };
-        for _ in 0..WEIGHT_WINDOW {
-            history.record(sample(400_001));
-        }
-        for _ in 0..WEIGHT_WINDOW / 2 {
-            history.record(sample(20_000_000));
-        }
-        assert_eq!(history.weight_baseline(), 10_200_000);
-        history.record(sample(20_000_000));
-        assert_eq!(history.weight_baseline(), 20_000_000);
-        assert_eq!(history.weight_limit(), MAX_BLOCK_BYTES);
-    }
-
-    #[test]
-    fn clock_wrap_preserves_median_and_difficulty() -> Result<()> {
-        let mut history = History::default();
-        for i in 0..(WINDOW + LAG) as u64 {
-            let timestamp = (CLOCK - 360 * TARGET_SECONDS + i * TARGET_SECONDS) % CLOCK;
-            history.check_time(timestamp, timestamp)?;
-            history.record(Sample {
-                timestamp,
-                difficulty: 700,
-                bytes: 42,
-            });
-        }
-        assert_eq!(history.difficulty()?, 700);
-        let now = history.0.back().unwrap().timestamp;
-        assert!(history.check_time(CLOCK - 1, now).is_err());
-        assert!(history.check_time(CLOCK, now).is_err());
-        assert!(history.check_time(now + CLOCK / 2, now).is_err());
-        let empty = History::default();
-        empty.check_time(MAX_FUTURE - 1, CLOCK - 1)?;
-        assert!(empty.check_time(MAX_FUTURE, CLOCK - 1).is_err());
-        Ok(())
-    }
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/difficulty.rs");

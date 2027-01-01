@@ -214,47 +214,5 @@ impl Job {
     }
 }
 
-#[test]
-fn ticket_binds_native_and_merged_work() -> Result<()> {
-    use crate::protocol::STRANDS;
-    use rand_core::OsRng;
-
-    let tips = [[7; 32]; STRANDS];
-    let native = Candidate::new(tips, &mut OsRng);
-    let encoded = native.ticket.bytes();
-    let mut reader = Reader::new(&encoded);
-    let ticket = Ticket::read(&mut reader)?;
-    assert_eq!(ticket.bytes(), encoded);
-    assert_eq!(reader.remaining(), 0);
-    let mut engine = RandomX::new()?;
-    let targets = [1; STRANDS];
-    let solution = native
-        .attempt(0, &targets, &mut engine)
-        .map_err(|_| Error("difficulty one rejected native work"))?;
-    ticket.verify(solution.strand(), tips[0], 1, None, &mut engine)?;
-    let request = MergeRequest::new(tips, [6; 32], &mut OsRng);
-    // Isolated v16 envelope with a single miner transaction and no peers.
-    let mut template = vec![VERSION, VERSION, 0];
-    template.extend([0; 36]);
-    template.extend([2, 61, 1, 255, 1, 1, 1, 3]);
-    template.extend([0; 33]);
-    template.extend([68, 1]);
-    template.extend([1; 32]);
-    template.extend([3, 33, 0]);
-    template.extend(request.commitment());
-    template.extend([0, 0]);
-    let hashing = blob::parse(&template, VERSION)?.hashing_blob(1, &[]);
-    let mut job = request.prepare(template, &hashing, 1)?;
-    let win = job.attempt(0, &targets, &mut engine)?.xad.unwrap();
-    let proof = win.merged.as_deref();
-    win.ticket()
-        .verify(win.strand(), tips[0], 1, proof, &mut engine)?;
-    let mut altered = win.ticket().clone();
-    altered.nonce ^= 1;
-    assert!(
-        altered
-            .verify(win.strand(), tips[0], 1, proof, &mut engine)
-            .is_err()
-    );
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/ticket/monero.rs");

@@ -82,7 +82,7 @@ private balances.
 
 ### What happens to 100 atoms?
 
-[Try the offline example](../../research/renewal-inference/amounts.html).
+Open `research/renewal-inference/amounts.html` in the local archive.
 Change the wallet’s private amount, advance through twelve renewal
 periods or change how many renewals confirm in a period.
 
@@ -108,7 +108,7 @@ Alice keeps the unspent receipt until expiry. A different ring may
 fit if a decoy caused the high limit. If the limit on Alice's own
 output exceeds the available room, every ring containing it will
 fail until conditions change. See the [integer checks](../ledger/LIVE_SUPPLY.md)
-and [conditional examples](../../research/renewal-inference/NODE.md#how-often-could-a-ring-exceed-the-remaining-room).
+and the local examples in `research/renewal-inference/NODE.md`.
 
 ## Privacy and verification
 
@@ -118,12 +118,12 @@ net amount follows from that value and the fee. Independent signing
 does not guarantee anonymity. The funding and hiding assumptions are
 separate from the [public backing identity](../ledger/CONSERVATION.md).
 
-The [signed tests](renewal.rs) exercise every possible signer in a ring,
-two renewals on a RandomX ticket, expiry, a conversion and restoration
-from a key backup after pruning. The [wallet test](../node/maturity/tests.rs)
-spends a renewed receipt in an ordinary payment. The [research notes](../../research/renewal-inference/NODE.md)
-describe the synthetic histories and limits. Run the focused checks
-from the repository root with the local Rust cache.
+The [local tests](../../README.md#local-tests-and-research) exercise every
+possible signer in a ring, two renewals on a RandomX ticket, expiry, a
+conversion and restoration from a key backup after pruning. The wallet
+test spends a renewed receipt in an ordinary payment. The notes in
+`research/renewal-inference/NODE.md` describe the synthetic histories and
+limits. Run these checks from the project root with the local Rust cache.
 
 ```sh
 ./research/renewal-inference/node.sh

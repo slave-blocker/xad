@@ -2,6 +2,7 @@
 
 [Back to XAD](README.md) · [Payment sizes](#wallet-to-block) · [ZeroSync](#zerosync) · [Test suite](#test-suite)
 
+Restore the [local tests and demos](README.md#local-tests-and-research) first.
 Run commands from the repository root with [build dependencies](README.md#build-and-run)
 and locked Cargo packages available locally. Use two workers and run
 one command at a time.
@@ -12,7 +13,7 @@ export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 
 ## Wallet to block
 
-The [wallet-to-block test](src/node/payment_tests.rs) checks the exact
+The wallet-to-block test checks the exact
 signed sizes on the paid network. [Version 15](src/transaction/WORK.md#version-15-wire-format)
 retains 16-member rings, serial possession proofs, conservation checks
 and Bulletproofs+. The funding proof is included in each total.
@@ -48,7 +49,7 @@ cargo test --release --jobs 1 --locked --offline --lib wallet_to_block -- --igno
 
 ### Where the remaining bytes go
 
-The [independent layout test](src/transaction/tests/privacy.rs) checks
+The independent layout test checks
 the following components of a two-input, two-output payment.
 
 | Component | Bytes |
@@ -63,12 +64,12 @@ the following components of a two-input, two-output payment.
 With the other 4,126 bytes unchanged, the 16 KiB relay band leaves
 12,258 bytes for conservation. Reaching it would require saving another
 2,336 bytes. The [payment privacy requirements](src/transaction/WORK.md#payment-privacy-requirements)
-apply to every row. See the [earlier measurements](research/tx-sizes/README.md)
-for historical proof parameters.
+apply to every row. The local archive includes the earlier measurements
+in `research/tx-sizes/README.md`.
 
 ### Same inputs and change
 
-The [wallet test](src/node/funding/tests.rs) gives a buyer four mature
+The wallet test gives a buyer four mature
 receipts worth 8,250, 500, 500 and 16,499 atoms in ledger order. Each
 payment starts from that same balance. Both versions spend the 8,250
 and 16,499 atom receipts in all four cases, including the first where
@@ -92,7 +93,7 @@ cargo test --release --jobs 1 --locked --offline --lib compact_payments_include_
 
 ### Same-size payments in month eight
 
-The [month-eight tests](src/transaction/tests/privacy.rs) use synthetic
+The month-eight tests use synthetic
 parents. The first example holds the ring, the input, the work level and
 the fee fixed. Every possible source is a public 16,500-atom miner share.
 The fee is one atom.
@@ -106,7 +107,7 @@ The fee is one atom.
 
 The wallet signs each case against the same parent. Only one could be
 confirmed. One output fixes the amount exactly. With two positive
-outputs, the [integer equation](research/renewal-inference/V15.lean)
+outputs, the equation `sent + change = 16,499`
 admits **16,498** ordered splits. Only three of those splits are signed
 in this test. Their transaction IDs differ. No distribution of real
 payments or success rate for amount inference is assumed.
@@ -156,11 +157,11 @@ tickets and spend one old receipt with a 16-member ring.
 
 | Fixture | Signed v15 bytes |
 |---|---:|
-| [Invoice with change](src/node/funding/tests.rs) | 14,690 |
-| [Swap claim](src/transaction/tests.rs) | 7,100 |
-| [Swap refund](src/transaction/tests.rs) | 7,068 |
-| [Solo renewal](src/transaction/renewal.rs) | 10,414 |
-| [Solo renewal with conversion after a reduction](src/transaction/renewal.rs) | 15,306 |
+| Invoice with change | 14,690 |
+| Swap claim | 7,100 |
+| Swap refund | 7,068 |
+| Solo renewal | 10,414 |
+| Solo renewal with conversion after a reduction | 15,306 |
 
 ```sh
 cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_history_optional_attachment_and_respend payment_and_swap_settlement transaction::renewal
@@ -174,7 +175,7 @@ operation answers a different performance question.
 
 ### Capture and restore
 
-The [timing example](examples/zerosync.rs) starts with 20 masters and a
+The timing example starts with 20 masters and a
 settled genesis receipt. The native snapshot occupied **385,170 bytes**
 plus **512 bytes** for validation pins.
 
@@ -214,7 +215,7 @@ covers all eight tips. These samples give no steady-state proving rate.
 
 ### Pruning a proof slave
 
-The [retention test](src/ledger/checkpoints/tests.rs) places a 280,464-byte
+The retention test places a 280,464-byte
 genesis packet in a slave and supersedes it. The original slot occupies
 280,480 bytes with its header and length. After pruning, its local record
 uses 956 bytes, including the 940-byte public journal. This saves **279,524
@@ -246,19 +247,20 @@ This command includes ignored checks such as the four ordinary payments.
 It skips benchmarks matching `benchmark` and the radix parameter generator.
 
 ```sh
-cargo test --release --locked --offline --all-targets --features experimental-fail-stop,zerosync-prover -- \
+cargo test --release --locked --offline --all-targets --all-features -- \
   --include-ignored --skip benchmark --skip generate_radix_parameters --test-threads=2
 ```
 
-| Checks | Coverage |
+| Checks under `tests/unit/` | Coverage |
 |---|---|
-| [Payment privacy](src/transaction/tests/privacy.rs) | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory range proofs and rejection of obsolete encodings |
-| [Relay](src/node/admission/tests.rs) | Signed payments with reserved bytes to simulate full queues |
-| [Block packing](src/block/packing/tests.rs) | The work level at each payment's last byte |
-| [Swap settlement](src/transaction/tests.rs) | A one-atom change in either direction to the lock binding with the signed claim or refund intact |
-| [Two wallets](src/wallet/swap/settlement_tests.rs) | Claims, timeout refunds, immediate pruning and snapshot restore with simulated ticket hashes |
-| [Renewals](src/transaction/renewal.rs) | All 16 source positions, two independent renewals on a RandomX ticket, conversion, backup recovery and pruning at a synthetic boundary |
-| [Public accounting](src/ledger/trail/tests.rs) | Funding constraints and the limits of separate observers' information |
+| Master pools<br>`transaction/master/tests.rs` | One-Send renewals, optional limits, miner and ZeroSync rewards, replay and expiry |
+| Payment privacy<br>`transaction/tests/privacy.rs` | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory range proofs and rejection of obsolete encodings |
+| Relay<br>`node/admission/tests.rs` | Signed payments with reserved bytes to simulate full queues |
+| Block packing<br>`block/packing/tests.rs` | The work level at each payment's last byte |
+| Swap settlement<br>`transaction/tests.rs` | A one-atom change in either direction to the lock binding with the signed claim or refund intact |
+| Two wallets<br>`wallet/swap/settlement_tests.rs` | Claims, timeout refunds, immediate pruning and snapshot restore with simulated ticket hashes |
+| Renewals<br>`transaction/renewal.rs` | All 16 source positions, two independent renewals on a RandomX ticket, conversion, backup recovery and pruning at a synthetic boundary |
+| Public accounting<br>`ledger/trail/tests.rs` | Funding constraints and the limits of separate observers' information |
 
 Synthetic boundaries exercise cutoff rules without mining years of
 history. Passing these checks leaves the [security assumptions](README.md#security-and-privacy-limits)

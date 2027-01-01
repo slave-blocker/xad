@@ -27,7 +27,9 @@ Keep earlier snapshots and their pins separate.
 
 ## Try it
 
-Run from the repository root with the [local toolchain](README.md#run-it).
+Install the [local toolchain](README.md#run-it) and restore the
+[local tests and demos](../README.md#local-tests-and-research). Run these
+commands from the repository root.
 
 ```sh
 ./zerosync/run.sh demo
@@ -41,8 +43,8 @@ snapshot restore, a synthetic cutoff boundary and the mempool ranking
 rule. The competing receipts cover 20 and 21 masters from the same
 settled genesis receipt. Seven strands advance before strand 1 pays.
 
-The [fixture loader](../tests/paid/fixture.rs) replays the [proof slave
-fixtures](../tests/paid/slaves) in `batch.blocks` for `twenty.packet`.
+The fixture loader replays the proof slave
+fixtures in `batch.blocks` for `twenty.packet`.
 Adding `extra.block` permits `twenty-one.packet`. Earlier fixtures exercise
 rejection of the previous guest, inline masters and successors that
 reference a different native history.
@@ -277,7 +279,7 @@ steady-state average.
 | 20 new masters | 0.75 s | 164.18 s | 280,466 |
 | 21 new masters | 2.08 s | 155.52 s | 280,456 |
 
-The [version 3 benchmark](../examples/zerosync.rs) runs with
+The version 3 benchmark runs with
 `./zerosync/run.sh timings`. With 20 masters and a settled genesis receipt,
 median capture of the eight tips took 295 µs and snapshot encoding took
 139.80 ms over 101 runs. A single restore took 5.60 s and importing the
@@ -323,10 +325,10 @@ For older references outside the available history, independent replay
 still requires the missing history. Local snapshot restoration can use
 previously validated pins.
 
-The [network test](../tests/paid_checkpoint.rs) uses real receipts and
+The network test uses real receipts and
 RandomX on a short history. It checks pending versus settled offers,
 rejection of a future-dated tail and retry with another source. The
-[bootstrap checks](../src/zerosync/consensus.rs) use a synthetic receipt
+tests for the [bootstrap rules](../src/zerosync/consensus.rs) use a synthetic receipt
 view over sparse periods to exercise the first cut, later cut and rollover.
 The [replay regression](../src/ledger/replay.rs) uses a real genesis receipt,
 a signed first retained master, synthetic boundaries and simulated ticket

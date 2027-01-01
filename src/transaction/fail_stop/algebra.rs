@@ -128,3 +128,21 @@ impl<P: Element> Bases<P> {
         std::array::from_fn(|i| self.blind[i] * mask + self.value[i] * value)
     }
 }
+
+pub(super) fn masks(mask: Scalar) -> Zeroizing<[Fr; 3]> {
+    use crate::crypto::{curve::pack, stream};
+    use sha3::digest::XofReader;
+
+    // Bootstrap rewards have public zero masks.
+    if mask == Scalar::ZERO {
+        return Zeroizing::new([Fr::zero(); 3]);
+    }
+    let bytes = Zeroizing::new(pack(mask));
+    let fields = [&bytes[..]];
+    let mut source = stream(b"fail-stop/opening/v1", &fields);
+    Zeroizing::new(std::array::from_fn(|_| {
+        let mut wide = Zeroizing::new([0; 64]);
+        source.read(&mut *wide);
+        Fr::from_bytes_wide(&wide)
+    }))
+}

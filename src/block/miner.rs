@@ -162,28 +162,6 @@ impl Slave {
     }
 }
 
-#[test]
-fn rejects_wrong_reward_count_total_or_remainder_order() -> Result<()> {
-    let height = crate::protocol::HISTORY_LIMIT + 1;
-    let strand = Strand::new(0)?;
-    let mut slave = Slave::rewards(
-        height,
-        strand,
-        crate::wallet::Wallet::new().address(),
-        6000,
-        11,
-        DecimalScale::at_height(height),
-        &mut rand_core::OsRng,
-    )?;
-    slave.check_coinbase(strand, 6000, 11, 0)?;
-    assert!(slave.check_coinbase(strand, 6000, 10, 0).is_err());
-    assert!(slave.check_coinbase(strand, 6001, 11, 0).is_err());
-    // The total is still 6000 but the extra atom belongs in an earlier slot.
-    slave.coinbase.as_mut().unwrap().outputs.swap(0, 10);
-    assert!(slave.check_coinbase(strand, 6000, 11, 0).is_err());
-    Ok(())
-}
-
 #[cfg(feature = "paid-checkpoints")]
 impl Coinbase {
     fn prover_output(
@@ -251,51 +229,5 @@ impl Slave {
     }
 }
 
-#[cfg(all(test, feature = "paid-checkpoints"))]
-#[test]
-fn paid_prover_output_cannot_be_redirected_to_the_miner() -> Result<()> {
-    use crate::zerosync::{Checkpoint, MIN_CHECKPOINT_MASTERS, fixture};
-    let block = fixture::first()?;
-    let mut ticket = block.master().paid_ticket().clone();
-    let proof = Checkpoint::verify(fixture::NEXT)?;
-    ticket.checkpoint = proof.id();
-    // Isolate coinbase construction from proof validation. The synthetic
-    // large ticket exercises the first post-cut payment in one output.
-    let cut = crate::protocol::HISTORY_LIMIT;
-    for (height, covered) in [
-        (1, MIN_CHECKPOINT_MASTERS),
-        (cut + 1, cut * crate::protocol::STRANDS as u64),
-    ] {
-        ticket.covered = covered;
-        let scale = DecimalScale::at_height(height);
-        let mut slave = Slave::rewards(
-            height,
-            proof.paying_strand(),
-            crate::wallet::Wallet::new().address(),
-            subsidy(height),
-            MIN_BLOCK_OUTPUTS,
-            scale,
-            &mut rand_core::OsRng,
-        )?;
-        let bonus = ticket.covered;
-        slave.pay_prover(&ticket, &proof, scale, bonus)?;
-        slave.check_coinbase(
-            proof.paying_strand(),
-            subsidy(height),
-            MIN_BLOCK_OUTPUTS,
-            bonus,
-        )?;
-        slave.check_prover(&ticket, &proof, scale, bonus)?;
-        assert!(
-            slave
-                .check_prover(&ticket, &proof, scale, bonus + 1)
-                .is_err()
-        );
-        slave.coinbase.as_mut().unwrap().outputs.swap(0, 16);
-        assert_eq!(
-            slave.check_prover(&ticket, &proof, scale, bonus),
-            Err(Error("incorrect prover payment"))
-        );
-    }
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/block/miner.rs");

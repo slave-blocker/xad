@@ -156,33 +156,5 @@ impl MasterPool {
     }
 }
 
-#[cfg(all(test, feature = "paid-checkpoints"))]
-#[test]
-fn paid_pool_rejects_small_claims_even_when_the_balance_matches() -> Result<()> {
-    let mut pool = MasterPool::rollover(1, 0, 0, 0, std::iter::empty())?;
-    for amount in 1..crate::zerosync::MIN_CHECKPOINT_MASTERS {
-        assert!(pool.issue_checkpoint(amount).is_err());
-        assert_eq!(pool.created(), INITIAL_SUBSIDY);
-        let mut encoded = pool.clone();
-        encoded.created += amount;
-        encoded.prover = amount;
-        assert!(MasterPool::from_bytes(&encoded.bytes()).is_err());
-    }
-    pool.issue_checkpoint(20)?;
-    assert_eq!(MasterPool::from_bytes(&pool.bytes())?.prover_reward(), 20);
-    Ok(())
-}
-
-#[test]
-fn pool_rejects_noncanonical_deduction_counts() -> Result<()> {
-    let pool = MasterPool::rollover(1, 0, 0, 0, std::iter::empty())?;
-    for bits in [3, 4, 1 << 20, 1 << 30] {
-        let mut bytes = pool.bytes();
-        bytes[8..12].copy_from_slice(&((1u32 << 31) | bits).to_le_bytes());
-        assert_eq!(
-            MasterPool::from_bytes(&bytes).err(),
-            Some(Error("invalid expiry pool layout"))
-        );
-    }
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/pool/mod.rs");

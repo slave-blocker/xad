@@ -108,15 +108,15 @@ strand progress. It does not provide a trustless proof of discarded history.
 
 ## Local checks
 
-The [node tests](maturity/tests.rs) use a simulated ticket digest with
-real signed masters and transactions. They cover confirmation thresholds,
+The [local tests](../../README.md#local-tests-and-research) use a simulated
+ticket digest with real signed masters and transactions. They cover confirmation thresholds,
 stale tickets, overlapping paths, side forks, partial and complete
 histories, pruning and local snapshot restoration. A sparse rollover test
 checks the final payment and reward at nine and 59 side confirmations
 respectively, and rejects tickets one confirmation short. Another spends
 the first split reward in the second local master with 59 side
-confirmations. The [wallet checks](../wallet/scan.rs) exercise the release
-of several split rewards at once. The [renewal tests](../transaction/renewal.rs)
+confirmations. The tests for the [wallet scanner](../wallet/scan.rs) cover
+the release of several split rewards at once. The renewal tests
 start at a sparse synthetic boundary, prune renewed receipts and check a
 second independent renewal after recovery.
 

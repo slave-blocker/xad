@@ -28,29 +28,5 @@ impl Console {
     }
 }
 
-#[test]
-fn private_renewal_is_the_only_wallet_command() -> Result<()> {
-    let mut console = Console::new()?;
-    assert!(HELP.contains("  renew NAME"));
-    assert_eq!(
-        console.command(&["renew"]),
-        Err(Error(
-            "expected renew NAME STRAND HEIGHT INDEX [TO] [fee FEE]"
-        ))
-    );
-    for command in ["renew-public", "renew-ferry", "renew-share", "ferry"] {
-        assert!(!HELP.contains(command));
-        assert!(
-            console
-                .command(&[command, "missing", "0", "1", "0"])
-                .is_err()
-        );
-    }
-    assert!(
-        console
-            .command(&["renew", "missing", "8", "1", "0"])
-            .is_err()
-    );
-    assert!(console.engine.is_none());
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/app/renewals.rs");

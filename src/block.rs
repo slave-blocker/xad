@@ -274,54 +274,6 @@ impl Decode for Summary {
     }
 }
 
-#[test]
-fn earlier_signed_summaries_keep_their_bytes() -> Result<()> {
-    // Both the bootstrap and single-output coinbases used the zero count.
-    for (payments, inputs) in [(0u16, 0), (1, 1), (1, 2), (2, 3)] {
-        let mut original = [9u8; 32].bytes();
-        payments.encode(&mut original);
-        put_list(
-            &vec![[1u8; crate::crypto::curve::WIDTH]; inputs],
-            &mut original,
-        );
-        let mut summary = Summary::from_bytes(&original)?;
-        assert_eq!(summary.bytes(), original);
-        assert_eq!(summary.extra_rewards, 0);
-        assert_eq!(summary.solos, 0);
-        if payments != 0 {
-            summary.signed_payments()?;
-            summary.extra_rewards = 1;
-            assert!(summary.signed_payments().is_err());
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn public_renewal_counts_are_bounded_by_signed_payments_and_images() -> Result<()> {
-    for (payments, inputs, solos, valid) in [
-        (1, 1, 1, true),
-        (1, 1, 2, false),
-        (1, 2, 1, false),
-        (1, 3, 0, false),
-        (2, 2, 2, true),
-        (2, 3, 1, true),
-        (2, 3, 2, false),
-    ] {
-        let mut bytes = [9u8; 32].bytes();
-        bytes.extend([payments, solos]);
-        put_list(
-            &vec![[1u8; crate::crypto::curve::WIDTH]; inputs],
-            &mut bytes,
-        );
-        let parsed = Summary::from_bytes(&bytes)?;
-        assert_eq!(parsed.bytes(), bytes);
-        assert_eq!(parsed.solos, solos);
-        assert_eq!(parsed.signed_payments().is_ok(), valid);
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 struct Master {
     strand: Strand,
@@ -950,3 +902,6 @@ impl Block {
         Ok(effects)
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/block.rs");

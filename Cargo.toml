@@ -7,18 +7,10 @@ publish = false
 
 [features]
 default = ["paid-checkpoints"]
-experimental-fail-stop = []
+experimental-master-pools = ["paid-checkpoints"]
 paid-checkpoints = ["zerosync"]
 zerosync = ["dep:anyhow", "dep:bincode", "dep:risc0-zkvm"]
 zerosync-prover = ["zerosync", "dep:risc0-binfmt", "dep:risc0-zkos-v1compat", "risc0-zkvm/client"]
-
-[[example]]
-name = "fail_stop"
-required-features = ["experimental-fail-stop"]
-
-[[example]]
-name = "zerosync"
-required-features = ["zerosync"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
@@ -44,7 +36,3 @@ overflow-checks = true
 [[example]]
 name = "paid_checkpoint"
 required-features = ["zerosync-prover", "paid-checkpoints"]
-
-[[example]]
-name = "paid_demo"
-required-features = ["paid-checkpoints"]

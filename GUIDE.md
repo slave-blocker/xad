@@ -31,7 +31,7 @@ master accounting. The fee and ring remain public.
 
 ### Where the savings come from
 
-v15 uses a shared proof header and separate [public tables](research/tx-sizes/README.md)
+v15 uses a shared proof header and separate [public tables](src/transaction/fail_stop/funding/parameters.rs)
 for one and two outputs. The tables add 97,248 bytes once per build.
 Every ordinary output proves the same range from one atom to the strand
 capacity. A wallet can still narrow that range using public history.
@@ -58,7 +58,8 @@ input adds a 926-byte CLSAG and a 64-byte proof of serial possession.
 Full payment    = 16,740 + 2 × (926 + 64) = 18,720 bytes
 ```
 
-After [setup](#build-and-run), run the tests from the project root.
+After [setup](#build-and-run), restore the [local tests](README.md#local-tests-and-research)
+and run them from the project root.
 The second test mines 60 RandomX masters and checks all four payments
 through relay, block acceptance and synchronization between two nodes.
 
@@ -68,7 +69,7 @@ cargo test --release --locked --offline --jobs 1 --lib transaction::tests::priva
 cargo test --release --locked --offline --jobs 1 --lib wallet_to_block -- --ignored --nocapture
 ```
 
-[Wire format](src/transaction/WORK.md#version-15-wire-format) · [Encoder and decoder](src/transaction/wire.rs) · [Size and privacy tests](src/transaction/tests/privacy.rs) · [Wallet-to-block test](src/node/payment_tests.rs)
+[Wire format](src/transaction/WORK.md#version-15-wire-format) · [Encoder and decoder](src/transaction/wire.rs)
 
 </details>
 
@@ -562,8 +563,7 @@ replace Bob's wallet name.
 
 `funding miner` advertises verification. `funding off` clears the optional
 cache and disables relay. Participating peers can see the opt-in. The
-[detached proof](src/transaction/fail_stop/funding/benchmark.rs) stays
-outside block storage, transaction fees and consensus.
+detached proof stays outside block storage, transaction fees and consensus.
 
 </details>
 

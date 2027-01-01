@@ -5,9 +5,9 @@ A serial answers **can this source pay twice?** The amount equations answer
 survives this master?** All three checks matter. A graph of possible
 sources cannot establish the amount of a private receipt by itself.
 
-The [earlier report](../../research/serial-conservation/XAD-Serial-Conservation.pdf)
-and [Lean package](../../research/serial-conservation/README.md) cover
-the original serial accounting model. The [reservation model](../../research/renewal-inference/Reservation.lean)
+The [local research archive](../../README.md#local-tests-and-research) contains
+the report and proofs for the original serial accounting model.
+The Lean model in `research/renewal-inference/Reservation.lean`
 separates the public backing in v15 from the exact hidden transfers.
 These models assume checked equations and records. They do not certify
 the Rust implementation or every cryptographic assumption.
@@ -31,7 +31,7 @@ availability are separate questions.
 The [payment verifier](../transaction.rs) checks the [range proof](../crypto/range.rs)
 and the [monetary proof](../transaction/fail_stop/funding/compact.rs)
 separately. The earlier theorem uses a fixed, nondegenerate
-[monetary encoding](../../research/serial-conservation/Xad/Encoding.lean).
+amount encoding in `research/serial-conservation/Xad/Encoding.lean`.
 The reservation argument below assumes valid funding relations.
 
 There is a separate, unconditional integer identity **for the public
@@ -244,7 +244,8 @@ detection under arbitrary verifier or stored-history failure.
 
 ## Reproduce the checks
 
-Use the repository's Rust toolchain and cached dependencies.
+Restore the [local tests](../../README.md#local-tests-and-research). Use the
+repository's Rust toolchain and cached dependencies.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
@@ -254,9 +255,9 @@ cargo test --release --locked --offline --lib -- transaction::tests::privacy tra
 cargo test --release --locked --offline --lib wallet_to_block -- --ignored --test-threads=1
 ```
 
-The [signed master test](../block/packing/tests.rs) changes both sides
+The signed master test changes both sides
 of a carry by one atom and checks that the original parent still accepts
-a correct successor. The [accounting tests](pools/tests.rs) inject local
-corruption and use a test work verifier. The [wallet test](../node/payment_tests.rs) runs
+a correct successor. The accounting tests inject local
+corruption and use a test work verifier. The wallet test runs
 RandomX, sends the four plain payment shapes, synchronizes two nodes
 and compares balances and spent markers after pruning one node.

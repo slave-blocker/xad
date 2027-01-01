@@ -81,17 +81,6 @@ pub(super) struct PackedRange {
 }
 
 impl PackedRange {
-    pub fn prove(
-        setup: &RangeSetup,
-        domain: Domain,
-        value: u64,
-        masks: Pair,
-        rng: &mut impl CryptoRngCore,
-    ) -> Self {
-        let r = Zeroizing::new([scalar(rng), scalar(rng)]);
-        Self::with_masks(setup, domain, value, *r, masks, rng)
-    }
-
     // The complement polynomial carries the same value in the smaller
     // source group. Its mask has the opposite sign after subtraction.
     pub(super) fn prove_left(
@@ -135,15 +124,6 @@ impl PackedRange {
             left: Side::prove(&setup.left.suffix(large), &f, r, masks, &w),
             right: Side::prove(&setup.right.suffix(small), &g, masks, r, &t),
         }
-    }
-
-    // The top two coefficients double as the authoritative amount.
-    pub fn amount(&self) -> [G2; 2] {
-        let (_, small) = self.domain.degrees();
-        [
-            self.right.masked[small] - G2::generator(),
-            self.right.masked[small - 1] + G2::generator() * Fr::from(self.domain.offset()),
-        ]
     }
 }
 
@@ -282,3 +262,6 @@ impl PackedRange {
         Ok(())
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../../../tests/unit/transaction/fail_stop/range.rs");

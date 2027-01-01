@@ -15,17 +15,6 @@ pub(crate) use consensus::{ReceiptRef, read_attachment, write_attachment};
 pub use protocol::paid::MIN_CHECKPOINT_MASTERS;
 #[cfg(feature = "zerosync-prover")]
 mod prover;
-#[cfg(test)]
-mod tests;
-#[cfg(all(test, feature = "paid-checkpoints"))]
-pub(crate) mod fixture {
-    use crate as xad;
-    include!("../tests/paid/fixture.rs");
-
-    pub fn first() -> Result<Block> {
-        Block::decode(&mut Reader::new(BATCH))
-    }
-}
 #[cfg(feature = "zerosync-prover")]
 pub use prover::{ProvingReport, ProvingRequest};
 
@@ -374,3 +363,6 @@ impl Node {
         self.checkpoint = Some(proof);
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/zerosync.rs");

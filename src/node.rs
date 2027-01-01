@@ -6,8 +6,6 @@ pub(crate) mod choice;
 mod funding;
 mod history;
 pub(crate) mod maturity;
-#[cfg(all(test, feature = "paid-checkpoints"))]
-mod payment_tests;
 pub use funding::FundingMode;
 use funding::{Checked, FundingCache};
 pub(crate) mod templates;
@@ -558,3 +556,6 @@ impl Node {
         Ok(())
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/node.rs");

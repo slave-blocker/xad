@@ -119,7 +119,7 @@ receipt. A malformed delivery can burn funds. The public check by itself
 does not establish that the recipient can decrypt a matching opening.
 
 The [polynomial range check](range.rs) uses the factorization identities
-in the [original experiment](README.md). For limit T and offset O, the
+in the [factor encoding](factors.rs). For limit T and offset O, the
 sum of all weights is T − 2O. The selected factor encodes value v through
 its next coefficient v − O. The complementary factor's next coefficient
 is therefore T − O − v. Subtracting that coefficient from T − O and
@@ -229,13 +229,14 @@ ordinary spend and receipt, including when proof checking is off.
 
 ## Reproducing the checks
 
-Run the release tests with the repository's two-worker settings.
+Restore the [local tests](../../../README.md#local-tests-and-research), then
+run the release checks with two workers.
 
 ```sh
 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --release --locked --all-features
 ```
 
-The [network test](../../node/funding/tests.rs) keeps all slave bodies
+The network test keeps all slave bodies
 from genesis through the last tested master. It checks every payment
 and miner slave against its signed master and locates the original
 ordinary payment byte for byte. It checks a split and an invoice, then
@@ -246,9 +247,9 @@ Full slave history makes the original transaction available even when
 its sender never supplied a detached proof. Separate storage tests
 exercise local pruning and restoration.
 
-The [selector tests](funding/link.rs) vary the key, serial, value and old
+Tests for the [selector](funding/link.rs) vary the key, serial, value and old
 period independently and enumerate the projected equations in a small
-field. The [serial tests](funding/serial.rs) check encoding separation
+field. Tests for [serials](funding/serial.rs) check encoding separation
 and reject a possession proof copied to another message. The tests
 exercise the implementation. The general claim follows from the
 equations above.

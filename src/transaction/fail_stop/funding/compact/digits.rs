@@ -158,40 +158,6 @@ fn targets(abc: &Alphabet, d: usize) -> impl Iterator<Item = (usize, usize, Fr)>
 }
 
 impl KeyRow {
-    #[cfg(test)]
-    fn generate(out: &mut Vec<u8>, abc: &Alphabet, h: &[Fr], w: Fr, rng: &mut impl CryptoRngCore) {
-        let (g, q) = (G1::generator(), G2::generator());
-        let (k, r) = (abc.n.div_ceil(2), abc.n / 2);
-        let (l, m, a, u, d) = (
-            nonzero(rng),
-            nonzero(rng),
-            nonzero(rng),
-            nonzero(rng),
-            nonzero(rng),
-        );
-        let v = (l * u - Fr::one()) * m.invert().unwrap();
-        let t = Zeroizing::new(powers(a, abc.n));
-        for (i, &p) in t[..=k].iter().enumerate() {
-            (g * (l * p)).encode(out);
-            if i <= r {
-                (q * (m * p)).encode(out);
-            }
-        }
-        for degree in 1..=abc.n {
-            for (p, j, c) in targets(abc, degree) {
-                (q * (l * m * t[j] * c * h[p].invert().unwrap())).encode(out);
-            }
-        }
-        let [b0, b1] = basis();
-        let inv = w.invert().unwrap();
-        (q * u).encode(out);
-        (g * v).encode(out);
-        (q * d).encode(out);
-        (b0 * (d * inv)).encode(out);
-        let offset = a * (Fr::from(k as u64) * l * u + Fr::from(r as u64) * m * v);
-        (b1 * (d * inv) + g * (offset * inv)).encode(out);
-    }
-
     fn import(input: &mut Reader<'_>, abc: &Alphabet, h: &[G1], w: G2) -> Result<Self> {
         let (g, q) = (G1::generator(), G2::generator());
         let (k, r) = (abc.n.div_ceil(2), abc.n / 2);
@@ -365,33 +331,6 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    #[cfg(test)]
-    fn setup(spec: &Schedule, rng: &mut impl CryptoRngCore) -> Vec<u8> {
-        let (g, q) = (G1::generator(), G2::generator());
-        let mut h = Zeroizing::new(vec![Fr::one()]);
-        let mut out = vec![];
-        for _ in 1..=spec.degree {
-            h.push(nonzero(rng));
-        }
-        let w = nonzero(rng);
-        for i in 1..=spec.degree {
-            if spec.includes(i) {
-                let (left, right, jump) = spec.relation(i);
-                let scale = if jump { w } else { Fr::one() };
-                (g * h[i]).encode(&mut out);
-                (q * (h[right] * scale * h[left].invert().unwrap())).encode(&mut out);
-            }
-        }
-        (q * w).encode(&mut out);
-        (q * (w * h[2].invert().unwrap())).encode(&mut out);
-        for _ in 0..spec.columns {
-            for i in 0..spec.rows {
-                KeyRow::generate(&mut out, (spec.alphabet)(i), &h, w, rng);
-            }
-        }
-        out
-    }
-
     fn read_setup(spec: &'static Schedule, raw: &[u8]) -> Result<Self> {
         require(raw.len() == spec.bytes.len(), "wrong digit setup length")?;
         let mut b = Reader::new(raw);
@@ -528,82 +467,5 @@ impl Keys {
     }
 }
 
-#[cfg(test)]
-fn check_alphabet(raw: &[u64], table: &Alphabet, symmetric: bool) {
-    let k = raw.len().div_ceil(2);
-    let minimum = raw[..k].iter().sum::<u64>();
-    let mut sums = BTreeSet::new();
-    for set in 0..1u32 << raw.len() {
-        if set.count_ones() as usize == k {
-            let sum: u64 = raw
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| set >> i & 1 != 0)
-                .map(|(_, v)| v)
-                .sum();
-            sums.insert(sum - minimum);
-        }
-    }
-    assert!(sums.into_iter().eq(0..table.sides.len() as u64));
-    for value in 0..table.sides.len() {
-        let (f, g) = table.factors(value as u16);
-        assert_eq!((f.len(), g.len()), (k + 1, raw.len() - k + 1));
-        let mut product = vec![Fr::zero(); raw.len() + 1];
-        for (i, a) in f.iter().enumerate() {
-            for (j, b) in g.iter().enumerate() {
-                product[i + j] += a * b;
-            }
-        }
-        assert_eq!(product, table.full);
-        if symmetric {
-            assert!(product.iter().skip(1).step_by(2).all(|x| *x == Fr::zero()));
-        }
-    }
-}
-
-#[test]
-fn digit_tables_require_the_exact_format_and_consistent_points() -> Result<()> {
-    for columns in 1..=2 {
-        let spec = schedule(columns)?;
-        let raw = spec.bytes;
-        assert!(Keys::read_setup(spec, &raw[..raw.len() - 1]).is_err());
-        let mut wrong = raw.to_vec();
-        wrong.push(0);
-        assert!(Keys::read_setup(spec, &wrong).is_err());
-        // Validly encoded points, with the wrong relation to the other entries.
-        for start in [0, raw.len() - 48] {
-            let mut changed = raw.to_vec();
-            let point = G1::from_bytes(&raw[start..start + 48])?;
-            changed[start..start + 48].copy_from_slice(&(point + G1::generator()).bytes());
-            assert!(Keys::read_setup(spec, &changed).is_err());
-        }
-    }
-    assert!(schedule(0).is_err());
-    assert!(schedule(3).is_err());
-    Ok(())
-}
-
-#[cfg(test)]
-fn write_candidate(name: &str, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(name);
-    std::fs::File::create_new(file)
-        .and_then(|mut file| file.write_all(data))
-        .map_err(|_| Error("cannot create new candidate parameters"))
-}
-
-#[test]
-#[ignore = "generate local candidate public parameters for review"]
-fn generate_radix_parameters() -> Result<()> {
-    let candidates = [(1, "single-candidate.bin"), (2, "split-candidate.bin")];
-    for (columns, file) in candidates {
-        let spec = schedule(columns)?;
-        let raw = Keys::setup(spec, &mut rand_core::OsRng);
-        assert_eq!(raw.len(), spec.bytes.len());
-        Keys::read_setup(spec, &raw)?;
-        write_candidate(file, &raw)?;
-    }
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../../../../tests/unit/transaction/fail_stop/funding/compact/digits.rs");

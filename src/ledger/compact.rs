@@ -571,30 +571,5 @@ impl Ledger {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn check_pruned_solo(
-    block: &Block,
-    view: &Ledger,
-    verifier: &mut impl crate::ticket::VerifyWork,
-) -> Result<()> {
-    let mut compact = Compact::project(block, block.bytes().len());
-    let restored = Compact::from_bytes(&compact.bytes())?;
-    restored.check_recovered(block)?;
-    compact.outputs.pop();
-    assert!(Compact::from_bytes(&compact.bytes()).is_err());
-    restored.restore_effects(view)?;
-    let stored = Stored::Compact(Arc::new(restored));
-    assert!(
-        stored
-            .references()
-            .eq(block.transactions().flat_map(Transaction::references))
-    );
-    let mut replay = view.clone();
-    replay.append_stored(stored, verifier, block.timestamp())?;
-    assert!(
-        block
-            .transactions()
-            .all(|tx| replay.validate_transaction(tx).is_err())
-    );
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/ledger/compact.rs");

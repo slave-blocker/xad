@@ -142,18 +142,6 @@ impl Default for Immature {
 }
 
 impl Immature {
-    #[cfg(test)]
-    pub(super) fn advance(
-        self,
-        height: u64,
-        credit: u64,
-        moved: u64,
-        fees: u64,
-        ages: SpendAges,
-    ) -> Result<Self> {
-        self.advance_paid(height, credit, moved, fees, ages, 0)
-    }
-
     pub(super) fn advance_paid(
         mut self,
         height: u64,
@@ -613,31 +601,6 @@ impl PoolLedger {
         self.previous.encode(out);
     }
 
-    // Keep sparse test histories on the same boundary format as real cuts.
-    #[cfg(test)]
-    pub(super) fn test_snapshot(
-        height: u64,
-        remaining: u64,
-        expired: u64,
-        reduced: u64,
-        prover: u64,
-    ) -> Result<Self> {
-        let state = Self {
-            tip: height,
-            previous: remaining,
-            supply: Supply {
-                expired,
-                reduced,
-                ..Supply::default()
-            },
-            opening_prover: prover,
-            ..Self::default()
-        };
-        let mut bytes = Vec::new();
-        state.encode(&mut bytes);
-        Self::read(height, &mut Reader::new(&bytes))
-    }
-
     pub(super) fn read(height: u64, input: &mut Reader<'_>) -> Result<Self> {
         require(
             (RETAIN..=MAX_HEIGHT).contains(&height) && height.is_multiple_of(RETAIN),
@@ -674,96 +637,5 @@ impl PoolLedger {
     }
 }
 
-#[cfg(all(test, feature = "paid-checkpoints"))]
-#[test]
-fn paid_public_issuance_survives_two_cuts_and_rejects_excess_credit() -> Result<()> {
-    use crate::protocol::MAX_PROVER_REWARD;
-    let mut pools = PoolLedger::default();
-    let ages = SpendAges::default();
-    let max = MAX_PROVER_REWARD;
-    for invalid in [1, 19, max + 1] {
-        assert!(
-            pools
-                .apply_issuance(1, INITIAL_SUBSIDY + invalid, 0, [], ages, invalid)
-                .is_err()
-        );
-    }
-    assert!(
-        pools
-            .apply_issuance(1, INITIAL_SUBSIDY + 1, 0, [], ages, 0)
-            .is_err()
-    );
-    assert!(
-        pools
-            .apply_issuance(1, INITIAL_SUBSIDY, 0, [], ages, 20)
-            .is_err()
-    );
-    assert_eq!(pools.supply(), Supply::default());
-    // With no earlier prover issuance, the first advancing proof can
-    // cover the full initial schedule on every strand at once.
-    let first = crate::protocol::HISTORY_LIMIT * crate::protocol::STRANDS as u64;
-    assert_eq!(first, 5_529_600);
-    let mut carry = 0;
-    for h in 1..=3 * RETAIN {
-        let payment = if h == 2 * RETAIN + 1 { first } else { 0 };
-        let incoming = (carry != 0).then_some((h - 1, carry));
-        carry += subsidy(h) + payment;
-        pools.apply_issuance(h, carry, 0, incoming, ages, payment)?;
-        let expected = if h > 2 * RETAIN { first } else { 0 };
-        assert_eq!(pools.supply().prover_issued, expected);
-        if h.is_multiple_of(RETAIN) {
-            assert_eq!(pools.supply().issued, carry);
-            assert_eq!(pools.supply().remaining, carry);
-            let mut bytes = Vec::new();
-            pools.encode(&mut bytes);
-            pools = PoolLedger::read(h, &mut Reader::new(&bytes))?;
-            assert_eq!(pools.supply().prover_issued, expected);
-            carry = 0;
-        }
-    }
-    assert_eq!(pools.supply().expired, RETAIN * INITIAL_SUBSIDY);
-    Ok(())
-}
-
-#[cfg(all(test, feature = "paid-checkpoints"))]
-#[test]
-fn paid_claims_leave_the_full_mining_schedule_available() -> Result<()> {
-    use crate::protocol::{HISTORY_LIMIT, MAX_PROVER_REWARD};
-    let mut pools = PoolLedger::default();
-    let ages = SpendAges::default();
-    let mut carry = 0;
-    let mut h = 1;
-    // Numerical stress case, independent of receipt arrival or mining rates.
-    while pools.prover_room() > 0 {
-        let amount = pools.prover_room().min(MAX_PROVER_REWARD);
-        let incoming = (carry != 0).then_some((h - 1, carry));
-        carry += INITIAL_SUBSIDY + amount;
-        pools.apply_issuance(h, carry, 0, incoming, ages, amount)?;
-        h += 1;
-    }
-    assert_eq!(
-        pools.supply().prover_issued,
-        crate::amount::INITIAL_PROVER_ROOM
-    );
-    let incoming = [(h - 1, carry)];
-    assert!(
-        pools
-            .apply_issuance(h, carry + INITIAL_SUBSIDY + 20, 0, incoming, ages, 20)
-            .is_err()
-    );
-    assert_eq!(pools.prover_room(), 0);
-    for height in h..=HISTORY_LIMIT {
-        if height == RETAIN + 1 {
-            carry = 0;
-        }
-        let incoming = (carry != 0).then_some((height - 1, carry));
-        carry += INITIAL_SUBSIDY;
-        pools.apply_issuance(height, carry, 0, incoming, ages, 0)?;
-    }
-    assert!(pools.prover_room() >= MAX_PROVER_REWARD);
-    assert_eq!(pools.supply().prover_issued, 0);
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/ledger/pools.rs");

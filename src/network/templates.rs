@@ -152,34 +152,5 @@ impl Network {
     }
 }
 
-#[cfg(all(test, feature = "zerosync"))]
-#[test]
-fn paid_relay_credit_breaks_mempool_ties_until_idle() {
-    use crate::relay::Reputation;
-    let mut net = Network::default();
-    let score = Reputation {
-        observations: 1,
-        basis_points: 9000,
-    };
-    let established = Reputation {
-        observations: 50,
-        ..score
-    };
-    let closer = Reputation {
-        basis_points: 9001,
-        ..score
-    };
-    net.record_delivery(1, 2, [1; 40]);
-    net.clock += 1000;
-    net.record_delivery(1, 2, [2; 40]);
-    net.record_delivery(1, 2, [2; 40]);
-    assert_eq!(net.checkpoint_service(1, 2), (2, 1000));
-    assert!(net.template_rank(1, 2, score) < net.template_rank(1, 3, established));
-    assert!(net.template_rank(1, 3, closer) < net.template_rank(1, 2, score));
-    net.clock += 3_600_000;
-    net.record_delivery(1, 2, [1; 40]);
-    assert_eq!(net.checkpoint_service(1, 2), (0, 0));
-    assert!(net.template_rank(1, 3, established) < net.template_rank(1, 2, score));
-    net.record_delivery(1, 2, [3; 40]);
-    assert_eq!(net.checkpoint_service(1, 2), (1, 0));
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/network/templates.rs");

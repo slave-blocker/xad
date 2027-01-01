@@ -144,26 +144,5 @@ impl Block {
     }
 }
 
-#[test]
-fn paid_summary_authenticates_the_slot_and_rejects_noncanonical_layouts() -> Result<()> {
-    let first = crate::zerosync::fixture::first()?;
-    let mut signed = first.master().clone();
-    let id = signed.raw_id();
-    signed.master.slaves[0].hash[0] ^= 1;
-    assert_ne!(id, signed.raw_id());
-    assert!(signed.check_slave(0, first.slave(0).unwrap()).is_err());
-    let master = &first.master().master;
-    let mut duplicate = master.clone();
-    duplicate.slaves.insert(0, master.slaves[0].clone());
-    assert!(duplicate.check_layout().is_err());
-    let mut misplaced = master.clone();
-    misplaced.slaves.swap(0, 1);
-    assert!(misplaced.check_layout().is_err());
-    let mut allocated = master.clone();
-    allocated.slaves[0].extra_rewards = 1;
-    assert!(allocated.check_layout().is_err());
-    let mut empty = master.clone();
-    empty.ticket.checkpoint = [0; 32];
-    assert!(empty.check_layout().is_err());
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/block/checkpoint.rs");

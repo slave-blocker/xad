@@ -72,10 +72,6 @@ if [[ ${1:-} == fetch ]]; then
     fetch
     exit 0
 fi
-if [[ ! -x "$zk/rust/bin/cargo" ]]; then
-    echo "Run ./zerosync/run.sh fetch to install the local toolchain." >&2
-    exit 1
-fi
 export RUSTDOC="$zk/rust/bin/rustdoc_tool_binary"
 release=(--offline --locked --release)
 command=${1:-demo}
@@ -84,6 +80,20 @@ case "$command" in
     paid-shell|paid-demo|paid-test|paid-guest) command=${command#paid-} ;;
     resume) [[ ${2:-} == proof.* ]] && command=v2-resume ;;
 esac
+
+# The recorded blocks, receipts and their test programs live in the local archive.
+case "$command" in
+    demo|v2-demo|timings|v2-timings|test|v2-test|v2-prove-demo|v2-resume)
+        if [[ ! -d tests/unit || ! -f examples/zerosync.rs ]]; then
+            echo "Restore the local XAD tests and demos first. See README.md." >&2
+            exit 1
+        fi
+        ;;
+esac
+if [[ ! -x "$zk/rust/bin/cargo" ]]; then
+    echo "Run ./zerosync/run.sh fetch to install the local toolchain." >&2
+    exit 1
+fi
 
 # Keep guest, verifier and fixtures on the same network.
 guest_bin=paid_guest

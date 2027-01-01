@@ -74,10 +74,10 @@ a contradiction in its accepted accounts halts and alerts its peers.
 The [conservation argument](src/ledger/CONSERVATION.md) explains the
 checks and their assumptions.
 
-The [illustrated report](research/serial-conservation/XAD-Serial-Conservation.pdf)
-and [reproducible Lean proofs](research/serial-conservation/README.md)
-show why outstanding credits stay within public backing when the monetary
-equations hold. They also show what public totals alone can establish.
+The [local research archive](#local-tests-and-research) includes the
+illustrated report and Lean proofs in `research/serial-conservation/`.
+They explain the assumptions required to keep outstanding credits within
+public backing.
 
 ## Transaction sizes
 
@@ -94,7 +94,7 @@ size.
 | 2 → 2 | 18,720 | 2 atoms |
 
 A two-input, two-output payment saves 1,383 bytes compared with v14.
-The [new proof tables](research/tx-sizes/README.md) add 97,248 bytes
+The [new proof tables](src/transaction/fail_stop/funding/parameters.rs) add 97,248 bytes
 once per build. Their setup and privacy properties need independent
 review. [See the byte breakdown](GUIDE.md#where-the-savings-come-from).
 
@@ -132,7 +132,8 @@ Only the subsidy and any checkpoint award create new money. The payment
 proof separately checks that Bob’s 9,998 and the miner’s fee of 2 use
 exactly 10,000. Nobody receives the 6,499 difference as an extra output.
 The exact split and renewal amount are omitted. Other information may
-still give them away. [Change Bob’s amount in the example](research/renewal-inference/amounts.html#miner).
+still give them away. To try other amounts, open the local example in
+`research/renewal-inference/amounts.html`.
 
 ### Sender work and fees
 
@@ -174,16 +175,44 @@ settled checkpoint history is honest for the discarded portion. A receipt
 cannot recheck discarded tickets or payments.
 [Read the ZeroSync trust assumptions](GUIDE.md#what-happens-at-a-cut).
 
+## Local tests and research
+
+The node and wallet build from Git alone with the dependencies listed
+above. Tests, recorded blocks, Lean proofs and research stay in a separate
+local archive. Without those files, `cargo test` can succeed with zero tests.
+
+To run the checks, copy the contents of the matching backup's `local/`
+directory into the project root. If you have already built XAD, run
+`touch build.rs` once so Cargo detects the restored files.
+The backup supplies `tests/`, the two ZeroSync demos in `examples/` and `research/`.
+Unit tests mirror the source tree. For example, the wallet checks for
+`src/wallet/mod.rs` live in `tests/unit/wallet/mod.rs`.
+
+### Zero-knowledge master pools
+
+The [one-Send implementation](src/transaction/master/README.md) lives in
+the same Rust crate as the wallet. It tests how a miner can update two
+hidden balances without asking the sender for a second signature. The
+node still uses v15 public reservations.
+
+With the local tests restored, run the master accounting checks only.
+
+```sh
+cargo test --release --locked --offline --features experimental-master-pools \
+  --lib transaction::master:: -- --test-threads=1
+```
+
 ## Verify the payment sizes
 
-Run the [payment tests](src/transaction/tests/privacy.rs).
+With the [local files](#local-tests-and-research) installed, run the payment tests.
 They check all four lengths, reject malformed encodings and exercise
 different amounts and rings. The v15 suite also verifies the payments
 in a fresh process.
 
 ```sh
 cargo test --release --locked --offline --lib transaction::tests::privacy
-cargo test --release --locked --offline --lib -- --test-threads=1 solo_renewal private_renewal private_reservations
+cargo test --release --locked --offline --lib -- --test-threads=1 \
+  solo_renewal private_renewal private_reservations
 ```
 
 For a complete payment from wallet creation through mining and sync between

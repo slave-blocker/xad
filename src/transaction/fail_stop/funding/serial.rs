@@ -120,25 +120,5 @@ impl Decode for Possession {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand_core::OsRng;
-
-    #[test]
-    fn marker_is_canonical_separate_and_cannot_be_copied_with_its_proof() {
-        assert!(Serial::new(Fr::zero()).is_err());
-        assert!(Serial::from_bytes(&G1::identity().bytes()).is_err());
-        let secret = nonzero(&mut OsRng);
-        let marker = Serial::new(secret).unwrap();
-        assert_eq!(marker.0 * secret, G1::generator());
-        assert!(Point::decompress(marker.marker()).is_err());
-        assert_eq!(
-            Serial::from_bytes(&marker.bytes()).unwrap().marker(),
-            marker.marker()
-        );
-        let proof = Possession::prove(&[1; 32], marker, secret, &mut OsRng).unwrap();
-        proof.verify(&[1; 32], marker).unwrap();
-        assert!(proof.verify(&[2; 32], marker).is_err());
-    }
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../../../tests/unit/transaction/fail_stop/funding/serial.rs");

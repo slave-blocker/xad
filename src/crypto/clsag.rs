@@ -225,32 +225,5 @@ impl Statement<'_> {
     }
 }
 
-#[test]
-fn payment_encoding_preserves_all_signature_scalars() -> Result<()> {
-    let mut rng = rand_core::OsRng;
-    for initial in [Scalar::ZERO, -Scalar::ONE, random(&mut rng)] {
-        let signature = Signature {
-            auxiliary: G,
-            initial,
-            responses: std::array::from_fn(|i| match i % 3 {
-                0 => Scalar::ZERO,
-                1 => -Scalar::ONE,
-                _ => random(&mut rng),
-            }),
-        };
-        let mut bytes = Vec::new();
-        signature.write_payment(&mut bytes);
-        assert_eq!(bytes.len(), 926);
-        assert_eq!(bytes.len(), Signature::PAYMENT_BYTES);
-        let mut reader = Reader::new(&bytes);
-        let decoded = Signature::read_payment(&mut reader)?;
-        assert_eq!(reader.remaining(), 0);
-        assert_eq!(signature.bytes(), decoded.bytes());
-        assert!(Signature::read_payment(&mut Reader::new(&bytes[..925])).is_err());
-        // All 411 bits set is outside the canonical scalar range.
-        bytes[WIDTH..2 * WIDTH - 1].fill(0xff);
-        bytes[Signature::PAYMENT_BYTES - HIGH_BYTES] |= 7;
-        assert!(Signature::read_payment(&mut Reader::new(&bytes)).is_err());
-    }
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/crypto/clsag.rs");

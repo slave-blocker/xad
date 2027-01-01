@@ -224,18 +224,5 @@ impl Solution {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_solution(tips: Tips) -> Solution {
-    test_solution_for(tips, selected([0; 32]))
-}
-
-#[cfg(test)]
-pub(crate) fn test_solution_for(tips: Tips, strand: Strand) -> Solution {
-    let mut candidate = Candidate::new(tips, &mut rand_core::OsRng);
-    candidate.ticket.nonce = strand.index() as u64;
-    Solution {
-        candidate,
-        strand,
-        merged: None,
-    }
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../tests/unit/ticket.rs");

@@ -2,9 +2,6 @@
 //! is a chain, so a master's ancestors on any strand form a prefix. A
 //! particular payment's descendants within that prefix form a suffix.
 //! Intersect the two once per strand, regardless of overlapping paths.
-#[cfg(test)]
-pub(crate) mod tests;
-
 use super::{History, Node};
 use crate::block::SignedMaster;
 use crate::protocol::{
@@ -238,3 +235,6 @@ impl History {
         }
     }
 }
+
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/node/maturity.rs");

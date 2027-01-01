@@ -97,39 +97,5 @@ impl Transaction {
     }
 }
 
-#[test]
-fn sender_work_hashes_the_exact_statement_with_a_zero_stamp() {
-    use crate::codec::Encode;
-
-    let mut tx = super::tests::closing_payment();
-    assert_eq!(tx.core.stamp.bits(), 0);
-    let wire = tx.bytes();
-    assert_eq!(wire.len(), 10_414);
-    let domain = b"sender/statement/v15";
-    let expected = hash(domain, &[&wire[..9_424]]);
-    tx.core.stamp = Stamp(1 << COUNTER_BITS);
-    assert_eq!(challenge(&tx.core, &tx.policy), expected);
-}
-
-#[test]
-fn sender_work_level_and_digest_boundaries() -> Result<()> {
-    assert_eq!(Stamp::from_bits(0)?.level(), WorkLevel::default());
-    assert!(Stamp::from_bits(1).is_err());
-    assert!(Stamp::from_bits((1 << COUNTER_BITS) - 1).is_err());
-    for level in 1..=MAX_LEVEL {
-        let expected = WorkLevel::new(level)?;
-        let stamp =
-            Stamp::from_bits((u32::from(level) << COUNTER_BITS) | ((1 << COUNTER_BITS) - 1))?;
-        assert_eq!(stamp.level(), expected);
-        let mut digest = [0xff; 32];
-        let limit = u32::MAX >> (BASE_BITS + u32::from(level));
-        digest[..4].copy_from_slice(&limit.to_be_bytes());
-        assert!(expected.accepts(digest));
-        digest[..4].copy_from_slice(&(limit + 1).to_be_bytes());
-        assert!(!expected.accepts(digest));
-    }
-    for level in MAX_LEVEL + 1..16 {
-        assert!(Stamp::from_bits(u32::from(level) << COUNTER_BITS).is_err());
-    }
-    Ok(())
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../tests/unit/transaction/work.rs");

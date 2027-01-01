@@ -87,7 +87,8 @@ The policy bounds queued transactions and leaves room for competing bids.
 It cannot guarantee inclusion or prevent repeated invalid submissions,
 verification load or sustained competition from funded senders.
 
-Run the [admission tests](admission/tests.rs) and console tests locally.
+Restore the [local tests](../../README.md#local-tests-and-research), then run
+the admission and console checks.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2

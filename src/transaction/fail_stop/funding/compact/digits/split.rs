@@ -45,20 +45,5 @@ fn plan(max: u64) -> Result<Places> {
     Ok(places)
 }
 
-#[test]
-fn split_weights_cover_the_full_credit_interval() -> Result<()> {
-    assert!(plan(CREDIT_MAX_OFFSET - 1).is_err());
-    let mut covered = 1;
-    for (slot, weight) in plan(CREDIT_MAX_OFFSET)? {
-        assert!((1..=covered).contains(&weight));
-        covered += weight * (alphabet(slot).sides.len() as u64 - 1);
-    }
-    assert_eq!(covered, CAPACITY);
-    Ok(())
-}
-
-#[test]
-fn split_factors_cover_exactly_the_public_digits() {
-    check_alphabet(&WIDE, alphabet(0), false);
-    check_alphabet(&LAST, alphabet(3), false);
-}
+#[cfg(all(test, xad_local_tests))]
+include!("../../../../../../tests/unit/transaction/fail_stop/funding/compact/digits/split.rs");
