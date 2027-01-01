@@ -86,7 +86,7 @@ impl Ledger {
 }
 
 fn member_digest(id: OutputId, member: Witness) -> Hash {
-    hash(b"boundary/member/v17", &[&id.bytes(), &member.bytes()])
+    hash(b"boundary/member/v18", &[&id.bytes(), &member.bytes()])
 }
 
 fn spend_digest(image: &Compressed) -> Hash {
@@ -118,6 +118,7 @@ pub(super) struct Boundary {
     pub history: History,
     pub pools: PoolLedger,
     raw_tip: Hash,
+    pub(super) money: Hash,
     // A sorted authenticated set allows both inclusion and absence checks.
     hashes: Vec<Hash>,
     pub witnesses: BTreeMap<OutputId, Witness>,
@@ -150,6 +151,7 @@ impl Boundary {
             height: ledger.height(),
             history: ledger.history.clone(),
             pools: ledger.pools.clone(),
+            money: ledger.latest_link(),
             raw_tip,
             hashes,
             witnesses: BTreeMap::new(),
@@ -165,6 +167,7 @@ impl Boundary {
         self.history.encode(out);
         self.pools.encode(out);
         self.raw_tip.encode(out);
+        self.money.encode(out);
         {
             crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
             crate::zerosync::write_attachment(self.settled.as_ref(), out);
@@ -176,7 +179,7 @@ impl Boundary {
         let mut header = Vec::new();
         self.header(&mut header);
         hash(
-            b"boundary/master-pools/v17",
+            b"boundary/master-pools/v18",
             &[&header, self.hashes.as_flattened()],
         )
     }
@@ -202,7 +205,7 @@ impl Boundary {
     }
 
     pub fn check_witness(&self, id: OutputId, record: Witness) -> Result<()> {
-        use crate::protocol::{FIRST_PAYMENT_INDEX, PROVER_INDEX};
+        use crate::protocol::{CONSERVATION_INDEX, FIRST_PAYMENT_INDEX};
         require(
             (first_retained(self.height)..=self.height).contains(&id.height)
                 && record.source(id).is_some(),
@@ -216,7 +219,7 @@ impl Boundary {
         )?;
         if id.index < FIRST_PAYMENT_INDEX {
             return require(
-                id.index <= PROVER_INDEX
+                id.index <= CONSERVATION_INDEX
                     && record.limit > 0
                     && record
                         .member
@@ -277,6 +280,7 @@ impl Decode for Boundary {
             payment: SPEND_AGE - payment,
         };
         let raw_tip = input.array()?;
+        let money = input.array()?;
         let checkpoint = crate::zerosync::read_attachment(input)?;
         let settled = crate::zerosync::read_attachment(input)?;
         if let Some(proof) = &settled {
@@ -303,6 +307,7 @@ impl Decode for Boundary {
             height,
             history,
             pools,
+            money,
             raw_tip,
             hashes,
             witnesses: BTreeMap::new(),

@@ -102,14 +102,14 @@ impl<'a> Packing<'a> {
     pub(crate) fn for_ticket(
         chain: &'a crate::ledger::Ledger,
         proof_bytes: usize,
-        prover: u64,
+        prover: crate::protocol::ProofRewards,
     ) -> Self {
         // A ticket can reference a receipt without paying it on this strand.
-        let extra = proof_bytes + usize::from(prover > 0) * reward_bytes(chain.next_scale());
+        let extra = proof_bytes + prover.outputs() * reward_bytes(chain.next_scale());
         let limit = chain.weight_limit().saturating_sub(extra);
         let mut packing = Self::for_chain(chain, limit);
         packing.weight += extra;
-        packing.prover = prover;
+        packing.prover = prover.total();
         packing
     }
 

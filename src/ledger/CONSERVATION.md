@@ -269,8 +269,22 @@ tip expires, rotating height labels may lose whole laps. A prover can
 then receive less than the full elapsed count. `Awards.no_extra_lap`
 shows why the step cannot overpay an ordered branch. The checkpoint
 number selects one paying strand, which remembers its latest settlement.
-`Execution.paid_masters` bounds all prover payments by the number of
-masters reached across the eight branches.
+
+The [conservation batch](../zerosync/conservation.rs) has its own cursor
+on every strand. It starts at the later of the previous cursor and the
+oldest retained boundary in the captured view. A discarded gap earns
+nothing. Each end lies between that start and the corresponding checkpoint
+tip. The ledger compares both endpoints to links built from the signed
+master IDs, monetary inputs and public accounts before and after each step.
+
+`Awards.no_double_payment` proves that paid conservation work plus expired
+gaps equals the movement of that second cursor. `Awards.once_per_master`
+counts the payments for any one native position on a strand. Each role
+can earn at most one atom for that position. `Execution.lanes` bounds
+conservation payments by checkpoint payments and checkpoint payments
+by the number of masters reached. The two rewards share the original
+per-master allowance and have separate coinbase slots. Fees remain
+outside both rewards.
 
 Count each unconsumed credit at its effective value. Ordinary payments
 replace current inputs by new credits less fees. Renewals remove `M`

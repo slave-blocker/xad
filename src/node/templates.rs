@@ -163,7 +163,7 @@ impl Pool {
         &self,
         chain: &'a Ledger,
         proof_bytes: usize,
-        prover: u64,
+        prover: crate::protocol::ProofRewards,
         ages: crate::protocol::SpendAges,
     ) -> (Packing<'a>, BTreeSet<Hash>) {
         let mut selected = Packing::for_ticket(chain, proof_bytes, prover);
@@ -252,21 +252,18 @@ impl Node {
     /// Latest window, qualifying peers and reviewed payments for native work.
     pub fn template_status(&self, strand: Strand) -> (u64, usize, usize) {
         let pool = &self.pools[strand.index()];
-        let (extra, prover) = {
-            let terms = self.paid_terms().ok();
-            let proof = self.zerosync().filter(|_| terms.is_some());
-            let attachment = proof.filter(|proof| {
-                self.ledger(strand)
-                    .active_checkpoint()
-                    .is_none_or(|old| old.id() != proof.id())
-            });
-            let pays = if proof.is_some_and(|p| p.paying_strand() == strand) {
-                terms.map_or(0, |(_, reward)| reward)
-            } else {
-                0
-            };
-            (crate::block::checkpoint_bytes(attachment), pays)
-        };
+        let offer = self.pending_checkpoint();
+        let attachment = offer.filter(|proof| {
+            self.ledger(strand)
+                .active_checkpoint()
+                .is_none_or(|old| old.id() != proof.id())
+        });
+        let extra = crate::block::checkpoint_bytes(attachment);
+        let prover = offer
+            .filter(|proof| proof.paying_strand() == strand)
+            .and_then(|proof| self.checkpoint_terms(proof).ok())
+            .map(|(_, amount)| amount)
+            .unwrap_or_default();
         let (_, ids) = pool.select(
             self.ledger(strand),
             extra,
@@ -289,7 +286,7 @@ impl Node {
         let (_, mut required) = pool.select(
             chain,
             block.extra_bytes(),
-            block.master().prover_reward(),
+            block.master().proof_rewards(),
             block.master().spend_ages(),
         );
         for tx in block.transactions() {

@@ -1,10 +1,13 @@
 //! CPU-only, caller-driven proof production. No peer can start a prover.
+mod audit;
+pub use audit::ConservationRequest;
+
+use super::protocol::conservation::{Audit, PROVE_CHECKPOINT, start};
 use super::protocol::{Record, State, View, meets_target, sha256d};
 use super::{ENVELOPE, IMAGE, MAGIC, MAX_PACKET_BYTES, genesis, verify_packet};
 use crate::node::Node;
 use crate::protocol::Strand;
 use anyhow::{Result, bail, ensure};
-use bincode::Options;
 use risc0_binfmt::ProgramBinary;
 use risc0_zkvm::{ExecutorEnv, ExternalProver, Prover, ProverOpts, compute_image_id};
 use std::path::Path;
@@ -17,6 +20,8 @@ pub struct ProvingRequest {
     view: View,
     timestamp: u64,
     previous: Option<std::sync::Arc<[u8]>>,
+    audit: Audit,
+    contribution: Option<risc0_zkvm::Receipt>,
 }
 
 #[derive(Debug)]
@@ -44,6 +49,8 @@ impl Node {
                 view: genesis().last.view,
                 timestamp: 0,
                 previous: None,
+                audit: Audit::empty([0; super::protocol::STRANDS]),
+                contribution: None,
             });
         };
         let heights = self.checkpoint_heights(prior)?;
@@ -70,6 +77,8 @@ impl Node {
             view,
             timestamp,
             previous: prior.map(|p| p.wire.clone()),
+            audit: Audit::empty(start(previous.conservation_heights(), &heights)),
+            contribution: None,
         })
     }
 }
@@ -79,8 +88,9 @@ fn mine(
     view: View,
     timestamp: u64,
     payee: &[u8; super::protocol::paid::ADDRESS],
+    audit: &Audit,
 ) -> Result<Record> {
-    let mut header = base.paid_template(&view, timestamp, payee)?;
+    let mut header = base.paid_template(&view, timestamp, payee, audit)?;
     let bits = base.next_bits();
     for nonce in 0..=u32::MAX {
         header[80..].copy_from_slice(&nonce.to_le_bytes());
@@ -91,16 +101,39 @@ fn mine(
     bail!("bounded CPU checkpoint search exhausted")
 }
 
+fn pinned_elf(guest: &[u8]) -> Result<Vec<u8>> {
+    let elf = ProgramBinary::new(guest, risc0_zkos_v1compat::V1COMPAT_ELF).encode();
+    let image = compute_image_id(&elf)?;
+    ensure!(
+        image == IMAGE,
+        "ZeroSync guest {image} differs from pinned image {IMAGE}"
+    );
+    Ok(elf)
+}
+
+fn prove_cpu(
+    guest: &[u8],
+    r0vm: impl AsRef<Path>,
+    env: ExecutorEnv<'_>,
+    search: Duration,
+) -> Result<(risc0_zkvm::Receipt, ProvingReport)> {
+    let prover = ExternalProver::new("ipc", r0vm);
+    let start = Instant::now();
+    let info = prover.prove_with_opts(env, guest, &ProverOpts::succinct())?;
+    let report = ProvingReport {
+        search,
+        proving: start.elapsed(),
+        user_cycles: info.stats.user_cycles,
+        total_cycles: info.stats.total_cycles,
+    };
+    Ok((info.receipt, report))
+}
+
 impl ProvingRequest {
     /// Prove one checkpoint, recursively consuming the previous receipt
     /// when present. The caller supplies its local guest and r0vm binary.
     pub fn prove(self, guest: &[u8], r0vm: impl AsRef<Path>) -> Result<(Vec<u8>, ProvingReport)> {
-        let elf = ProgramBinary::new(guest, risc0_zkos_v1compat::V1COMPAT_ELF).encode();
-        let image = compute_image_id(&elf)?;
-        ensure!(
-            image == IMAGE,
-            "ZeroSync guest {image} differs from pinned image {IMAGE}"
-        );
+        let elf = pinned_elf(guest)?;
         let mut builder = ExecutorEnv::builder();
         builder.segment_limit_po2(18).session_limit(Some(8 << 20));
         let mut previous_journal = genesis().journal(IMAGE.into()).to_vec();
@@ -114,29 +147,29 @@ impl ProvingRequest {
             genesis()
         };
         let start = Instant::now();
-        let row = mine(&state, self.view, self.timestamp, &self.payee)?;
+        let row = mine(&state, self.view, self.timestamp, &self.payee, &self.audit)?;
         let search = start.elapsed();
-        builder.write_slice(&previous_journal);
-        builder.write_slice(&self.payee).write_slice(&row.bytes());
-        state.paid_append(row, &self.payee)?;
-        let env = builder.build()?;
-        let prover = ExternalProver::new("ipc", r0vm);
-        let start = Instant::now();
-        let info = prover.prove_with_opts(env, &elf, &ProverOpts::succinct())?;
-        let report = ProvingReport {
-            search,
-            proving: start.elapsed(),
-            user_cycles: info.stats.user_cycles,
-            total_cycles: info.stats.total_cycles,
-        };
+        if let Some(receipt) = self.contribution {
+            builder.add_assumption(receipt);
+        }
+        builder
+            .write_slice(&PROVE_CHECKPOINT)
+            .write_slice(&previous_journal);
+        builder
+            .write_slice(&self.payee)
+            .write_slice(&row.bytes())
+            .write_slice(&self.audit.bytes());
+        state.paid_append(row, &self.payee, &self.audit)?;
+        let (receipt, report) = prove_cpu(&elf, r0vm, builder.build()?, search)?;
         ensure!(
-            info.receipt.journal.bytes.as_slice() == state.paid_journal(IMAGE.into(), &self.payee),
+            receipt.journal.bytes.as_slice()
+                == state.paid_journal(IMAGE.into(), &self.payee, &self.audit),
             "wrong paid checkpoint journal"
         );
         let mut wire = Vec::from(*MAGIC);
         wire.extend_from_slice(&[0; 8]);
-        wire.extend_from_slice(&info.receipt.journal.bytes);
-        bincode::options().serialize_into(&mut wire, info.receipt.inner.succinct()?)?;
+        wire.extend_from_slice(&receipt.journal.bytes);
+        wire.extend_from_slice(&super::seal::encode(receipt.inner.succinct()?)?);
         ensure!(wire.len() <= MAX_PACKET_BYTES, "oversize ZeroSync proof");
         let length = u32::try_from(wire.len() - ENVELOPE)?;
         wire[8..12].copy_from_slice(&length.to_le_bytes());

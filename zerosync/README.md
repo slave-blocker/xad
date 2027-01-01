@@ -2,7 +2,9 @@
 
 **Every node verifies [paid checkpoints](PAID.md).** After the unpaid genesis
 receipt, each proof must cover at least 20 new masters across the eight
-strands combined. Settlement pays one atom per newly covered master.
+strands combined. A second prover can
+check the public monetary records. Each prover earns one atom per newly
+covered master in its own batch. Both use a single on-chain receipt.
 RandomX mining continues independently. On first use per strand, the
 receipt travels in a [dedicated proof slave](PAID.md#proof-storage-and-recovery).
 The default retention window is 4,320 masters on that strand, about six
@@ -13,19 +15,20 @@ With the [local toolchain](#run-it) installed, use these commands
 from the repository root. The demo, timings and test commands use the
 [local test archive](../README.md#local-tests-and-research).
 
-| Command | XAD v17 with version 3 receipts |
+| Command | XAD v18 with version 4 receipts |
 |---|---|
-| `./zerosync/run.sh demo` | Check two saved receipts and the separate miner and prover payments on two nodes. |
+| `./zerosync/run.sh demo` | Check two saved receipts and all three payments on two nodes. |
 | `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore, receipt import and eight-strand bootstrap. |
 | `./zerosync/run.sh test` | Check settlements, wallet accounting, proof pruning, peer recovery, replay and reorgs. |
-| `./zerosync/run.sh shell` | Open the CPU prover console. Use `zerosync prove WALLET` with an open wallet. |
+| `./zerosync/run.sh shell` | Open the CPU prover console. See [the two prover commands](PAID.md#try-it). |
 | `./zerosync/run.sh prove-demo` | Generate a genesis receipt and a paid 20-master successor with disposable wallets. |
 | `./zerosync/run.sh resume RUN` | Continue from the first saved receipt using the printed run name. |
-| `./zerosync/run.sh guest` | Build the version 3 guest. |
+| `./zerosync/run.sh guest` | Build the version 4 guest. |
 
 Only proof generation requires the `zerosync-prover` feature and
 the matching guest. Checking receipts works in every build. The guest
-proves checkpoint work and the eight committed tips. The node still
+proves checkpoint work, the eight committed tips and any contributed
+public monetary replay. The node still
 has to validate the native blocks, payment proofs and reward claims.
 
 On an empty node, connect peers and run `zerosync sync` for

@@ -520,10 +520,15 @@ impl Console {
                 let strand = strand(s)?;
                 let supply = self.network.audit_supply(self.selected, strand)?;
                 let ledger = self.network.node(self.selected)?.ledger(strand);
+                let conservation: u64 = ledger
+                    .masters()
+                    .map(|m| m.proof_rewards().conservation())
+                    .sum();
                 println!(
-                    "RandomX subsidies {} atoms   ZeroSync subsidies {} atoms",
+                    "RandomX subsidies {} atoms   ZeroSync {} atoms   conservation {} atoms",
                     supply.issued - supply.prover_issued,
-                    supply.prover_issued
+                    supply.prover_issued - conservation,
+                    conservation
                 );
                 println!(
                     "Height {}   retained issuance {}   remaining {} to {}   last expired {} to {}   last reduction {} atoms",
@@ -597,10 +602,11 @@ impl Console {
                     println!("Pool commitment {}", mining::hex(&commitment));
                 }
                 println!(
-                    "Miner {} atoms including {} in fees   ZeroSync {} atoms",
+                    "Miner {} atoms including {} in fees   ZeroSync {} atoms   conservation {} atoms",
                     xad::protocol::subsidy(height) + pool.fees(),
                     pool.fees(),
-                    pool.prover_reward()
+                    pool.proof_rewards().checkpoint(),
+                    pool.proof_rewards().conservation()
                 );
                 if let Some(commitment) = pool.renewal_commitment() {
                     println!(

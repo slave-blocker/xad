@@ -378,7 +378,11 @@ impl Network {
                     .ledger(strand)
                     .checkpoint_at(master.height())
                     .ok_or(Error("missing checkpoint statement"))?;
-                node.history.check_paid_master(master, statement, true)?;
+                node.history.check_paid_master(
+                    master,
+                    statement,
+                    crate::zerosync::CheckpointUse::Replay,
+                )?;
             }
             if master.spend_ages() != crate::protocol::SpendAges::default() {
                 node.history.check_ticket_confirmations(master)?;

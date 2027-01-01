@@ -1,29 +1,32 @@
-//! Recursive evidence of SHA-256d checkpoint work over eight XAD tips.
+//! One recursive receipt for checkpoint work and public monetary replay.
 //!
 //! The receipt authenticates a guest computation. Only independent XAD
 //! validation establishes which masters, transactions and work are valid.
 mod consensus;
+mod conservation;
 #[cfg_attr(not(feature = "zerosync-prover"), allow(dead_code))]
 mod protocol;
-pub(crate) use consensus::{ReceiptRef, read_attachment, write_attachment};
+mod seal;
+pub(crate) use consensus::{CheckpointUse, ReceiptRef, read_attachment, write_attachment};
+use protocol::conservation::Audit;
 pub use protocol::paid::MIN_CHECKPOINT_MASTERS;
+pub(crate) use protocol::{label, money};
 #[cfg(feature = "zerosync-prover")]
 mod prover;
 #[cfg(feature = "zerosync-prover")]
-pub use prover::{ProvingReport, ProvingRequest};
+pub use prover::{ConservationRequest, ProvingReport, ProvingRequest};
 
 use crate::codec::{Decode, Reader};
 use crate::node::Node;
 use crate::protocol::{GENESIS_BLOCKS, STRANDS, Strand};
 use crate::{Error, Hash, Result, require};
-use bincode::Options;
 use protocol::{JOURNAL_LEN, State};
-use risc0_zkvm::{Digest, InnerReceipt, Receipt, ReceiptClaim, SuccinctReceipt, digest};
+use risc0_zkvm::{Digest, InnerReceipt, Receipt, digest};
 
-const MAGIC: &[u8; 8] = b"XADpkt03";
+const MAGIC: &[u8; 8] = b"XADpkt04";
 const ENVELOPE: usize = 16;
 pub const MAX_PACKET_BYTES: usize = ENVELOPE + (1 << 20);
-const IMAGE: Digest = digest!("a3c4af59d91c3f33f1c442e5a29dbe012924d4939f30bdd6e4c1618d995c7fbc");
+const IMAGE: Digest = digest!("dde7cf219ef87133c597349173bde223c84161d7f8aace0954b8d69a3a804f7c");
 const _: () =
     assert!(STRANDS == protocol::STRANDS && crate::protocol::MAX_HEIGHT == protocol::MAX_HEIGHT);
 
@@ -36,6 +39,7 @@ fn genesis() -> State {
 #[derive(Clone, Eq, PartialEq)]
 pub struct Statement {
     state: State,
+    audit: Audit,
     payee: [u8; protocol::paid::ADDRESS],
 }
 
@@ -86,7 +90,7 @@ impl Checkpoint {
 impl Statement {
     fn read(journal: &[u8]) -> Result<Self> {
         let payee = {
-            let bytes = &journal[JOURNAL_LEN..];
+            let bytes = &journal[JOURNAL_LEN..JOURNAL_LEN + protocol::paid::ADDRESS];
             crate::output::Address::from_bytes(bytes)?;
             bytes
                 .try_into()
@@ -97,7 +101,23 @@ impl Statement {
         require(image == Hash::from(IMAGE), "wrong ZeroSync guest")?;
         require(state.network == genesis().network, "wrong ZeroSync genesis")?;
         require(state.count != 0, "empty ZeroSync checkpoint")?;
-        Ok(Self { state, payee })
+        let audit = Audit::read(&journal[JOURNAL_LEN + protocol::paid::ADDRESS..])
+            .map_err(|_| Error("invalid conservation journal"))?;
+        if audit.amount != 0 {
+            crate::output::Address::from_bytes(&audit.payee)?;
+        }
+        let header = &state.last.header;
+        require(
+            &header[..4] == b"XAD4"
+                && header[36..68]
+                    == protocol::paid::payments(&state.last.view, &state.network, &payee, &audit),
+            "checkpoint payout commitment mismatch",
+        )?;
+        Ok(Self {
+            state,
+            payee,
+            audit,
+        })
     }
 
     pub fn beneficiary(&self) -> crate::output::Address {
@@ -205,6 +225,9 @@ impl Statement {
             if new != old {
                 return new > old;
             }
+            if self.conservation_count() != prior.conservation_count() {
+                return self.conservation_count() > prior.conservation_count();
+            }
         }
         self.preferred_to(prior)
     }
@@ -219,26 +242,22 @@ fn verify_packet(wire: &[u8]) -> Result<(Statement, Receipt)> {
     let size = u32::decode(&mut input)? as usize;
     require(u32::decode(&mut input)? == 0, "unsealed ZeroSync records")?;
     require(
-        size == input.remaining() && size > JOURNAL_LEN,
+        size == input.remaining() && size > Statement::SIZE,
         "wrong ZeroSync length",
     )?;
     let journal = input.take(protocol::paid::PAID_LEN)?;
     let statement = Statement::read(journal)?;
     let seal = input.take(input.remaining())?;
-    let inner: SuccinctReceipt<ReceiptClaim> = bincode::options()
-        .with_limit(seal.len() as u64)
-        .reject_trailing_bytes()
-        .deserialize(seal)
-        .map_err(|_| Error("invalid ZeroSync seal"))?;
-    let canonical = bincode::options()
-        .serialize(&inner)
-        .map_err(|_| Error("cannot encode ZeroSync seal"))?;
-    require(canonical == seal, "noncanonical ZeroSync seal")?;
+    Ok((statement, verify_seal(journal, seal)?))
+}
+
+fn verify_seal(journal: &[u8], seal: &[u8]) -> Result<Receipt> {
+    let inner = seal::decode(seal)?;
     let receipt = Receipt::new(InnerReceipt::Succinct(inner), journal.to_vec());
     receipt
         .verify(IMAGE)
         .map_err(|_| Error("ZeroSync proof failed"))?;
-    Ok((statement, receipt))
+    Ok(receipt)
 }
 
 impl Node {

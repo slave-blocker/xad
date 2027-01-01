@@ -1,4 +1,4 @@
-//! Generate a paid checkpoint and test its payout with disposable addresses.
+//! Generate a paid checkpoint, then verify all three disposable wallets.
 use anyhow::{Result, ensure};
 use std::io::Write;
 use std::path::Path;
@@ -67,6 +67,8 @@ fn main() -> Result<()> {
     let guest = std::fs::read(std::env::var("XAD_ZEROSYNC_GUEST")?)?;
     let mut node = Node::new();
     let payee = Wallet::new();
+    let auditor = Wallet::new();
+    let server = std::env::var("RISC0_SERVER_PATH")?;
     let mut rx = RandomX::new()?;
     ensure!(matches!(rest.len(), 0 | 2 | 3));
     let mut masters = 0;
@@ -77,29 +79,63 @@ fn main() -> Result<()> {
     }
     // One more master yields a competing proof with equal checkpoint work.
     if let [_, _, extra] = rest {
-        let block = mine(&mut node, &mut rx, NOW, Strand::new(7)?, false)?;
-        std::fs::File::create_new(extra)?.write_all(&block.bytes())?;
+        if Path::new(extra).exists() {
+            node.accept(Block::from_bytes(&std::fs::read(extra)?)?, &mut rx, NOW)?;
+        } else {
+            let block = mine(&mut node, &mut rx, NOW, Strand::new(7)?, false)?;
+            std::fs::File::create_new(extra)?.write_all(&block.bytes())?;
+        }
         masters += 1;
     }
-    println!("Proving {masters} newly covered masters");
-    let (wire, report) = node
-        .zerosync_request(payee.address())?
-        .prove(&guest, std::env::var("RISC0_SERVER_PATH")?)?;
+    // A competing checkpoint can cover an extra master while using the
+    // same independently produced 20-master contribution.
+    let mut created = false;
+    let request = if let [_, blocks, ..] = rest {
+        let path = Path::new(blocks).with_extension("audit");
+        let contribution = if path.exists() {
+            std::fs::read(&path)?
+        } else {
+            println!("Proving public conservation for {MIN_CHECKPOINT_MASTERS} masters");
+            let request = node.conservation_request(auditor.address(), MIN_CHECKPOINT_MASTERS)?;
+            let (bytes, report) = request.prove(&guest, &server)?;
+            println!(
+                "Verified {} bytes of off-chain work {report:?}",
+                bytes.len()
+            );
+            std::fs::File::create_new(&path)?.write_all(&bytes)?;
+            created = true;
+            bytes
+        };
+        node.combined_request(payee.address(), &contribution)?
+    } else {
+        node.zerosync_request(payee.address())?
+    };
+    println!("Proving {masters} newly checkpointed masters");
+    let (wire, report) = request.prove(&guest, &server)?;
     ensure!(node.import_zerosync(&wire)?);
     ensure!(node.zerosync().unwrap().beneficiary() == payee.address());
     std::fs::File::create_new(path)?.write_all(&wire)?;
     println!("Verified paid checkpoint {} bytes {report:?}", wire.len());
-    let (covered, amount) = node.paid_terms()?;
-    ensure!((covered, amount) == (masters, masters));
+    let (covered, amount) = node.proof_terms()?;
+    ensure!(covered == amount && amount.checkpoint() == masters);
+    ensure!(amount.conservation() == masters.min(MIN_CHECKPOINT_MASTERS));
     let payer = node.mining_checkpoint()?.paying_strand();
     let paid = mine(&mut node, &mut rx, NOW + 120, payer, true)?;
     let ledger = node.ledger(paid.strand());
-    ensure!(payee.balance(ledger)?.total == amount.into());
+    ensure!(payee.balance(ledger)?.total == amount.checkpoint().into());
     ensure!(payee.scan_for_scammers(ledger)?.is_none());
-    ensure!(ledger.audit_supply()?.prover_issued == amount);
-    ensure!(ledger.audit_supply()?.issued == 264000 + amount);
+    if created {
+        ensure!(auditor.balance(ledger)?.total == amount.conservation().into());
+        ensure!(auditor.scan_for_scammers(ledger)?.is_none());
+    }
+    ensure!(ledger.audit_supply()?.prover_issued == amount.total());
+    ensure!(ledger.audit_supply()?.issued == 264000 + amount.total());
+    ensure!(node.proof_terms()?.1.total() == 0);
     println!(
-        "Verified full miner payment 264000 atoms plus separate prover payment {amount} atoms"
+        "Verified {} bytes, miner 264000 atoms, ZeroSync {} atoms, conservation {} atoms",
+        paid.bytes().len(),
+        amount.checkpoint(),
+        amount.conservation()
     );
     Ok(())
 }

@@ -46,12 +46,10 @@ impl Console {
                     .try_into()
                     .map_err(|_| Error("expected 32-byte seed"))?;
                 let node = self.network.node(local)?;
-                let request = MergeRequest::new(node.tips(), seed, &mut OsRng);
-                let request = {
-                    let mut request = request;
+                let mut request = MergeRequest::new(node.tips(), seed, &mut OsRng);
+                if node.pending_checkpoint().is_some() {
                     request.bind_checkpoint(node)?;
-                    request
-                };
+                }
                 println!(
                     "Aux {} {}",
                     hex(&MergeRequest::chain_id()),

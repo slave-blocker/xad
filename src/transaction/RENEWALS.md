@@ -1,4 +1,4 @@
-# Private solo renewals in XAD v17
+# Private solo renewals in XAD v18
 
 A renewal spends one mature receipt from the preceding period and sends
 the converted value less a fee to one ordinary address on the same strand.

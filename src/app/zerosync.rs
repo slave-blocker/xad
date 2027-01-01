@@ -19,7 +19,10 @@ pub(super) fn help() {
         xad::ledger::DEFAULT_ZEROSYNC_WINDOW
     );
     #[cfg(feature = "zerosync-prover")]
-    println!("  zerosync prove WALLET              Prove for this public reward address");
+    println!(
+        "  zerosync conserve WALLET NAME [MAX]  Prove up to MAX public rows (default 20)
+  zerosync prove WALLET [NAME]        Include NAME.audit in the next checkpoint"
+    );
 }
 
 pub(super) fn status(node: &Node) {
@@ -29,6 +32,12 @@ pub(super) fn status(node: &Node) {
             mining::hex(&settled.id()),
             mining::hex(settled.chainwork()),
         );
+        if let Ok(rows) = node.unproved_conservation() {
+            println!(
+                "Unproved conservation rows   {rows}   heights {:?}",
+                settled.conservation_heights()
+            );
+        }
         match node.uncheckpointed_masters() {
             Ok(count) => println!(
                 "Uncovered masters across all strands   {count}   minimum for next proof {}",
@@ -103,15 +112,27 @@ impl Console {
                 println!("Saved {}/zerosync/{name}.packet", files::DATA_DIR);
             }
             #[cfg(feature = "zerosync-prover")]
-            ["prove", wallet] => {
+            ["conserve", wallet, name, args @ ..] if args.len() <= 1 => {
                 let address = self.wallet(wallet)?.address();
-                prove(self.network.node_mut(local)?, address)?;
+                let limit = args
+                    .first()
+                    .map(|n| amount(n))
+                    .transpose()?
+                    .unwrap_or(xad::zerosync::MIN_CHECKPOINT_MASTERS);
+                conserve(self.network.node(local)?, address, name, limit)?;
+            }
+            #[cfg(feature = "zerosync-prover")]
+            ["prove", wallet, args @ ..] if args.len() <= 1 => {
+                let address = self.wallet(wallet)?.address();
+                prove(
+                    self.network.node_mut(local)?,
+                    address,
+                    args.first().copied(),
+                )?;
             }
             #[cfg(not(feature = "zerosync-prover"))]
-            ["prove"] | ["prove", _] => {
-                return Err(Error(
-                    "start ./zerosync/run.sh shell and use zerosync prove WALLET",
-                ));
+            ["prove" | "conserve", ..] => {
+                return Err(Error("start ./zerosync/run.sh shell for CPU proving"));
             }
             _ => return Err(Error("invalid zerosync command, type help")),
         }
@@ -124,10 +145,14 @@ impl Console {
         status(node);
         if let Some(proof) = node.zerosync() {
             println!("SHA-256d checkpoint ID   {}", mining::hex(&proof.id()));
-            match node.paid_terms() {
+            match node.proof_terms() {
                 Ok((covered, atoms)) => println!(
-                    "New coverage {covered} masters, claimable {atoms} atoms on strand {}",
-                    proof.paying_strand().index()
+                    "New coverage   ZeroSync {}   conservation {}\nClaimable on strand {}   ZeroSync {} atoms   conservation {} atoms",
+                    covered.checkpoint(),
+                    covered.conservation(),
+                    proof.paying_strand().index(),
+                    atoms.checkpoint(),
+                    atoms.conservation()
                 ),
                 Err(error) => println!("No eligible checkpoint ({error})"),
             }
@@ -138,8 +163,34 @@ impl Console {
 }
 
 #[cfg(feature = "zerosync-prover")]
-fn prove(node: &mut Node, address: xad::output::Address) -> Result<()> {
-    let request = node.zerosync_request(address)?;
+fn conserve(node: &Node, address: xad::output::Address, name: &str, limit: u64) -> Result<()> {
+    files::conservation_target(name)?;
+    let request = node.conservation_request(address, limit)?;
+    let server = std::env::var_os("RISC0_SERVER_PATH")
+        .ok_or(Error("start the console with ./zerosync/run.sh shell"))?;
+    println!(
+        "Proving conservation for {} masters on CPU.",
+        request.masters()
+    );
+    let (wire, report) = request.prove(&files::guest()?, server).map_err(|error| {
+        eprintln!("{error:#}");
+        Error("conservation proving failed")
+    })?;
+    files::export_conservation(name, &wire)?;
+    println!(
+        "Saved {}/zerosync/{name}.audit in {:?}. Include it with zerosync prove WALLET {name}.",
+        files::DATA_DIR,
+        report.proving
+    );
+    Ok(())
+}
+
+#[cfg(feature = "zerosync-prover")]
+fn prove(node: &mut Node, address: xad::output::Address, contribution: Option<&str>) -> Result<()> {
+    let request = match contribution {
+        Some(name) => node.combined_request(address, &files::import_conservation(name)?)?,
+        None => node.zerosync_request(address)?,
+    };
     let guest = files::guest()?;
     let server = std::env::var_os("RISC0_SERVER_PATH")
         .ok_or(Error("start the console with ./zerosync/run.sh shell"))?;

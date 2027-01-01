@@ -6,7 +6,7 @@ pub(crate) use splits::{Ceilings, Source};
 use crate::amount::CAPACITY;
 use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::curve::{Compressed, H, Point, WIDTH, scalar};
-use crate::protocol::{previous_period, subsidy, valid_checkpoint_amount};
+use crate::protocol::{ProofRewards, previous_period, subsidy};
 use crate::transaction::{LimitProof, MIN_SIGNED_INPUT_BYTES, RENEWAL_FEE, Transaction};
 use crate::{Error, Result, require};
 use std::sync::Arc;
@@ -37,7 +37,7 @@ pub(crate) fn read_sum(input: &mut Reader<'_>) -> Result<Point> {
 #[derive(Clone)]
 pub struct MasterPool {
     fees: u64,
-    prover: u64,
+    prover: ProofRewards,
     renewals: Option<Box<Renewals>>,
 }
 
@@ -53,7 +53,11 @@ impl MasterPool {
     pub fn fees(&self) -> u64 {
         self.fees
     }
+    /// Total issuance outside the miner split.
     pub fn prover_reward(&self) -> u64 {
+        self.prover.total()
+    }
+    pub fn proof_rewards(&self) -> ProofRewards {
         self.prover
     }
     pub fn renewal_fees(&self) -> u64 {
@@ -107,16 +111,16 @@ impl MasterPool {
         };
         let pool = Self {
             fees,
-            prover: 0,
+            prover: ProofRewards::default(),
             renewals,
         };
         pool.check_balance(height, fees)?;
         Ok(pool)
     }
 
-    pub(crate) fn issue_checkpoint(&mut self, amount: u64) -> Result<()> {
+    pub(crate) fn issue_checkpoint(&mut self, amount: ProofRewards) -> Result<()> {
         require(
-            self.prover == 0 && valid_checkpoint_amount(amount),
+            self.prover.total() == 0 && amount.valid(),
             "invalid checkpoint subsidy",
         )?;
         self.prover = amount;
@@ -128,10 +132,7 @@ impl MasterPool {
             self.fees == fees && fees < CAPACITY,
             "incorrect master fees",
         )?;
-        require(
-            valid_checkpoint_amount(self.prover),
-            "invalid checkpoint subsidy",
-        )?;
+        require(self.prover.valid(), "invalid checkpoint subsidy")?;
         if let Some(rows) = &self.renewals {
             let count = rows.limits.len();
             require(
@@ -156,7 +157,7 @@ impl MasterPool {
         let fees = reward
             .checked_sub(subsidy(height))
             .ok_or(Error("insufficient miner reward"))?;
-        let prover = u64::decode(input)?;
+        let prover = ProofRewards::decode(input)?;
         let n = usize::from(u16::decode(input)?);
         require(
             n <= MAX_RENEWALS && n <= input.remaining(),

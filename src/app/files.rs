@@ -11,7 +11,7 @@ use xad::wallet::Wallet;
 use xad::{Error, Pins, Result};
 use zeroize::Zeroizing;
 
-pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v17";
+pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v18";
 
 fn directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -88,20 +88,46 @@ pub fn import(name: &str) -> Result<Block> {
     Block::from_bytes(&read(&path("blocks", name)?, 32 * 1024 * 1024)?)
 }
 
-fn write_checkpoint(path: &Path, proof: &xad::zerosync::Checkpoint) -> Result<()> {
+fn write_proof(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create(path)?;
-    file.write_all(proof.as_bytes())
+    file.write_all(bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| Error("ZeroSync packet write failed"))
 }
 
 pub fn export_checkpoint(name: &str, proof: &xad::zerosync::Checkpoint) -> Result<()> {
-    write_checkpoint(&path("zerosync", name)?.with_extension("packet"), proof)
+    write_proof(
+        &path("zerosync", name)?.with_extension("packet"),
+        proof.as_bytes(),
+    )
 }
 
 pub fn import_checkpoint(name: &str) -> Result<Vec<u8>> {
     read(
         &path("zerosync", name)?.with_extension("packet"),
+        xad::zerosync::MAX_PACKET_BYTES as u64,
+    )
+}
+
+#[cfg(feature = "zerosync-prover")]
+pub fn conservation_target(name: &str) -> Result<PathBuf> {
+    // Check before a costly CPU job. The final write still uses create_new.
+    let target = path("zerosync", name)?.with_extension("audit");
+    match target.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
+        _ => Err(Error("cannot create conservation file, use a fresh name")),
+    }
+}
+
+#[cfg(feature = "zerosync-prover")]
+pub fn export_conservation(name: &str, proof: &[u8]) -> Result<()> {
+    write_proof(&conservation_target(name)?, proof)
+}
+
+#[cfg(feature = "zerosync-prover")]
+pub fn import_conservation(name: &str) -> Result<Vec<u8>> {
+    read(
+        &path("zerosync", name)?.with_extension("audit"),
         xad::zerosync::MAX_PACKET_BYTES as u64,
     )
 }
@@ -127,7 +153,7 @@ pub fn save(name: &str, node: &Node) -> Result<()> {
         .map_err(|_| Error("pin write failed"))?;
     // The optional receipt is separate from the native checkpoint and pins.
     if let Some(proof) = node.zerosync()
-        && let Err(error) = write_checkpoint(&location.with_extension("zerosync"), proof)
+        && let Err(error) = write_proof(&location.with_extension("zerosync"), proof.as_bytes())
     {
         eprintln!("Node saved without its ZeroSync receipt ({error})");
     }

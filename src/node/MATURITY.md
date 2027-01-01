@@ -26,9 +26,12 @@ specific probability of surviving a reorganization.
 
 The [signed master](../block.rs) commits to two minimum local ages.
 The high four bits of the final allocation byte encode `10 − payment age`.
-The low four bits continue to encode reward slots. The coinbase has no
-payments, so its previously zero payment count byte encodes
-`60 − reward age`. The two fields add no bytes. A zero advance preserves
+The low four bits describe only the miner's share count. The first 60
+masters have 16 implicit shares. Later masters encode 15 extra shares.
+The [two prover amounts](../protocol/rewards.rs) determine whether the
+coinbase also needs output 16 for ZeroSync and output 17 for conservation.
+The coinbase has no payments, so its payment count byte encodes
+`60 − reward age`. The two ages add no bytes. A zero advance preserves
 the original local lock. Difficulty cannot shorten either lock.
 
 An age of `a` permits sources at least `a` local masters back in retained
@@ -38,9 +41,9 @@ the age to release additional sources once they reach the target. The
 minimum is one. The [boundary seal](../ledger/LIVE_SUPPLY.md) records
 both closing ages so replay preserves releases across a cut.
 
-This changes consensus at rollover. Upgrade participating nodes together.
-Older nodes interpret the opening reward byte differently and can reject
-the same master. The master and seal sizes are unchanged.
+Both provers follow the same 60-confirmation rule as the miner. When
+one wallet earns both rewards, it can spend them together in one
+ordinary payment once they mature.
 
 All 16 input ring members follow the same eligibility check. This covers
 payments made from renewal receipts, change and swap settlements. Only
@@ -118,10 +121,11 @@ the first split reward in the second local master with 59 side
 confirmations. The tests for the [wallet scanner](../wallet/scan.rs) cover
 the release of several split rewards at once. The renewal tests
 start at a sparse synthetic boundary, prune renewed receipts and check a
-second independent renewal after recovery.
+second independent renewal after recovery. The [full suite](../../BENCHMARKS.md#test-suite)
+also replays the combined prover payments through maturity.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_NET_OFFLINE=true
-cargo test --release --locked --offline --all-targets --all-features -- \
+cargo test --release --locked --offline --lib --all-features -- \
   --include-ignored --skip benchmark --skip generate_radix_parameters --test-threads=2
 ```

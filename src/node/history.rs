@@ -290,7 +290,11 @@ impl History {
                 .ledger(strand)
                 .resolve_checkpoint(block.master(), block.checkpoint_statement())?
             {
-                self.check_paid_master(block.master(), proof, false)?;
+                self.check_paid_master(
+                    block.master(),
+                    proof,
+                    crate::zerosync::CheckpointUse::Admission,
+                )?;
             }
         }
         let work = self.work()?;

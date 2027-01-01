@@ -237,8 +237,12 @@ impl Ledger {
             .boundary()
             .map_or_else(PoolLedger::default, |b| b.pools.clone());
         replay.check_at(self.floor())?;
+        let mut link = self.opening_link();
         for entry in &self.entries {
+            let before = replay.book_hash();
             replay.apply(&entry.block)?;
+            link = replay.link_master(link, before, entry.block.master());
+            require(link == entry.money, "public conservation history mismatch")?;
         }
         require(replay == self.pools, "public pool replay mismatch")?;
         self.check_supply()
@@ -263,6 +267,23 @@ impl Ledger {
 }
 
 impl PoolLedger {
+    pub(super) fn public_book(&self) -> crate::zerosync::money::Book {
+        let held = &self.immature;
+        crate::zerosync::money::Book {
+            opening_low: self.opening.low,
+            opening_high: self.opening.high,
+            moved_low: self.moved.low,
+            moved_high: self.moved.high,
+            issued: self.issued,
+            reduction: self.supply.reduced,
+            reward_age: held.ages.reward,
+            payment_age: held.ages.payment,
+            rewards: held.rewards,
+            payments: held.payments,
+            held: held.total,
+        }
+    }
+
     pub fn supply(&self) -> Supply {
         self.supply
     }

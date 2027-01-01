@@ -3,6 +3,7 @@
 mod boundary;
 mod checkpoints;
 mod compact;
+mod conservation;
 mod live;
 mod pools;
 mod replay;
@@ -40,6 +41,7 @@ struct Entry {
     origins: checkpoints::Origins,
     block: Stored,
     id: Hash,
+    money: Hash,
     sample: Sample,
 }
 
@@ -473,7 +475,7 @@ impl Ledger {
                 block.paid_ticket(),
                 proof,
                 self.next_scale(),
-                block.prover_reward(),
+                block.proof_rewards(),
             )?;
         }
         let ages = block.spend_ages();
@@ -486,20 +488,22 @@ impl Ledger {
         self.next_ages = preview;
         let effects = checked?;
         let trail = self.trail.prepare(&stored, self)?;
+        let before = self.pools.book_hash();
         self.apply_pools(&stored)?;
+        let money = self.pools.link_master(self.latest_link(), before, block);
         self.trail.commit(trail);
         let sample = Sample {
             timestamp: block.timestamp(),
             difficulty,
             bytes,
         };
-        self.commit(stored, sample, next_work, effects);
+        self.commit(stored, sample, next_work, effects, money);
         self.next_ages = self.inherited_ages(self.next_height());
         Ok(())
     }
 
     // Everything fallible happens before this mutation.
-    fn commit(&mut self, block: Stored, sample: Sample, work: u128, effects: Effects) {
+    fn commit(&mut self, block: Stored, sample: Sample, work: u128, effects: Effects, money: Hash) {
         self.height = block.master().height();
         self.work = work;
         self.history.record(sample);
@@ -515,6 +519,7 @@ impl Ledger {
             origins,
             block,
             id: self.tip,
+            money,
             sample,
         });
 

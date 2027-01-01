@@ -181,7 +181,7 @@ impl<'a> Payment<'a> {
 pub(super) struct Frame {
     pub height: u64,
     pub reward: u64,
-    pub prover: u64,
+    pub prover: crate::protocol::ProofRewards,
     pub ages: crate::protocol::SpendAges,
     pub bodies: Bodies,
     pub groups: Vec<Group>,
@@ -216,7 +216,7 @@ impl Frame {
             height,
             ages,
             reward,
-            prover: 0,
+            prover: Default::default(),
             bodies: Bodies::Local(entries.into()),
             groups,
             debit: super::Spend::default(),
@@ -308,7 +308,7 @@ impl Frame {
         let mut frame = Self {
             height: master.height(),
             reward: master.reward(),
-            prover: master.prover_reward(),
+            prover: master.proof_rewards(),
             ages: master.spend_ages(),
             bodies,
             groups,
@@ -382,10 +382,9 @@ impl Frame {
     }
 
     pub fn miner(&self, slot: u32) -> Option<u64> {
-        if slot == crate::protocol::PROVER_INDEX && self.prover > 0 {
-            return Some(self.prover);
-        }
-        reward_share(self.reward, self.reward_outputs(), slot)
+        self.prover
+            .at(slot)
+            .or_else(|| reward_share(self.reward, self.reward_outputs(), slot))
     }
 
     pub fn group(&self, slot: u32) -> Option<usize> {

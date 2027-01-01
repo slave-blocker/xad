@@ -318,8 +318,9 @@ impl Observations {
                     reward.reward(),
                     reward.reward_outputs(),
                     chain.next_scale(),
-                )? + DecimalScale::at_height(reward_height)
-                    .value_at(reward.prover_reward(), chain.next_scale())?;
+                )? + reward
+                    .proof_rewards()
+                    .value_at(reward_height, chain.next_scale())?;
                 // Held receipts and reversed migrations already account for
                 // the wallet's own slots, even if it owns only part of a split.
                 let own = self
@@ -361,7 +362,7 @@ struct Period {
     wallet: u128,
     locked: u128,
     own_locked: u128,
-    rewards: VecDeque<(u64, usize, u128, u64)>,
+    rewards: VecDeque<(u64, usize, u128, crate::protocol::ProofRewards)>,
     mature_provers: usize,
     bootstrap_inputs: usize,
     // One ceiling per height in this period, starting just after its boundary.
@@ -383,18 +384,20 @@ impl Period {
         reward: u64,
         outputs: usize,
         mined: u128,
-        prover: u64,
+        prover: crate::protocol::ProofRewards,
     ) {
         // One ticket can release multiple past masters. Remove each once,
         // including every share of a split coinbase in the funding bounds.
         while self.rewards.len() >= age as usize {
             let (total, count, own, bonus) =
                 self.rewards.pop_front().expect("nonempty reward window");
-            self.locked -= u128::from(total) + u128::from(bonus);
-            if bonus > 0 {
-                self.mature_provers += 1;
-                self.denominations.mature(height, bonus);
-                self.maturity.add(bonus, 1);
+            self.locked -= u128::from(total) + u128::from(bonus.total());
+            for value in [bonus.checkpoint(), bonus.conservation()] {
+                if value > 0 {
+                    self.mature_provers += 1;
+                    self.denominations.mature(height, value);
+                    self.maturity.add(value, 1);
+                }
             }
             self.own_locked -= own;
             for slot in 0..count as u32 {
@@ -404,7 +407,7 @@ impl Period {
             }
         }
         self.rewards.push_back((reward, outputs, mined, prover));
-        self.locked += u128::from(reward) + u128::from(prover);
+        self.locked += u128::from(reward) + u128::from(prover.total());
         self.own_locked += mined;
     }
 
@@ -418,7 +421,7 @@ impl Period {
             master.reward(),
             master.reward_outputs(),
             mined,
-            master.prover_reward(),
+            master.proof_rewards(),
         );
     }
 

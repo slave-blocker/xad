@@ -13,11 +13,11 @@ scheduled subsidy. Suppose the largest possible source is 200 atoms.
 A validator sees a gross debit between 3 and 200 and a commitment to
 the amount moved. It never credits a wallet with the spare 100.
 
-Only two recipients can earn new money. The miner earns the scheduled
-subsidy. The [ZeroSync prover](../../zerosync/PAID.md) earns one atom
-per newly covered master on settlement of an eligible checkpoint.
-A fee transfers money already in the system. The accounting check
-has no reward.
+The miner earns the scheduled subsidy. The [two provers](../../zerosync/PAID.md)
+each earn one atom per master newly covered by their own work. The
+checkpoint covers the eight tips. Conservation work checks the public
+monetary transitions and can trail the checkpoint. Each first settlement
+counts both awards in full. A fee transfers money already in the system.
 
 ## Two balances and one total
 
@@ -48,13 +48,13 @@ opening key, a private balance database or a second message from Alice.
 
 ## What the master signs
 
-Every [master](../block.rs) uses format bits `0x68`. The high bit
+Every [master](../block.rs) uses format bits `0x70`. The high bit
 indicates merged mining and the low three bits select a strand.
 The [pool fields](../pool/mod.rs) have the following sizes.
 
 | Field | Bytes | When present |
 |---|---:|---|
-| Prover reward and renewal count | 10 | Always |
+| Two 4-byte prover rewards and a 2-byte renewal count | 10 | Always |
 | Total renewal fees, upper bound and debit commitment | 68 | Once if there are renewals |
 | Limit proof indicator | 1 | Per renewal |
 | Public limit and range proof | 1,049 | Per attached proof |
@@ -110,7 +110,7 @@ losses, maturity data and authenticated source records. It preserves
 which outputs share a payment limit. Local [pruning](compact.rs) keeps
 the signed master, output records, fees, payment references and IDs
 needed to recheck the attached Curve41417 proofs. A compact restart
-relies on local v17 validation pins for the discarded serial proofs.
+relies on local v18 validation pins for the discarded serial proofs.
 A fresh audit needs the original authenticated bodies. Expired outputs
 cannot return.
 

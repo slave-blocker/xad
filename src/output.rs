@@ -540,7 +540,7 @@ impl Output {
         slot: u8,
     ) -> Result<Self> {
         // Public delivery lets every verifier reproduce the exact destination.
-        let r = challenge(b"paid-checkpoint/output/v3", &[ticket, &[slot]]);
+        let r = challenge(b"paid-checkpoint/output/v4", &[ticket, &[slot]]);
         Self::reward_with(to, strand, amount, scale, r)
     }
 

@@ -30,8 +30,8 @@ const CHECKPOINT_SLAVE: u16 = 1 << 14;
 // An image-free summary normally encodes a coinbase age in 0..REWARD_AGE.
 // Reserve a distinct count for the optional slave immediately before it.
 const CHECKPOINT_SUMMARY: u8 = u8::MAX;
-// A v17 master requires serial ranges for all declared renewal limits.
-const MASTER_FORMAT: u8 = 0x68;
+// A v18 master binds two independent coverage counts in its ticket.
+const MASTER_FORMAT: u8 = 0x70;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;
@@ -440,7 +440,10 @@ impl SignedMaster {
         self.master.ticket.checkpoint
     }
     pub fn checkpoint_coverage(&self) -> u64 {
-        self.master.ticket.covered
+        self.master.ticket.covered.checkpoint()
+    }
+    pub fn conservation_coverage(&self) -> u64 {
+        self.master.ticket.covered.conservation()
     }
     pub(crate) fn paid_ticket(&self) -> &Ticket {
         &self.master.ticket
@@ -527,16 +530,19 @@ impl SignedMaster {
         self.master.reward_outputs()
     }
 
-    /// Separate issuance in the final coinbase, outside the miner split.
+    pub fn proof_rewards(&self) -> crate::protocol::ProofRewards {
+        self.pool().proof_rewards()
+    }
+
+    /// Combined issuance in the final coinbase, outside the miner split.
     pub fn prover_reward(&self) -> u64 {
         self.pool().prover_reward()
     }
 
     pub fn reward_amount(&self, slot: u32) -> Option<u64> {
-        if slot == crate::protocol::PROVER_INDEX && self.prover_reward() > 0 {
-            return Some(self.prover_reward());
-        }
-        reward_share(self.reward(), self.reward_outputs(), slot)
+        self.proof_rewards()
+            .at(slot)
+            .or_else(|| reward_share(self.reward(), self.reward_outputs(), slot))
     }
 
     pub(crate) fn check_output_count(&self, payments: usize) -> Result<()> {
@@ -589,7 +595,7 @@ impl SignedMaster {
             require(proof.id() == self.checkpoint_id(), "wrong checkpoint ID")?;
         }
         if index + 1 == self.slave_count() {
-            body.check_coinbase(self.strand(), self.reward(), self.prover_reward())?;
+            body.check_coinbase(self.strand(), self.reward(), self.proof_rewards())?;
         } else {
             require(body.coinbase.is_none(), "unexpected coinbase")?;
         }
@@ -801,7 +807,7 @@ impl Block {
         let pool = {
             let mut pool = pool;
             let amount = solution.candidate.prover_reward;
-            if amount != 0 {
+            if amount.total() != 0 {
                 let proof = solution
                     .candidate
                     .receipt

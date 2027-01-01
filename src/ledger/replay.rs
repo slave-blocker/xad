@@ -163,7 +163,11 @@ impl Replay {
                 {
                     let history =
                         history.ok_or(Error("paid replay requires verified side history"))?;
-                    history.check_paid_master(block.master(), proof, true)?;
+                    history.check_paid_master(
+                        block.master(),
+                        proof,
+                        crate::zerosync::CheckpointUse::Replay,
+                    )?;
                 }
             }
             if block.master().spend_ages() != ledger.inherited_ages(ledger.next_height()) {

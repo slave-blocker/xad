@@ -7,7 +7,7 @@ use crate::crypto::{
     curve::{G, Point, Scalar, random},
     relation::Proof,
 };
-use crate::protocol::{STRANDS, Strand};
+use crate::protocol::{ProofRewards, STRANDS, Strand};
 pub use crate::randomx::RandomX;
 use crate::{Hash, Result, require};
 use rand_core::CryptoRngCore;
@@ -45,7 +45,7 @@ fn selected(digest: Hash) -> Strand {
 #[derive(Clone)]
 pub(crate) struct Ticket {
     pub(crate) checkpoint: Hash,
-    pub(crate) covered: u64,
+    pub(crate) covered: ProofRewards,
     tips: Tips,
     owner: Point,
     nonce: u64,
@@ -72,7 +72,7 @@ impl Ticket {
         Ok(Self {
             tips,
             checkpoint: input.array()?,
-            covered: u64::decode(input)?,
+            covered: ProofRewards::decode(input)?,
             owner: Point::decode(input)?,
             nonce: u64::decode(input)?,
         })
@@ -92,8 +92,7 @@ impl Ticket {
     ) -> Result<()> {
         require(self.parent(strand) == parent, "wrong ticket parent")?;
         require(
-            (self.checkpoint != [0; 32] || self.covered == 0)
-                && crate::protocol::valid_checkpoint_amount(self.covered),
+            (self.checkpoint != [0; 32] || self.covered.total() == 0) && self.covered.valid(),
             "invalid checkpoint ticket",
         )?;
         let digest = match merged {
@@ -115,7 +114,7 @@ pub struct Candidate {
     ticket: Box<Ticket>,
     pub(crate) receipt: Option<std::sync::Arc<crate::zerosync::Checkpoint>>,
     pub(crate) attach: bool,
-    pub(crate) prover_reward: u64,
+    pub(crate) prover_reward: ProofRewards,
     secret: Zeroizing<Scalar>,
 }
 
@@ -125,14 +124,14 @@ impl Candidate {
         let ticket = Ticket {
             tips,
             checkpoint: [0; 32],
-            covered: 0,
+            covered: ProofRewards::default(),
             owner: G * *secret,
             nonce: 0,
         };
         Self {
             receipt: None,
             attach: true,
-            prover_reward: 0,
+            prover_reward: ProofRewards::default(),
             ticket: Box::new(ticket),
             secret,
         }
@@ -142,11 +141,9 @@ impl Candidate {
         require(self.ticket.tips == node.tips(), "ticket tips changed")?;
         node.ensure_running()?;
         self.ticket.checkpoint = [0; 32];
-        self.ticket.covered = 0;
+        self.ticket.covered = ProofRewards::default();
         self.receipt = None;
-        if let Some(proof) = node.zerosync()
-            && let Ok((covered, _)) = node.paid_terms()
-        {
+        if let Ok((proof, covered, _)) = node.mining_offer() {
             self.ticket.checkpoint = proof.id();
             self.ticket.covered = covered;
             self.receipt = Some(std::sync::Arc::new(proof.clone()));

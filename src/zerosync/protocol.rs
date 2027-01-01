@@ -236,29 +236,6 @@ impl State {
         header[76..80].copy_from_slice(&self.next_bits().to_le_bytes());
         Ok(header)
     }
-    #[cfg(test)]
-    pub fn append(&mut self, record: Record) -> Result<()> {
-        let expected = self.template(&record.view, record.timestamp())?;
-        ensure!(
-            record.header[..80] == expected[..80],
-            "wrong version, link, view or target"
-        );
-        ensure!(
-            meets_target(&sha256d(&record.header), record.bits()),
-            "insufficient SHA-256d work"
-        );
-        let count = self
-            .count
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("count overflow"))?;
-        self.work = add_work(self.work, record.bits())?;
-        if self.count.is_multiple_of(EPOCH) {
-            self.epoch_start = record.timestamp();
-        }
-        self.count = count;
-        self.last = record;
-        Ok(())
-    }
 
     pub fn journal(&self, image: Hash) -> [u8; JOURNAL_LEN] {
         let mut out = [0; JOURNAL_LEN];
@@ -301,5 +278,9 @@ impl State {
     }
 }
 
+#[path = "protocol/conservation.rs"]
+pub mod conservation;
+#[path = "protocol/money.rs"]
+pub mod money;
 #[path = "protocol/paid.rs"]
 pub mod paid;

@@ -5,12 +5,21 @@ use super::{Checkpoint, MAX_PACKET_BYTES, Statement, protocol};
 use crate::block::SignedMaster;
 use crate::codec::{Decode, Encode, Reader};
 use crate::node::{History, Node};
-use crate::protocol::{STRANDS, Strand};
+use crate::protocol::{ProofRewards, STRANDS, Strand};
 use crate::ticket::Tips;
 use crate::{Error, Result, require};
 use std::sync::Arc;
 
 pub(crate) type ReceiptRef = Arc<Checkpoint>;
+
+/// Only a pinned snapshot or the authenticated prefix of a bootstrap can
+/// rely on a previous check of records which have since expired.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointUse {
+    Admission,
+    Replay,
+    AuthenticatedPrefix,
+}
 
 pub(crate) fn write_attachment(receipt: Option<&ReceiptRef>, out: &mut Vec<u8>) {
     let bytes = receipt.map_or(&[][..], |p| p.as_bytes());
@@ -31,7 +40,11 @@ impl Statement {
     pub(crate) const SIZE: usize = protocol::paid::PAID_LEN;
 
     pub(crate) fn write_local(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.state.paid_journal(super::IMAGE.into(), &self.payee));
+        out.extend_from_slice(&self.state.paid_journal(
+            super::IMAGE.into(),
+            &self.payee,
+            &self.audit,
+        ));
     }
 
     pub(crate) fn read_local(input: &mut Reader<'_>) -> Result<Self> {
@@ -82,11 +95,21 @@ impl History {
         best
     }
 
-    pub(crate) fn checkpoint_coverage(&self, tips: &Tips, proof: &Checkpoint) -> Result<u64> {
-        self.coverage_at(tips, proof, false)
+    pub(crate) fn checkpoint_coverage(
+        &self,
+        tips: &Tips,
+        proof: &Checkpoint,
+    ) -> Result<ProofRewards> {
+        self.coverage_at(tips, proof, CheckpointUse::Admission)
     }
 
-    fn coverage_at(&self, tips: &Tips, proof: &Statement, replay: bool) -> Result<u64> {
+    fn coverage_at(
+        &self,
+        tips: &Tips,
+        proof: &Statement,
+        usage: CheckpointUse,
+    ) -> Result<ProofRewards> {
+        let replay = usage != CheckpointUse::Admission;
         let labels = proof.heights().map(protocol::label);
         let mut heights = [0; STRANDS];
         let mut best: Option<&Statement> = None;
@@ -124,16 +147,24 @@ impl History {
             "checkpoint does not extend ticket watermark",
         )?;
         match best {
-            None => Ok(0),                            // the genesis receipt covers no masters
-            Some(parent) if proof == parent => Ok(0), // settled reference
-            Some(parent) => self.new_coverage(parent, proof),
+            None => {
+                proof.check_genesis_audit()?;
+                Ok(ProofRewards::default())
+            }
+            Some(parent) if proof == parent => Ok(ProofRewards::default()),
+            Some(parent) => self.new_coverage(parent, proof, usage),
         }
     }
 
     // Recompute the guest's forward distance on the node. When both
     // tips survive we can also count the actual masters between them.
     // This rules out charging a backward step as a lap around the labels.
-    fn new_coverage(&self, parent: &Statement, proof: &Statement) -> Result<u64> {
+    fn new_coverage(
+        &self,
+        parent: &Statement,
+        proof: &Statement,
+        usage: CheckpointUse,
+    ) -> Result<ProofRewards> {
         for strand in Strand::all() {
             let i = strand.index();
             let old = parent.heights()[i];
@@ -158,18 +189,19 @@ impl History {
                 require(chain.floor() != 0, "missing settled checkpoint tip")?;
             }
         }
-        paid_coverage(parent.heights(), proof.heights()).map_err(Error)
+        let fresh = paid_coverage(parent.heights(), proof.heights()).map_err(Error)?;
+        self.check_audit(parent, proof, fresh, usage)
     }
 
     pub(crate) fn check_paid_master(
         &self,
         master: &SignedMaster,
         proof: &Statement,
-        replay: bool,
+        usage: CheckpointUse,
     ) -> Result<()> {
         let tips = Strand::all().map(|s| master.ticket_tip(s));
         require(
-            self.coverage_at(&tips, proof, replay)? == master.checkpoint_coverage(),
+            self.coverage_at(&tips, proof, usage)? == master.paid_ticket().covered,
             "wrong checkpoint coverage",
         )
     }
@@ -192,17 +224,37 @@ impl Node {
         new_masters(parent.heights(), &heights).map_err(Error)
     }
 
-    /// New masters and one-time subsidy if the paying strand settles now.
-    pub fn paid_terms(&self) -> Result<(u64, u64)> {
-        self.checkpoint_terms(self.mining_checkpoint()?)
+    /// Coverage and one-time awards, in atoms, for both provers.
+    pub fn proof_terms(&self) -> Result<(ProofRewards, ProofRewards)> {
+        let (_, covered, awards) = self.mining_offer()?;
+        Ok((covered, awards))
     }
 
-    pub(super) fn checkpoint_terms(&self, proof: &Checkpoint) -> Result<(u64, u64)> {
+    /// Keep the receipt and its amounts together when preparing a ticket.
+    pub(crate) fn mining_offer(&self) -> Result<(&Checkpoint, ProofRewards, ProofRewards)> {
+        let proof = self.mining_checkpoint()?;
+        let (covered, awards) = self.checkpoint_terms(proof)?;
+        Ok((proof, covered, awards))
+    }
+
+    /// A settled checkpoint is already available on its paying strand.
+    /// Automatic miners need not put another copy on an idle strand.
+    pub fn pending_checkpoint(&self) -> Option<&Checkpoint> {
+        let proof = self.zerosync()?;
+        self.settled_checkpoint()
+            .is_none_or(|prior| prior.checkpoints() < proof.checkpoints())
+            .then_some(proof)
+    }
+
+    pub(crate) fn checkpoint_terms(
+        &self,
+        proof: &Checkpoint,
+    ) -> Result<(ProofRewards, ProofRewards)> {
         let covered = self.history.checkpoint_coverage(&self.tips(), proof)?;
         let payer = self.ledger(proof.paying_strand());
         let amount = payer.claim_amount(proof, covered);
         require(
-            amount <= payer.prover_room(),
+            amount.total() <= payer.prover_room(),
             "checkpoint payment awaits strand capacity",
         )?;
         Ok((covered, amount))
@@ -237,7 +289,12 @@ impl History {
         if expired && authenticated {
             return Ok(());
         }
-        self.check_paid_master(master, proof, true)
+        let usage = if authenticated {
+            CheckpointUse::AuthenticatedPrefix
+        } else {
+            CheckpointUse::Replay
+        };
+        self.check_paid_master(master, proof, usage)
     }
 }
 

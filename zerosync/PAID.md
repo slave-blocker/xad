@@ -1,90 +1,116 @@
-# Paid checkpoints on the local XAD development network
+# How one checkpoint pays two provers
 
-RandomX mining continues with no receipt, a reused receipt or a stale
-receipt. The miner keeps the entire scheduled subsidy plus validated fees.
-After the unpaid genesis receipt, a ZeroSync proof must cover at least
-**20 new masters across all eight strands combined**. Settlement pays
-the prover one atom for each of those masters. SHA-256d adds checkpoint
-work and has no separate subsidy.
-The [master accounts](../src/ledger/LIVE_SUPPLY.md) include both
-amounts. Conservation checks earn no reward.
+A miner can include a single receipt that pays for two kinds of work.
+The **ZeroSync prover** connects the eight strand tips to the previous
+checkpoint. The **conservation prover** checks the public pool arithmetic
+one master at a time. Both earn one atom per newly covered master, with
+separate counts. The miner keeps the full subsidy plus fees.
 
-Every build checks the [pinned guest](../src/zerosync.rs) and the
-[combined minimum](../src/zerosync/protocol/paid.rs). A v17 master
-uses format bits `0x68` and version 3 receipts (`XADpkt03`).
-Snapshots use `XADDEV31` and `XADLOC31`. Earlier masters and snapshots
-are rejected. Upgrade every node together and use a fresh development
-history. The checkpoint guest and ordinary payment encoding are unchanged.
+An ordinary sender still uses `send` once. The provers work from public
+records, so the sender can go offline. A miner can keep mining without
+a proof. A ZeroSync prover can publish a checkpoint while the conservation
+prover is still working.
+
+The [v18 node](../src/zerosync.rs) accepts master format `0x70`,
+version 4 receipts (`XADpkt04`) and snapshots `XADDEV32` and `XADLOC32`.
+Start a fresh local history and upgrade every node together. Ordinary
+payments keep their v15 encoding.
 
 ## Try it
 
-Install the [local toolchain](README.md#run-it) and restore the
-[local tests and demos](../README.md#local-tests-and-research). Run these
-commands from the repository root.
+With the [local toolchain](README.md#run-it), run
+`./zerosync/run.sh prove-demo` to generate the unpaid genesis receipt,
+a 20-master conservation proof and a combined checkpoint. The example
+uses disposable wallets and checks all three payments. To replay saved
+fixtures, restore the [local archive](../README.md#local-tests-and-research)
+and run `./zerosync/run.sh demo` or `./zerosync/run.sh test`.
 
-```sh
-./zerosync/run.sh demo
-./zerosync/run.sh test
+For manual proving, start `./zerosync/run.sh shell`. Use open wallets
+called `syncer` and `auditor` in this example. The first
+`zerosync prove syncer` always covers genesis and earns zero. Once it
+settles and the node has at least 20 new masters, try the following.
+
+```text
+zerosync
+zerosync conserve auditor batch1 20
+zerosync prove syncer batch1
+zerosync
 ```
 
-The demo uses 20 signed masters and two saved receipts. Two nodes
-synchronize, advance the checkpoint and check a new master. The tests
-include competing receipts, replay, payout redirection, reorganization,
-snapshot restore, a synthetic cutoff boundary and the mempool ranking
-rule. The competing receipts cover 20 and 21 masters from the same
-settled genesis receipt. Seven strands advance before strand 1 pays.
+The first proof goes to
+`.xad-expiry/master-pools-v18/zerosync/batch1.audit`. The optional last
+number limits the work and defaults to 20. The `zerosync prove` command
+reads this file and publishes one combined receipt. The operators can
+be different people. They only need to share the public contribution and
+agree on the same settled parent and branch. No wallet keys change hands.
+Payment happens when the assigned strand settles the winning receipt.
+Making a file or sending it to a ZeroSync prover earns nothing by itself.
+A new settlement or a cutoff can make a pending contribution stale.
 
-The local tests replay `tests/paid/v17/batch.blocks` for `twenty.packet`.
-Adding `extra.block` permits `twenty-one.packet`. Earlier recordings
-exercise rejection of the previous guest, inline masters, v16 masters
-and successors that reference a different native history.
-
-`./zerosync/run.sh prove-demo` generates genesis and a 20-master proof
-with disposable wallets and verifies both payments. It uses the local CPU and
-r0vm. For a manual session use `./zerosync/run.sh shell`, create a
-wallet with `wallet new NAME`, then run `zerosync prove NAME` to start
-the checkpoint chain. The first receipt covers genesis even if mining has
-already started. After settlement, the same command proves the latest
-eight tips once the minimum is met. `zerosync` shows the combined count
-and minimum alongside the settled checkpoint and its cumulative work.
-It lists the preferred offer, paying strand and claimable amount separately.
-Proving is manual. Receiving a packet never starts a prover.
+Omit the name after `zerosync prove syncer` to advance only ZeroSync.
+The console shows the unproved counts, the settled receipt, the preferred
+offer and the amounts eligible on its paying strand. Receiving a packet
+never starts a prover.
 
 ## From proof to payment
 
-1. The [paid guest](guest/src/bin/paid_guest.rs) starts at the eight genesis
-   tips or verifies the previous receipt and checks the combined minimum.
-   The [prover](../src/zerosync/prover.rs) checks the same rule before
-   starting the nonce search.
-   One 84-byte SHA-256d header binds the previous ID, a fingerprint of all
-   eight positions and period seals, the payout address, time, target and
-   nonce. The proof adds exactly `2^bits` to the 320-bit work total.
-2. Before searching for a RandomX nonce a miner may bind the checkpoint ID
-   and coverage count to the ticket. An empty reference with zero coverage
-   requests no reward. This path remains available even when a node has
-   cached a valid proof. The RandomX target is independent of the proof.
-   Changing the ticket reference changes the hash input.
-3. The [node](../src/zerosync/consensus.rs) verifies a referenced proof
-   against the eight parents in the ticket. It checks that every covered
-   tip belongs to that history. It derives new coverage by subtracting
-   the previous settled proof’s logical heights from the new ones. Each
-   difference must be nonnegative and their sum must reach 20 for a
-   successor. A new ID on a strand requires exactly one dedicated receipt
-   slave. Reuse inherits it by ID. A missing, redundant or misplaced proof,
-   false payment or incorrect coverage invalidates the block.
-4. Checkpoint number `n`, starting at 1, settles on strand `(n − 1) mod 8`.
-   Every strand can reference a pending proof. Only the assigned strand's
-   first reference settles it. Competing claims for that number must
-   compete on the same native branch. A master without a reference preserves
-   the settlement record. The next checkpoint must directly extend the
-   highest settled receipt in its ticket ancestry and add work. A delayed
-   paying strand can delay checkpoint progress. It cannot stop RandomX.
-5. The [coinbase](../src/block/miner.rs) retains 16 miner outputs. A positive
-   prover subsidy adds a 17th output at index 16. The ticket, index and
-   public address determine the destination, which makes these rewards
-   publicly linkable. A reorganization removes a payment with its master.
+1. The [conservation prover](../src/zerosync/prover/audit.rs) starts at
+   the last paid position on each strand or the opening of the retained
+   history, whichever is later. It checks contiguous public rows through
+   the chosen endpoints. The [guest](guest/src/bin/paid_guest.rs) commits
+   to the parent ID, positions, count, beneficiary and a digest of the
+   opening and closing records. This proof stays off-chain.
+2. The ZeroSync prover verifies that contribution against local history.
+   The same guest, running its checkpoint program, verifies the prior
+   checkpoint and any contribution. One 84-byte SHA-256d header commits
+   to the previous ID, all eight tips and seals, the rewards and their
+   addresses, time, target and nonce. It adds exactly `2^bits` to a
+   320-bit work total. The two programs use distinct journal formats.
+3. Before searching for a RandomX nonce, a miner can bind the checkpoint
+   ID and two 32-bit counts to the ticket. An empty reference with zero
+   counts requests no reward. The RandomX target is independent of the
+   proof. Changing a reference changes the hash input.
+4. The [node](../src/zerosync/consensus.rs) checks the referenced tips
+   against the ticket parents and derives both counts itself. For a new
+   conservation claim, it compares the proven endpoints with its own
+   [accounting records](../src/ledger/conservation.rs). Each hash links
+   the preceding hash, strand, height, signed master ID, public inputs
+   and the public accounts before and after the master.
+5. Checkpoint number `n`, starting at 1, settles on strand
+   `(n − 1) mod 8`. Other strands can reference it. Only the first use
+   on its assigned strand settles it. A master without a reference
+   preserves the previous settlement. The next checkpoint must directly
+   extend the strongest settled receipt in its ticket ancestry.
+6. The [coinbase](../src/block/miner.rs) pays the miner in slots 0–15,
+   ZeroSync in slot 16 and conservation in slot 17. An unpaid role has
+   no extra output. The ticket, index and committed address determine
+   each prover destination. Those rewards are publicly linkable. Each
+   output rounds down separately at a reduction. A reorganization can
+   remove both payments with their master.
+
+## What conservation checks
+
+The [integer replay](../src/zerosync/protocol/money.rs) checks scheduled
+issuance, fees, prover amounts, renewal bounds, locked balances, reductions,
+expiry and room for future mining. The public inputs include the fees and
+bounds on the gross amount moved by renewals. No operator supplies a
+private balance or the actual charge as a witness to this replay. A
+tight bound or other information can still disclose a particular amount.
+
+The guest does not verify each private serial equation, signature, RandomX
+ticket or payment proof. Native nodes still do that work and enforce the
+[public monetary limits](../src/ledger/LIVE_SUPPLY.md) independently.
+Connecting the receipt to particular records depends on the proof system,
+hashes and an authentic local history. See the [conservation argument](../src/ledger/CONSERVATION.md)
+for the scope of the integer and private-credit guarantees.
 
 ## Proof storage and recovery
+
+The [compact packet](../src/zerosync/seal.rs) holds a 16-byte envelope,
+a 1,196-byte journal and one seal. The codec packs 31-bit words where
+possible and copies repeated sequences of eight or more words. The node
+reconstructs the exact original seal, checks the encoding and verifies
+the proof. A separate conservation packet never goes on the chain.
 
 The [ordered slave list](../src/block.rs) starts with payment slaves,
 then allows one proof slave and ends with the coinbase. The proof summary
@@ -95,6 +121,15 @@ It has no transactions or reward. Its 38-byte summary, 12-byte header,
 length and packet all count towards the block weight. The packet can
 exceed the payment slave target of 64 KiB, subject to the packet and
 block limits.
+
+Each strand carries the full packet the first time it references a new
+checkpoint. The console stops adding that receipt to new mining requests
+after settlement. A ticket can still refer to it explicitly.
+Reusing the active ID needs just the 32-byte ID and two
+4-byte counts in the ticket. A missing, extra or misplaced proof slave
+invalidates a block. Each node indexes a 32-byte link per retained master
+and seals one link at the cutoff. This index adds no per-payment bytes.
+See the [chain growth estimates](../BENCHMARKS.md#what-the-receipt-adds-to-the-chain).
 
 The [local proof window](../src/ledger/checkpoints.rs) defaults to
 4,320 masters per strand. At a 120-second target that is six days.
@@ -121,86 +156,83 @@ copy the original branch stays in place.
 
 ## What earns a reward
 
-Each native master counts once when a new receipt first covers it.
-For example, advances of 9, 6 and 4 masters on three strands give 19.
-One more master on any strand makes the view eligible. All 20 can also
-come from a single strand. The node uses logical heights recorded in both
-recursive statements, so crossing a native height rollover preserves the
-count. The genesis receipt and references to an already settled checkpoint
-cover zero new masters and mint nothing.
+After genesis a checkpoint must add **20 or more masters across all
+strands combined**. The optional conservation batch has its own minimum
+of 20. Both use logical heights, so native label rotation preserves
+forward progress. Each strand must advance or stand still independently.
 
-At the target rate of one master every 15 seconds network-wide, 20 masters
-take about five minutes. There is no timer or fixed batch size. A pending
-proof leaves the baseline unchanged, so a wider proof can still compete.
-Once a proof settles, the next count starts from its captured tips.
-Masters added while proving or waiting for the paying strand, including
-the settling master, already count toward the next 20. Settlements can
-therefore occur less than five minutes apart.
+| Settlement | New checkpoint rows | New conservation rows | Prover atoms in total |
+|---|---:|---:|---:|
+| Genesis | 0 | 0 | 0 |
+| First paid receipt | 21 | 20 | 41 |
+| Reference to the same receipt | 0 | 0 | 0 |
+| Next receipt, including the remaining row | 20 | 21 | 41 |
 
-One SHA-256d header binds the entire batch. Its difficulty changes how
-much work the checkpoint adds to the chain. The payment goes to the prover
-for extending verified coverage. Difficulty, nonce attempts, proof time
-and distance from the latest tips have no effect on the payout. Masters
-mined while the prover runs remain available for the next proof.
+In this example both provers end up paid for 41 masters. The second
+conservation batch can include the master that paid for the first batch.
+A checkpoint cannot cover a later master than its own ticket parents.
+A conservation batch cannot run ahead of that checkpoint.
+
+Each strand starts its next conservation batch at the greater of its
+previous conservation height and its opening boundary at the proposed
+view. A row discarded before it was checked earns nothing. A zero
+contribution advances only past such expired rows. A new claim needs
+the opening and closing records to remain available when it settles.
+
+At target speed, 20 masters take about five minutes network-wide.
+There is no timer. A pending proof leaves both baselines unchanged.
+Masters added during proving or while waiting for the assigned strand
+can count toward the next proof.
+
+## Why one receipt for two sets of positions?
+
+The two provers can finish at different heights. A checkpoint stores one
+position for each role on each strand. The checkpoint position names the
+native history. The conservation position says how far public arithmetic
+has been checked for payment. Neither position contains the wallet balances.
+
+Two separately payable receipts would let a conservation prover collect
+without waiting for a ZeroSync prover. Both would need a rule connecting
+their tips to the same native branch. The current stand-alone contribution
+has no independent settlement rule. Its parent and beneficiary are bound
+before the ZeroSync prover includes it. The [size comparison](../BENCHMARKS.md#generating-receipts)
+counts the proof bytes separately from native node snapshots.
+
+Dividing one packet across blocks would spread out the download. The node
+would need every part before it could verify the proof and issue rewards.
+A [node snapshot](../src/ledger/storage.rs) stores much more information,
+including retained native history. Two such snapshots would still require
+a shared, consistent branch on restore.
 
 ## Competing proofs
 
-Before settlement, nodes check that a pending receipt still fits the
-retained history and that the paying strand can fund the claim. A cut
-can make an unpaid receipt ineligible. The last settled checkpoint
-remains the starting point for the next proof.
-
-When two eligible proofs extend the same settled checkpoint, their
-SHA-256d work is equal. Miners and relays prefer the proof covering more
-new masters across all eight strands. For example, 500 new masters beat
-100 even when the smaller proof has the lower ID. Equal coverage goes to
-the lower checkpoint ID. Equal-work replacements earn no extra relay credit.
-
-This preference guides new tickets. A valid ticket already bound to the
-smaller proof can still settle it first. Once either proof settles, the
-other cannot replace it on that branch. Native fork choice is unchanged.
+Two eligible siblings add equal SHA-256d work. Miners and relays prefer
+more checkpoint coverage, then more conservation coverage, then the
+lower ID. Equal-work replacements earn no extra relay credit. A ticket
+bound to a smaller proof can still settle it first. After a settlement
+its siblings cannot replace it on that branch. Native fork choice stays
+with RandomX.
 
 ## Issuance in atoms
 
-The prover earns **one atom per newly covered master**. The first
-settlement on the assigned strand pays the entire sum to the address
-in the receipt. One wallet can earn both the mining and proof rewards.
+Each reward is **one atom per newly covered master**. At the target of
+5,760 masters per day across eight strands, full coverage adds 0.576
+XAD per day for conservation alongside 0.576 XAD for ZeroSync. These
+are issuance rates averaged over time. Actual payments arrive in
+batches and depend on settlement. Fees transfer existing funds.
 
-| New masters across all strands | Prover atoms | Prover XAD |
-|---:|---:|---:|
-| 0 | 0 | 0.0000 |
-| 1–19 | Ineligible | — |
-| 20 | 20 | 0.0020 |
-| 41 | 41 | 0.0041 |
-| 5,760 (one target day) | 5,760 | 0.5760 |
-| 8 × 345,600 (16 months) | 2,764,800 | 276.4800 |
-| 8 × 691,200 (first subsidy interval) | 5,529,600 | 552.9600 |
-
-For example, suppose the only settled receipt covers genesis and all
-eight strands reach the first cutoff. The next proof at exactly those
-tips earns 552.96 XAD in a single payment. Discarding the older half
-of each strand leaves its logical height intact. If proving starts late,
-settle the zero-reward genesis receipt first. The actual count includes
-any additional masters in the captured tips.
-
-The full batch earns a reward even above the minimum. The
-[guest height encoding](../src/zerosync/protocol.rs)
-limits one step from genesis to 2,419,200 masters per strand, at most
-19,353,600 atoms across eight strands. After rotation the guest can
-distinguish less than one full four-period cycle between successive
-rotating positions. A long pause spanning an entire cycle can lose
+The [guest](../src/zerosync/protocol.rs) can count up to 2,419,200
+masters per strand in one step from genesis. The two claims **together**
+can be at most 19,353,600 atoms. The node [reserves](../src/ledger/pools.rs)
+the remaining miner subsidies through the next cutoff under the
+184,467,440,737-atom ceiling per strand. At each cut, it leaves room
+for 345,600 mining subsidies plus one maximum combined award. An offer
+that does not fit cannot settle. Neither claim can be partially paid.
+After rotation, an entire four-period lap between checkpoints can lose
 coverage information. Do not rely on indefinite catch-up.
 
-`pool STRAND HEIGHT` shows both allocations and `supply STRAND` audits the
-two retained issuance totals. Fees come from withdrawals. The
-[public replay](../src/ledger/pools.rs) protects the 184,467,440,737-atom
-ceiling per strand by reserving all remaining miner subsidies through
-the next cutoff. If the full payment cannot fit, the local miner leaves
-the receipt out. The proof can settle later if it is still eligible.
-There is no partial payment. At a cut, the reserve covers the next
-345,600 mining subsidies plus space for one maximum-span proof.
-This additional reserve can increase the reduction applied to retained
-funds when the strand is close to capacity.
+Use `pool STRAND HEIGHT` to see the individual amounts. The
+`supply STRAND` report shows each role’s retained issuance.
 
 ## Mempool and relay
 
@@ -217,8 +249,7 @@ sync can earn credit for increasing the receiver's verified work. One sync
 counts at most one block-delivered advance. Replays and equal-work ties
 earn nothing. A simulated hour without improvement expires the score.
 Disconnecting clears the link. A forwarder can earn relay credit without
-being the prover. Only the address committed by the proof receives the
-prover payment. Peer scores never enter block validation or fork choice.
+being the prover. The two awards go to the addresses in the receipt. Peer scores never enter block validation or fork choice.
 
 ## Fresh node bootstrap
 
@@ -258,10 +289,9 @@ validation pins. Initialized nodes keep native fork choice and ordinary
 
 ## Timing and limits
 
-[Measured v17 samples](../BENCHMARKS.md#generating-receipts) cover
-20 and 21 new masters from the same settled genesis receipt. Each
-verified packet paid the full miner subsidy plus a separate prover
-award when presented to an eligible paying strand. A short proof run
+The [measured v18 run](../BENCHMARKS.md#generating-receipts) checked
+20 masters in a 210,512-byte off-chain proof. A single 210,583-byte
+checkpoint paid 20 atoms to each prover alongside the full miner subsidy. A short proof run
 cannot predict the cost of replaying a complete retained period.
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
@@ -273,10 +303,10 @@ timestamps. The target does not directly adjust the CPU cost of recursion.
 Masters added during proving can earn a reward in the next checkpoint.
 Producing the first proof does not guarantee settlement. The miner
 selects a receipt and binds it to a ticket. The signed 20-master sample
-occupies 384,338 bytes, including one 280,480-byte genesis proof slave.
+occupies 315,200 bytes, including one 211,342-byte genesis proof slave.
 Each of the eight strands can require its own copy of a receipt.
 
-The guest checks SHA-256d linkage, work and the committed view. Nodes still
+The guest checks SHA-256d linkage, work, the view and any public replay. Nodes still
 validate native ancestry, RandomX, signatures, payments and fees. A receipt
 cannot reconstruct the ledger. External replay of referenced proofs needs
 the other strands via `Replay::verify_against`.

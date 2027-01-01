@@ -3,6 +3,9 @@
 use crate::codec::{Decode, Encode, Reader};
 use crate::{Error, RING_SIZE, Result, require};
 
+mod rewards;
+pub use rewards::ProofRewards;
+
 /// Last master of the preceding 16-month interval, or genesis.
 pub(crate) fn previous_period(height: u64) -> u64 {
     height.saturating_sub(1) / RETAIN * RETAIN
@@ -143,8 +146,8 @@ impl SpendAges {
     }
 }
 pub const MIN_BLOCK_OUTPUTS: usize = 16;
-/// One atom per newly covered master. A single guest step can advance
-/// each strand by at most MAX_HEIGHT, even across a label rollover.
+/// Shared ceiling for both prover rewards in one master. A checkpoint
+/// alone can advance every strand by MAX_HEIGHT, even over a rollover.
 pub const MAX_PROVER_REWARD: u64 = STRANDS as u64 * MAX_HEIGHT;
 
 /// One atom per master gives ticket coverage and public issuance the same
@@ -154,6 +157,7 @@ pub(crate) fn valid_checkpoint_amount(amount: u64) -> bool {
 }
 
 pub const PROVER_INDEX: u32 = MIN_BLOCK_OUTPUTS as u32;
+pub const CONSERVATION_INDEX: u32 = PROVER_INDEX + 1;
 // Before the first subsidy matures, the coinbase supplies all outputs.
 pub const BOOTSTRAP_HEIGHTS: u64 = REWARD_AGE;
 pub const BOOTSTRAP_OUTPUTS: usize = MIN_BLOCK_OUTPUTS;
@@ -232,7 +236,7 @@ impl GenesisBlock {
     }
 
     pub fn id(&self) -> crate::Hash {
-        let domain: &[u8] = b"genesis/paid-checkpoints/v3";
+        let domain: &[u8] = b"genesis/paid-checkpoints/v4";
         crate::crypto::hash(domain, &[&self.bytes()])
     }
 }

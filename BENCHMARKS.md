@@ -34,7 +34,8 @@ The consensus minimum for an ordinary payment remains one atom.
 The test replays the 20-master checkpoint batch on seven strands,
 then mines 60 RandomX masters on strand 1. Each row starts from
 the same ledger and spends mature rewards in its own block at height 61.
-The 2 → 2 case also exercises checkpoint settlement and block expansion.
+The 2 → 2 block settles both prover rewards. Even with the combined
+receipt, it fits in the 300,000-byte base block allowance at work level zero.
 The timers printed by the test measure wallet creation and validation
 of the decoded transaction. They exclude relay, mining, block acceptance
 and synchronization. The 1 → 1 payment includes first-use setup.
@@ -178,30 +179,31 @@ cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_
 
 ## ZeroSync
 
-The following [recorded version 3 measurements](zerosync/PAID.md#timing-and-limits)
+These [local measurements](zerosync/PAID.md#timing-and-limits)
 separate capture, proving, receipt verification and native replay. Each
 operation answers a different performance question.
 
 ### Capture and restore
 
-The v16 timing example starts with 20 masters and a settled genesis
-receipt. The native snapshot occupied **384,602 bytes** plus **512 bytes**
-for validation pins. The release test suite was running on a separate
-worker during this measurement.
+The v18 timing example starts with 20 masters and a settled genesis
+receipt. The native snapshot occupied **315,464 bytes** plus **512 bytes**
+for validation pins. A second worker was running release tests or
+building the default node during this measurement.
 
 | Operation | Time | Sample |
 |---|---:|---|
-| Capture all eight tips for proving | 417 µs | Median of 101 runs |
-| Encode the native snapshot in RAM | 208.96 ms | Median of 101 runs |
-| Restore and validate the snapshot | 5.45 s | Single run |
-| Import and verify the successor receipt | 42.77 ms | Single run |
+| Capture all eight tips for proving | 418 µs | Median of 101 runs |
+| Prepare the public inputs for 20 conservation rows | 4.43 ms | Median of 101 runs |
+| Encode the native snapshot in RAM | 203.42 ms | Median of 101 runs |
+| Restore and validate the snapshot | 5.40 s | Single run |
+| Import and verify the combined successor receipt | 48.84 ms | Single run |
 
 ### Fresh node sync
 
-**Median 6.332 seconds for 21 masters across all eight strands.** The
-proof covered 20 masters on seven strands. Strand 1 settled it with the
-21st master. Five fresh receivers each used one local peer and a warm
-RandomX engine.
+**Median 6.221 seconds for 21 masters across all eight strands.** The
+combined v18 receipt covered 20 masters on seven strands. Strand 1
+settled it and paid both provers with the 21st master. Each of five
+fresh nodes used one local peer and a warm RandomX engine.
 
 The timer included receipt verification and replay through all eight
 tips. It excluded setup, mining and proof generation. This short history
@@ -211,7 +213,60 @@ production-length cutoff remains unmeasured.
 
 ### Generating receipts
 
-Each pair uses one CPU core and the same settled genesis receipt.
+The v18 CPU run produced a separate proof of conservation and verified
+it inside the next checkpoint. The last two rows show competing
+checkpoints from the same parent. A paying master includes just the
+winning packet.
+
+| v18 work | New masters | Proving | User cycles | Packet bytes |
+|---|---:|---:|---:|---:|
+| Unpaid genesis | 0 | 274.72 s | 47,826 | 211,326 |
+| Conservation contribution, off-chain | 20 | 468.47 s | 169,062 | 210,512 |
+| Combined checkpoint | 20 + 20 | 464.01 s | 74,249 | 210,583 |
+| Wider sibling using the same contribution | 21 + 20 | 456.46 s | 74,249 | 211,061 |
+
+The 20 + 20 run covered the same 20 masters twice, once per role.
+The SHA-256d search took 0.28 seconds. The settling block measured
+216,406 bytes with its signed master, proof slave and coinbase. It paid
+264,000 atoms to the miner and 20 atoms to each prover. The first
+conservation proof and the combined receipt were produced in sequence.
+The wider sibling checked one more master after 0.45 seconds of nonce
+search. Its 216,884-byte block paid 21 atoms to ZeroSync and 20 to
+conservation on a separate local branch.
+
+A second run continued from the 21 + 20 settlement. It added 20 masters,
+including the master that paid for the first batch. Conservation caught
+up by checking those 20 and the one outstanding master. The new receipt
+paid **20 + 21**. An immediate repeat paid zero and occupied 5,191 bytes.
+After snapshot restore the two provers had earned 41 atoms each across
+the branch, with 43 native masters mined and 41 covered by each role.
+
+| Work on the next batch | Proving | User cycles | Packet bytes |
+|---|---:|---:|---:|
+| Conservation, 21 public rows | 443.29 s | 174,624 | 209,968 |
+| Combined, 20 checkpointed masters and 21 rows | 455.58 s | 74,071 | 211,031 |
+| ZeroSync alone, same parent and tips | 373.07 s | 57,891 | 211,276 |
+
+**One receipt or two?** On the same eight tips, the ZeroSync-only packet
+and the conservation contribution totaled **421,244 bytes**. The combined
+packet was **211,031 bytes**, 49.9% smaller. This compares the two existing
+files with the combined packet. An independently payable second receipt
+would also need its own settlement rules and framing.
+
+The ZeroSync-only block measured 216,810 bytes. The combined block
+measured 216,854. The second payment added a 289-byte output and the
+compressed receipt happened to shrink by 245 bytes. Packet size varies,
+so the 44-byte difference between these two blocks is specific to this
+sample. The ZeroSync-only branch paid 20 atoms, left 22 public rows
+unpaid and did not displace the settlement on the other branch.
+
+For a separate encoding comparison, the [compact codec](src/zerosync/seal.rs)
+repacked an existing v17 sample from 280,462 to 210,806 bytes, restoring
+all 55,667 original seal words. This measures a **24.8% reduction** on
+the same input. v18 nodes reject old packets.
+
+Earlier measurements follow. Each pair used one CPU core and the same
+settled genesis receipt.
 The v17 prover ran at low priority while a second worker checked tests
 or Lean proofs. Every run verified the full 264,000-atom miner payment
 and a separate prover payment of one atom per newly covered master.
@@ -228,13 +283,62 @@ covers all eight tips. These samples give no steady-state proving rate.
 The batches contain no renewals. The ZeroSync packet is separate from
 the renewal proofs in a transaction and its master.
 
+### Spending both rewards
+
+In a separate v18 run, one wallet earned 20 atoms for each role in a
+single coinbase. It saw 40 atoms immediately and could spend zero.
+After [60 confirmations](src/node/MATURITY.md), a single Send spent
+both outputs. The recipient received 39 atoms and the miner collected
+one atom in fees. The **14,477-byte** payment had two inputs and one
+output, the same size as any ordinary payment of that shape.
+
+The CPU prover produced a 209,341-byte contribution and a 211,503-byte
+combined receipt. The test recorded the 61 signed blocks on the paying
+strand and checked that a new request could reconstruct all 61 public
+rows. Replay the saved blocks without running a prover with this command.
+
+```sh
+cargo test --release --jobs 1 --offline --locked --features zerosync-prover \
+  --test rolling_proof replay_spend_of_the_two_reward_slots
+```
+
+### What the receipt adds to the chain
+
+The measured 20 + 20 example adds **211,215 bytes** to a quiet master
+of 5,191 bytes. That is one 210,583-byte packet, 54 bytes of summary and
+framing, and two 289-byte rewards. Every normal ticket already reserves
+40 bytes for the ID and counts. A contribution adds no second proof slave.
+
+The following estimates hold that packet size fixed and assume 5,760
+masters a day, full coverage, two unreduced awards per settlement, and
+no competing receipts on other strands. MB is decimal. Only the first
+batch size was measured in this example.
+
+| Masters per settlement | One copy per batch | A copy on all eight strands |
+|---:|---:|---:|
+| 20 | 60.83 MB/day | 485.47 MB/day |
+| 100 | 12.17 MB/day | 97.09 MB/day |
+| 500 | 2.43 MB/day | 19.42 MB/day |
+
+For each row, divide 5,760 by the batch size and multiply by
+`copies × (210,583 + 54) + 578`. The console stops attaching a
+checkpoint once it has settled. Before settlement, other strands can
+carry a copy. Competing offers, reward reductions and local pruning
+change the result. These estimates exclude payments, baseline masters,
+peer relay and the operator's off-chain proof exchange.
+
+The [local index](src/ledger/conservation.rs) stores a 32-byte link
+per retained master. The links alone take 88.47 MB at 345,600 masters
+per strand across eight strands and about 176.95 MB just before a
+simultaneous cutoff. They are rebuilt on replay. The sealed opening
+stores one 32-byte link per strand.
+
 ### Pruning a proof slave
 
-The retention test places a 280,464-byte
-genesis packet in a slave and supersedes it. The original slot occupies
-280,480 bytes with its header and length. After pruning, its local record
-uses 956 bytes, including the 940-byte public journal. This saves **279,524
-bytes** of encoded ledger data for that slot. Snapshot framing, validation
+The v18 genesis packet occupies 211,326 bytes. Its slave occupies
+211,342 bytes with the header and length. After pruning, its local record
+uses 1,212 bytes, including the 1,196-byte public journal. This saves
+**210,130 bytes** of encoded ledger data for that slot. Snapshot framing, validation
 pins and the signed master are outside this comparison.
 
 The default window is 4,320 masters per strand. To exercise the exact
@@ -252,23 +356,26 @@ choose the command for the operation you want to measure.
 | Command | Scope |
 |---|---|
 | `./zerosync/run.sh timings` | Capture, snapshot, restore, receipt import and eight-strand sync |
-| `./zerosync/run.sh demo` | Verify saved receipts and check the miner and prover payments |
+| `./zerosync/run.sh demo` | Verify saved receipts and check all three payments |
 | `./zerosync/run.sh prove-demo` | Generate genesis and a 20-master successor with disposable wallets |
 | `./zerosync/run.sh test` | Run the focused paid checkpoint checks |
 
 ## Test suite
 
-This command includes ignored checks such as the four ordinary payments.
-It skips benchmarks matching `benchmark` and the radix parameter generator.
+This command replays the archived receipts and runs the longer payment,
+packing and pruning tests. It skips the separate benchmark, parameter
+generators and the three CPU jobs that create new proof fixtures.
 
 ```sh
 cargo test --release --locked --offline --all-targets --all-features -- \
-  --include-ignored --skip benchmark --skip generate_radix_parameters --test-threads=2
+  --include-ignored --skip benchmark --skip generate_radix_parameters \
+  --skip record_rolling --skip record_checkpoint_only --skip spend_both_roles --test-threads=2
 ```
 
 | Checks under `tests/unit/` | Coverage |
 |---|---|
-| Master pools<br>`pool/mod.rs` and `ledger/pools/tests.rs` | One-Send renewals, optional limits, miner and ZeroSync rewards, replay and expiry |
+| Master pools<br>`pool/mod.rs` and `ledger/pools/tests.rs` | One-Send renewals, optional limits, miner and both prover rewards, replay and expiry |
+| Public accounts<br>`ledger/conservation.rs` | Compare native and guest arithmetic at each of 2,419,300 simulated positions, including renewals, staggered rewards and height rollover |
 | Payment privacy<br>`transaction/tests/privacy.rs` | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory range proofs and rejection of obsolete encodings |
 | Relay<br>`node/admission/tests.rs` | Signed payments with reserved bytes to simulate full queues |
 | Block packing<br>`block/packing/tests.rs` | The work level at each payment's last byte |
@@ -277,6 +384,8 @@ cargo test --release --locked --offline --all-targets --all-features -- \
 | Renewals<br>`transaction/renewal.rs` | All 16 source positions, two independent renewals on a RandomX ticket, conversion, backup recovery and pruning at a synthetic boundary |
 | Public accounting<br>`ledger/trail/tests.rs` | Funding constraints and the limits of separate observers' information |
 
-Synthetic boundaries exercise cutoff rules without mining years of
-history. Passing these checks leaves the [security assumptions](README.md#security-and-privacy-limits)
+The long accounting test calls both implementations directly on the
+same rows. It crosses the first height rollover and checks another
+100 positions. No mining or proof generation enters that comparison.
+Passing these checks leaves the [security assumptions](README.md#security-and-privacy-limits)
 and [discarded-history trust requirement](README.md#what-happens-at-a-cut) in place.

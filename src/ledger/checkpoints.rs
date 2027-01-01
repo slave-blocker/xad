@@ -3,7 +3,7 @@
 use super::{Ledger, Stored};
 use crate::block::{SignedMaster, Slave};
 use crate::codec::Encode;
-use crate::protocol::{HISTORY_LIMIT, TARGET_SECONDS, distance, previous_period};
+use crate::protocol::{HISTORY_LIMIT, ProofRewards, TARGET_SECONDS, distance, previous_period};
 use crate::zerosync::{Checkpoint, ReceiptRef, Statement};
 use crate::{Error, Result, require};
 
@@ -132,12 +132,12 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn claim_amount(&self, proof: &Statement, covered: u64) -> u64 {
+    pub(crate) fn claim_amount(&self, proof: &Statement, covered: ProofRewards) -> ProofRewards {
         let settled = self.settled_statement().map_or(0, Statement::checkpoints);
         if self.strand == proof.paying_strand() && settled < proof.checkpoints() {
             covered
         } else {
-            0
+            ProofRewards::default()
         }
     }
 
@@ -149,7 +149,9 @@ impl Ledger {
         let id = block.checkpoint_id();
         if id == [0; 32] {
             require(
-                receipt.is_none() && block.checkpoint_coverage() == 0 && block.prover_reward() == 0,
+                receipt.is_none()
+                    && block.paid_ticket().covered.total() == 0
+                    && block.prover_reward() == 0,
                 "invalid empty checkpoint",
             )?;
             return Ok(None);
@@ -172,7 +174,7 @@ impl Ledger {
             )?;
         }
         require(
-            self.claim_amount(proof, block.checkpoint_coverage()) == block.prover_reward(),
+            self.claim_amount(proof, block.paid_ticket().covered) == block.proof_rewards(),
             "wrong checkpoint issuance",
         )?;
         Ok(Some(proof))

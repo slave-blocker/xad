@@ -1,9 +1,9 @@
-//! One paid checkpoint per recursion. The beneficiary is inside the
-//! proof of work as well as the public journal.
+//! A single proof of work binds both beneficiaries and the monetary replay.
+use super::conservation::{AUDIT_LEN, Audit};
 use super::*;
 
 pub const ADDRESS: usize = 152;
-pub const PAID_LEN: usize = JOURNAL_LEN + ADDRESS;
+pub const PAID_LEN: usize = JOURNAL_LEN + ADDRESS + AUDIT_LEN;
 
 /// Minimum combined advance from a settled receipt to its paid successor.
 pub const MIN_CHECKPOINT_MASTERS: u64 = 20;
@@ -34,8 +34,22 @@ pub fn paid_coverage(
     Ok(covered)
 }
 
+pub fn payments(view: &View, network: &Hash, payee: &[u8; ADDRESS], audit: &Audit) -> Hash {
+    let mut data = [0; 32 + ADDRESS + AUDIT_LEN];
+    data[..32].copy_from_slice(&view.fingerprint(network));
+    data[32..32 + ADDRESS].copy_from_slice(payee);
+    data[32 + ADDRESS..].copy_from_slice(&audit.bytes());
+    sha256d(&data)
+}
+
 impl State {
-    pub fn paid_template(&self, view: &View, time: u64, payee: &[u8; ADDRESS]) -> Result<Header> {
+    pub fn paid_template(
+        &self,
+        view: &View,
+        time: u64,
+        payee: &[u8; ADDRESS],
+        audit: &Audit,
+    ) -> Result<Header> {
         let mut header = if self.count == 0 {
             ensure!(
                 view == &self.last.view && time == 0,
@@ -49,16 +63,18 @@ impl State {
             paid_coverage(&self.last.view.heights, &view.heights).map_err(anyhow::Error::msg)?;
             self.template(view, time)?
         };
-        let mut data = [0; 32 + ADDRESS];
-        data[..32].copy_from_slice(&view.fingerprint(&self.network));
-        data[32..].copy_from_slice(payee);
-        header[..4].copy_from_slice(b"XAD3");
-        header[36..68].copy_from_slice(&sha256d(&data));
+        header[..4].copy_from_slice(b"XAD4");
+        header[36..68].copy_from_slice(&payments(view, &self.network, payee, audit));
         Ok(header)
     }
 
-    pub fn paid_append(&mut self, record: Record, payee: &[u8; ADDRESS]) -> Result<()> {
-        let expected = self.paid_template(&record.view, record.timestamp(), payee)?;
+    pub fn paid_append(
+        &mut self,
+        record: Record,
+        payee: &[u8; ADDRESS],
+        audit: &Audit,
+    ) -> Result<()> {
+        let expected = self.paid_template(&record.view, record.timestamp(), payee, audit)?;
         ensure!(
             record.header[..80] == expected[..80],
             "wrong paid checkpoint"
@@ -82,10 +98,16 @@ impl State {
         Ok(())
     }
 
-    pub fn paid_journal(&self, image: Hash, payee: &[u8; ADDRESS]) -> [u8; PAID_LEN] {
+    pub fn paid_journal(
+        &self,
+        image: Hash,
+        payee: &[u8; ADDRESS],
+        audit: &Audit,
+    ) -> [u8; PAID_LEN] {
         let mut out = [0; PAID_LEN];
         out[..JOURNAL_LEN].copy_from_slice(&self.journal(image));
-        out[JOURNAL_LEN..].copy_from_slice(payee);
+        out[JOURNAL_LEN..JOURNAL_LEN + ADDRESS].copy_from_slice(payee);
+        out[JOURNAL_LEN + ADDRESS..].copy_from_slice(&audit.bytes());
         out
     }
 }

@@ -97,11 +97,11 @@ case "$command" in
     test)
         # Exercise the request threshold without running a CPU prover.
         release+=(--features zerosync-prover)
-        cargo test "${release[@]}" --lib -- paid_ zerosync::tests ledger::checkpoints::tests \
+        cargo test "${release[@]}" --lib -- paid_ zerosync:: ledger::conservation ledger::checkpoints::tests \
             reward_split_covers node::templates:: relay::peer_observations \
             ledger::live::tests immature_reward_slots_round wallet::scan::tests:: \
             lid_wallet_checks_real_ticket_against_its_own_node
-        exec cargo test "${release[@]}" --test paid_checkpoint
+        exec cargo test "${release[@]}" --test paid_checkpoint --test rolling_proof
         ;;
     guest) build_guest ;;
     shell)

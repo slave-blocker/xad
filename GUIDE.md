@@ -2,7 +2,7 @@
 
 [Back to XAD](README.md) · [Benchmarks and tests](BENCHMARKS.md)
 
-The examples use the v17 node. Start with [a fresh local chain](#build-and-run).
+The examples use the v18 node. Start with [a fresh local chain](#build-and-run).
 The first session needs no wallet. The payment and renewal examples assume
 you already have mature test funds on the selected strand.
 
@@ -78,7 +78,7 @@ cargo test --release --locked --offline --jobs 1 --lib wallet_to_block -- --igno
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. Upgrade every node together. Each node requires the v17 master
+> chain. Upgrade every node together. Each node requires the v18 master
 > format, dedicated proof slaves for new checkpoints and the
 > [current verifier](zerosync/PAID.md). Keep old snapshots, validation
 > pins and wallets with pending swaps separate.
@@ -98,7 +98,7 @@ cargo build --release --locked --offline
 ./target/release/xad shell
 ```
 
-The console uses `.xad-expiry/master-pools-v17/`. Node 0 starts with mining off. You can try these commands without a wallet.
+The console uses `.xad-expiry/master-pools-v18/`. Node 0 starts with mining off. You can try these commands without a wallet.
 
 | At the `xad>` prompt | What to look for |
 |---|---|
@@ -170,7 +170,7 @@ flow with test funds, run the [wallet-to-block test](#transaction-sizes).
    payments enter mining templates.
 3. The miner packs payments into *slave blocks*. A signed *master block*
    commits to each slave's hash, payment count and ordered key images.
-   The final slave carries the coinbase that pays the miner and any prover.
+   The final slave carries the coinbase that pays the miner and any eligible provers.
 4. Receiving nodes check the ticket, master signature, slave bodies,
    spends, proofs and public balances. Bob can see the payment before it
    [matures](#when-can-i-spend-it).
@@ -258,10 +258,10 @@ on each strand allow no ordinary payments. This startup rule runs once.
 | First 691,200 masters | 26.4000 XAD | 19,008 | 152,064 |
 | Every master thereafter | 0.6000 XAD | 432 | 3,456 |
 
-A single coinbase splits the subsidy and miner
-fees across **16 outputs** as evenly as whole atoms allow. A positive
-[prover reward](#who-gets-paid-for-a-proof) adds a 17th output for the
-address in the proof. The table counts only miner subsidies.
+A single coinbase splits the subsidy and fees across **16 miner
+outputs** as evenly as whole atoms allow. A paid checkpoint adds a
+17th output for ZeroSync. A paid conservation batch adds an 18th.
+The table counts only miner subsidies.
 
 ### When can I spend it?
 
@@ -392,7 +392,7 @@ can check `locked amount = new credit + fee`.
 <details>
 <summary>🔐 Wallet files and recovery</summary>
 
-Keep `.xad-expiry/master-pools-v17/` private. The [wallet](src/wallet/vault.rs) stages
+Keep `.xad-expiry/master-pools-v18/` private. The [wallet](src/wallet/vault.rs) stages
 encrypted data in `.pending` before replacing `.current` and keeps one
 `.previous` backup. An interrupted save can leave a staging file that
 blocks another save. Preserve all three files. A backup can lack recent
@@ -405,32 +405,41 @@ blocks another save. Preserve all three files. A backup can lack recent
 
 A checkpoint records all eight tips, their positions and period seals.
 A prover mines a SHA-256d header linked to the preceding checkpoint.
-A recursive proof verifies the link and carries forward the cumulative
-work. Nodes check the recorded tips against the history named by the
-mining ticket. RandomX still selects the strand and determines native
+A recursive proof verifies the link, carries forward the cumulative
+work and can include a proof of the public pool arithmetic. Nodes check
+the recorded tips against the history named by the mining ticket. RandomX still selects the strand and determines native
 [fork choice](src/node/choice.rs).
 
-**Measured on a short history.** In five [fresh-node runs](BENCHMARKS.md#fresh-node-sync),
-the median time to sync 21 masters across eight strands was **6.332 seconds**.
+In five [v18 fresh-node runs](BENCHMARKS.md#fresh-node-sync), the median
+time to sync 21 masters across eight strands was **6.221 seconds**.
 Each run used one local peer and a warm RandomX engine. The timer covered
 receipt verification and native replay. It excluded mining and proof
 generation. A full post-cut history remains unmeasured.
 
 ### Who gets paid for a proof?
 
-After the unpaid genesis receipt, a proof must cover **at least 20 new
-masters across all strands combined**. Settlement pays the address in the
-proof **one atom per newly covered master**, once. A proof covering 23 earns
-23 atoms. A repeat reference earns zero. The miner keeps the usual subsidy
-and miner fees.
+After the unpaid genesis receipt, a checkpoint must cover **at least
+20 new masters across all strands combined**. A conservation batch also
+needs at least 20. Each prover earns one atom per new master in its own
+batch. The miner keeps the entire subsidy and fees.
+
+Suppose ZeroSync covers 23 masters and the conservation prover checks 20.
+Their rewards are 23 and 20 atoms. The remaining three can join a later
+batch while the underlying records are still available. A checkpoint
+without a conservation batch pays only the ZeroSync prover. Reusing an
+already settled checkpoint pays neither prover.
+
+One wallet can collect both rewards. In a [local run](BENCHMARKS.md#spending-both-rewards)
+it received 20 atoms twice, waited for 60 confirmations, then sent
+39 atoms in one payment and paid a one-atom fee.
 
 Checkpoint `n` settles on strand `(n − 1) mod 8`, starting at `n = 1`.
 A reorganization can remove its payout. Mining can continue without
 a proof. Masters after the captured tips count toward the next proof.
 
-When eligible proofs compete, nodes prefer greater coverage and then
-the lower checkpoint ID. A previously bound ticket can settle the smaller
-proof first. [Peer reputation](zerosync/PAID.md#mempool-and-relay) compares
+For equal-work siblings, nodes prefer greater checkpoint coverage, then
+more conservation work, then the lower checkpoint ID. A ticket signed
+earlier can settle the smaller proof first. [Peer reputation](zerosync/PAID.md#mempool-and-relay) compares
 public payment queues and uses verified checkpoint advances to break ties.
 Private relay traffic stays out of that comparison.
 
@@ -438,8 +447,11 @@ Private relay traffic stays out of that comparison.
 
 The first reference on each strand includes the full receipt in a
 [dedicated slave](src/block/checkpoint.rs) before the coinbase. The
-[signed master](src/block.rs) commits to its bytes. Reusing the current
-checkpoint requires a 32-byte ID and an 8-byte coverage count.
+console stops including the receipt in new mining requests after settlement.
+The [signed master](src/block.rs) commits to its bytes. Reusing the current
+checkpoint requires a 32-byte ID and two 4-byte counts. The standalone
+conservation proof stays off-chain. Nodes keep one 32-byte link in memory
+per retained master to compare the proof with their own public accounts.
 
 Nodes keep proof slaves for **4,320 masters per strand** by default,
 about six days at target. [Retention rules](src/ledger/checkpoints.rs)
@@ -465,7 +477,20 @@ or a locally pinned snapshot.
 Use `zerosync` to inspect coverage and `save NAME` for a native snapshot
 and validation pins. With the [CPU prover installed](zerosync/README.md#run-it),
 launch `./zerosync/run.sh shell` and run `zerosync prove WALLET` with an
-open wallet. Proving is manual. [Checkpoint rules and payouts](zerosync/PAID.md)
+open wallet for the genesis proof. After it settles and 20 masters have
+accumulated, the two operators can use separate wallets.
+
+```text
+zerosync conserve alice batch1 20
+zerosync prove bob batch1
+zerosync
+```
+
+Alice prepares `batch1.audit` with her public payout address. Bob checks
+that file against the same settled parent and includes it in his next
+proof. A new settlement can make a pending file stale. Run
+`zerosync prove bob` to produce a checkpoint alone. Proving is manual.
+[Checkpoint rules and payouts](zerosync/PAID.md)
 
 <a name="supply-and-storage"></a>
 ## 🧮 Public supply and local storage

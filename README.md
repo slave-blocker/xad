@@ -8,18 +8,19 @@
 **XAD is a Monero-inspired node and wallet written in Rust.** Every node
 follows eight parallel blockchains called *strands*. You can run several
 nodes, connect them, mine blocks and send payments in one local process.
-The console opens no network sockets.
+The ordinary console simulates peer links in memory. The optional CPU
+prover connects to a local helper over loopback.
 
 - 📨 **Pay an offline recipient.** Each input puts the real source in a ring with 15 decoys. The recipient scans for the payment later.
 - ⛏️ **Mine across eight strands.** The last three bits of a successful RandomX ticket select the strand. Each strand targets one master block every two minutes.
 - ✂️ **Renew before expiry.** Each strand periodically discards old blocks. Renew an old receipt privately on your own before the cutoff.
 - 🧮 **Check the supply.** Anyone can check issuance and balance ranges in whole atoms. Wallets decrypt their own amounts.
 
-[Run XAD](#build-and-run) · [Payment sizes](#transaction-sizes) · [Node and wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md) · [Security limits](#security-disclaimer)
+[Run XAD](#build-and-run) · [Rewards](#who-gets-paid) · [Payment sizes](#transaction-sizes) · [Node and wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md) · [Security limits](#security-disclaimer)
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. The v17 node rejects older masters. Keep old snapshots,
+> chain. The v18 node rejects older masters. Keep old snapshots,
 > validation pins, payment bodies and wallets with pending swaps separate.
 > Use the same version on every node in a test network.
 
@@ -29,7 +30,7 @@ Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
 On x86-64 Ubuntu 24.04 or Linux Mint 22, install the system dependencies
 with `sudo apt install git build-essential librandomx-dev`.
 
-The console keeps its data under `.xad-expiry/master-pools-v17/`.
+The console keeps its data under `.xad-expiry/master-pools-v18/`.
 Build it from the repository root. If the
 [locked dependencies](Cargo.lock) are already cached, you can add
 `--offline` to the build command.
@@ -64,8 +65,6 @@ inputs cover the outputs and fee. A renewal moves the same hidden
 amount out of the old pool and into the current one. A miner can
 update both commitments from the signed payments alone.
 
-**Only miners and qualifying ZeroSync provers earn rewards.** Miner
-fees are public. The master pays nothing for a conservation proof.
 The public accounting tracks a range for each pool. A decoy worth
 200 atoms no longer makes a 100-atom renewal spend 200 atoms of
 public backing. Tight capacity can still prevent a renewal.
@@ -78,15 +77,45 @@ The [conservation argument](src/ledger/CONSERVATION.md) explains the
 checks and their assumptions.
 
 The [local research archive](#local-tests-and-research) includes the
-illustrated serial report and the v17 proofs in
+illustrated serial report and the v18 proofs in
 `research/zero-knowledge-pools/`. One proof checks the public counters
 using integers alone. A second connects the credits to those counters
 using the payment equations and the records of the validated branch.
 
+## Who gets paid?
+
+One coinbase can pay three people. **Sending still takes one action.**
+The provers work from public records after the payments have confirmed.
+
+| Role | Work | Reward |
+|---|---|---|
+| Miner | Finds a RandomX ticket and signs the master | 26.4 XAD through height 691,200 on that strand, then 0.6 XAD, plus fees |
+| ZeroSync prover | Links the eight strand tips to the previous checkpoint | 1 atom per newly checkpointed master |
+| Conservation prover | Replays the public pool arithmetic for a batch of masters | 1 atom per newly checked master |
+
+For example, the first paid checkpoint covers **20 masters** and includes
+conservation work for the same 20. With no fees, its settling block pays
+**264,000 + 20 + 20 = 264,040 atoms**. One XAD is 10,000 atoms.
+Conservation is paid in **that same coinbase**, only if its proof was
+included. ZeroSync can settle alone. Reusing the checkpoint pays neither
+prover a second time.
+
+The two counts can differ. The conservation prover can catch up while
+the records remain available. In a [measured run](BENCHMARKS.md#generating-receipts)
+ZeroSync combined both proofs into **one 210,583-byte receipt**. The first
+use on each strand carries the full packet. Reusing the active checkpoint
+needs only its ID and two counts, 40 bytes in the ticket.
+
+The prover addresses, fees and rewards are public. The conservation
+prover sees the same balance ranges as anyone replaying the chain.
+It needs no private amounts. A range can sometimes narrow to a single
+value. Every node still checks payments, public bounds and rewards.
+[How to prove and claim a reward](zerosync/PAID.md#try-it)
+
 ## Transaction sizes
 
-The v17 node keeps the **v15 payment format**. Plain payments have four fixed signed
-lengths, including every mandatory proof and signature. Change counts as
+The v18 node keeps the **v15 payment format**. Plain payments have
+four fixed signed lengths, including every mandatory proof and signature. Change counts as
 an output. Sending a different amount with the same shape keeps the same
 size.
 
@@ -96,6 +125,11 @@ size.
 | 1 → 2 | 14,658 | 1 atom |
 | 2 → 1 | 14,477 | 1 atom |
 | 2 → 2 | 18,720 | 2 atoms |
+
+**Why does a payment still need its own proof?** The node has to check
+a payment as soon as it arrives. In a one-input, one-output payment,
+7,918 bytes prove funding. A later checkpoint replays public accounting
+for confirmed masters. It cannot replace the sender’s proof.
 
 A two-input, two-output payment saves 1,383 bytes compared with v14.
 The [new proof tables](src/transaction/fail_stop/funding/parameters.rs) add 97,248 bytes
@@ -158,7 +192,7 @@ determines how far into an expanded block a payment can fit.
 | [Send a payment](GUIDE.md#paying-an-offline-recipient) | Choose a strand with mature funds. Payments and change need 10 confirmations, rewards need 60. |
 | [Swap between strands](GUIDE.md#wallets-and-swaps) | Watch both refund deadlines. Each strand advances independently. |
 | [Renew an output](GUIDE.md#renewing-a-balance) | Renew privately before expiry. Check that the transaction confirms. |
-| [Inspect a checkpoint](GUIDE.md#zerosync-across-eight-strands) | ZeroSync records all eight tips. A qualifying proof earns one atom per newly covered master. |
+| [Inspect a checkpoint](GUIDE.md#zerosync-across-eight-strands) | See which masters each proof covers and what each prover can earn. |
 
 ### When do my coins expire?
 
@@ -203,8 +237,11 @@ atom of available room and replay after pruning.
 
 ```sh
 cargo test --release --locked --offline --lib -- --test-threads=1 \
-  pool:: ledger::pools:: ledger::live:: transaction::renewal::
+  pool:: ledger::pools:: ledger::live:: transaction::renewal:: ledger::conservation::
 ```
+
+For a two-node example with saved receipts and all three rewards, use
+`./zerosync/run.sh demo` with the [local toolchain](zerosync/README.md#run-it).
 
 To replay the [renewal proof](src/ledger/CONSERVATION.md#the-renewal-limit)
 and the eight-strand accounting checks, use Lean 4.12.0, Python 3 and
