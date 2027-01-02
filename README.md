@@ -118,9 +118,8 @@ to the second command to send the renewed receipt to Bob.
 
 **Example.** Alice renews 100 atoms and pays two in fees. Bob gets
 98 atoms. A 200-atom decoy can raise the public upper bound, but only
-100 atoms move. **The sender signs no amount ceiling.** Validators
-derive the public bound from the ring and the strand’s history. The
-renewal travels as one signed transaction with no extra attachment.
+100 atoms move. Validators derive the public bound from the ring
+and the strand’s history.
 
 > [!IMPORTANT]
 > **Check confirmation before expiry.** The minimum fee is two atoms
@@ -213,10 +212,9 @@ alone leaves the length unchanged.
 | Unchanged units | 10,411 | 2 atoms |
 | Conversion after a reduction | 15,300 | 2 atoms |
 
-**Why two sizes?** Both are complete transactions. The wallet sends
-one renewal with no optional proof or sender-selected ceiling. If the
-last cut changed the units, the wallet automatically includes 4,889
-bytes of conversion data and proof. This lets the node check the
+**Why two sizes?** The wallet creates a single private renewal. If the
+previous cutoff reduced balances, it automatically includes a proof
+of the conversion. The extra 4,889 bytes let the node verify the
 rounding without seeing the private amount.
 
 Whether a master carries one renewal or several, its [pool fields](src/ledger/LIVE_SUPPLY.md#what-the-master-signs)
