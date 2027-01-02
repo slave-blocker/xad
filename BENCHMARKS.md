@@ -304,6 +304,63 @@ and raw results in `research/renewal-frequency/`.
 
 </details>
 
+## Signed subtemplates across strands
+
+**Experimental only.** XAD v19 uses [local template review](src/node/templates.rs).
+This experiment tested a stronger rule inspired by
+[Honest Mining](https://github.com/BawdyAnarchist/Monero-Simulator/issues/1)
+in a disposable build with a different wire format.
+
+A peer signs an announcement. A miner can then publish one complete
+transaction in a signed master. The experimental field costs eight
+bytes plus the transaction, capped at 32 KiB of payload. Publication
+alone pays no fee and spends no input.
+
+The validator looks at the exact parent and then the seven other
+masters referenced by the ticket, in cyclic strand order. The first
+eligible proposal must appear in the block. A proposal from another
+strand counts only if it names the same target parent.
+
+| Local Rust test | Result |
+|---|---|
+| Parent published a 14,653-byte payment | A node with an empty mempool rejected omission and accepted the payment alongside another one. |
+| Strand 1 published a 10,411-byte renewal for strand 0 | A ticket referencing the proposal required inclusion. The recipient received 98 atoms after fees. |
+| A ticket predated the same proposal | The node accepted the block without the renewal. |
+
+The payment test used deterministic test work. The renewal test used
+RandomX and a sparse starting ledger. Both passed. Lean 4.12.0 checked
+23 theorems about the model. The proofs assume correct validation of
+the signed records. They cannot guarantee that a miner publishes a
+request or that a reorganization preserves its parent.
+
+### Visibility in the next master
+
+In 200,000 synthetic trials, one eligible request waited for the next
+master on its strand. Each master independently picked a uniform strand.
+With probability 10%, its producer included the request on the target
+strand or published it on another strand. Only the latest proposal
+on each side strand could count.
+
+| Chance the ticket references each latest side tip | Calculated inclusion | Simulated inclusion |
+|---:|---:|---:|
+| 0% | 10.00% | 9.91% |
+| 50% | 24.27% | 24.29% |
+| 100% | 35.93% | 35.85% |
+
+The model assumes independent visibility, no competing requests and
+no reorganizations. The 10% describes producer behavior on the retained
+chain. These results give no security threshold for adversarial hashrate.
+
+With the matching [local archive](README.md#local-tests-and-research)
+and offline tools, run the checks sequentially. The simulation uses
+seed 1908.
+
+```sh
+bash research/subtemplates-v19/check.sh
+python3 -B research/subtemplates-v19/visibility.py
+bash research/subtemplates-v19/native.sh
+```
+
 ## ZeroSync
 
 These [local measurements](zerosync/PAID.md#timing-and-limits)
