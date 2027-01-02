@@ -1,9 +1,13 @@
-# 🚀 XAD v19 · Eight strands, one wallet
+# XAD — yacc (yet another crypto currency)
 
 ## A note from the creator
 
 > The creator of this repo used a prompt box to purify its input from all
 > profanities, and will never ever code another line himself.
+
+🙏 **Thank you, Sir Rudberg!** Your [ticket-based mining method](https://arxiv.org/abs/2405.09531)
+inspired XAD’s eight strands. The last three bits of a winning RandomX
+hash decide which strand the miner extends.
 
 **⛏️ Mine a block. 💸 Pay an offline friend. 🔍 Check the supply yourself.**
 
