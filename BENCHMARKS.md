@@ -179,6 +179,9 @@ cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_
 
 ## Renewal capacity
 
+These results use v18. The [v19 comparison](src/ledger/RENEWAL_CAPACITY.md#measurements)
+reports both admission and the cost of the new conversion.
+
 **The extra proof handles a large decoy at a fixed quote.** If the
 gross amount fits the quoted room, the [solo signer](src/transaction.rs)
 can use that room as a ceiling. No request in the simulation failed

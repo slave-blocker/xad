@@ -108,7 +108,9 @@ impl Claims {
 fn prior_units(moved: u64, scale: DecimalScale) -> Result<u64> {
     let ratio = scale.ratio();
     let product = u128::from(moved) * u128::from(ratio.before);
-    let minimum = product.div_ceil(u128::from(ratio.kept));
+    let minimum = product
+        .saturating_sub(u128::from(ratio.offset()))
+        .div_ceil(u128::from(ratio.kept));
     u64::try_from(minimum).map_err(|_| Error("migration exceeds nominal funding"))
 }
 

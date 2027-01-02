@@ -1,5 +1,8 @@
 # From one debit to eight supply limits
 
+These are the v18 equations. The [v19 accounting argument](RENEWAL_CAPACITY.md)
+changes the conversion equation, the active reserve and the cutoff balance.
+
 A serial answers **can this source pay twice?** The amount equations answer
 **how much can it pay?** The public accounts answer **how much backing
 survives this master?** All three checks matter. A graph of possible

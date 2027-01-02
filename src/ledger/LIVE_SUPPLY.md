@@ -1,5 +1,8 @@
 # How to check the supply
 
+This page describes the default v18 rules. The [v19 experiment](RENEWAL_CAPACITY.md)
+changes the timing of the reserve and how to interpret the public shortfall.
+
 Run `supply 2` to audit strand 2 from its pinned opening. Run
 `supply 2 live` to see what the retained master statements alone
 establish. Run `supply all` for the total across all eight strands.

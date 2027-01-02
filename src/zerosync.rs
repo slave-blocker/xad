@@ -23,10 +23,16 @@ use crate::{Error, Hash, Result, require};
 use protocol::{JOURNAL_LEN, State};
 use risc0_zkvm::{Digest, InnerReceipt, Receipt, digest};
 
+#[cfg(not(feature = "renewal-v19"))]
 const MAGIC: &[u8; 8] = b"XADpkt04";
+#[cfg(feature = "renewal-v19")]
+const MAGIC: &[u8; 8] = b"XADpkt05";
 const ENVELOPE: usize = 16;
 pub const MAX_PACKET_BYTES: usize = ENVELOPE + (1 << 20);
+#[cfg(not(feature = "renewal-v19"))]
 const IMAGE: Digest = digest!("dde7cf219ef87133c597349173bde223c84161d7f8aace0954b8d69a3a804f7c");
+#[cfg(feature = "renewal-v19")]
+const IMAGE: Digest = digest!("69123eeb52983fb8d22743e845fe28ccc19b70d1c4896e5816292bd3d54597ca");
 const _: () =
     assert!(STRANDS == protocol::STRANDS && crate::protocol::MAX_HEIGHT == protocol::MAX_HEIGHT);
 

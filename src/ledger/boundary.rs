@@ -86,7 +86,14 @@ impl Ledger {
 }
 
 fn member_digest(id: OutputId, member: Witness) -> Hash {
-    hash(b"boundary/member/v18", &[&id.bytes(), &member.bytes()])
+    hash(
+        if cfg!(feature = "renewal-v19") {
+            b"boundary/member/v19"
+        } else {
+            b"boundary/member/v18"
+        },
+        &[&id.bytes(), &member.bytes()],
+    )
 }
 
 fn spend_digest(image: &Compressed) -> Hash {
@@ -179,7 +186,11 @@ impl Boundary {
         let mut header = Vec::new();
         self.header(&mut header);
         hash(
-            b"boundary/master-pools/v18",
+            if cfg!(feature = "renewal-v19") {
+                b"boundary/master-pools/v19"
+            } else {
+                b"boundary/master-pools/v18"
+            },
             &[&header, self.hashes.as_flattened()],
         )
     }

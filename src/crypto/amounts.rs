@@ -65,11 +65,12 @@ impl Conversion {
         (conversion, mask, if old { rounded_mask } else { mask })
     }
 
-    /// For input V and adjusted amount Q, prove 0 <= K V - B Q < B.
-    /// K is the retained limit and B is supply immediately after expiry.
+    /// For input V and adjusted amount Q, prove 0 <= K V + offset - B Q < B.
+    /// The offset is public and contributes no mask.
     /// Bounding Q too keeps the quotient an integer even across many inputs.
     pub fn append_ranges(self, ratio: Ratio, ranges: &mut Vec<Point>) {
-        let remainder = self.original * scalar(ratio.kept) - self.rounded * scalar(ratio.before);
+        let remainder = self.original * scalar(ratio.kept) + *H * scalar(ratio.offset())
+            - self.rounded * scalar(ratio.before);
         ranges.extend([
             self.rounded,
             remainder,

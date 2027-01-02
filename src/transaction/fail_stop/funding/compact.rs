@@ -261,7 +261,8 @@ pub(in crate::transaction) fn verify(
     let mut r = Reader::new(&raw);
     if let Some(ratio) = plan.reduction {
         let prior = Binding::decode(&mut r)?;
-        let remainder = prior * Fr::from(ratio.kept) - targets[1].original * Fr::from(ratio.before);
+        let remainder = prior * Fr::from(ratio.kept) + Binding::public(ratio.offset())
+            - targets[1].original * Fr::from(ratio.before);
         keys(1)?.verify(&mut r, &[remainder], ratio.before - 1)?;
         targets[1].original = prior;
     }

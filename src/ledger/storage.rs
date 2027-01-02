@@ -13,8 +13,14 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 // Old snapshots do not carry the same validation rules or pruned records.
+#[cfg(not(feature = "renewal-v19"))]
 const MAGIC: &[u8; 8] = b"XADDEV32";
+#[cfg(feature = "renewal-v19")]
+const MAGIC: &[u8; 8] = b"XADDEV33";
+#[cfg(not(feature = "renewal-v19"))]
 const LOCAL_MAGIC: &[u8; 8] = b"XADLOC32";
+#[cfg(feature = "renewal-v19")]
+const LOCAL_MAGIC: &[u8; 8] = b"XADLOC33";
 const COMPACT: u64 = 1 << 63;
 const PRUNED_PROOF: u64 = 1 << 62;
 const MAX_MANIFEST: u64 = (8 + 32 * HISTORY_LIMIT + 8) * STRANDS as u64 + 32 + 256;
@@ -116,7 +122,11 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // Pruning removes the sender work and settlement proofs. The local pin
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
-    let domain = b"snapshot/compact/master-pools/v18";
+    let domain = if cfg!(feature = "renewal-v19") {
+        b"snapshot/compact/master-pools/v19"
+    } else {
+        b"snapshot/compact/master-pools/v18"
+    };
     hash(domain, &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes])
 }
 

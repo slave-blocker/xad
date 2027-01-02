@@ -469,10 +469,15 @@ impl Console {
                 let xad = |n: u64| ledger.next_scale().format_xad(n.into());
                 let range = |v: xad::ledger::Interval| format!("{} to {}", xad(v.low), xad(v.high));
                 println!(
-                    "Height {}   retained issuance {}   imported {}   reduction {}",
+                    "Height {}   retained issuance {}   imported {}   {} {}",
                     ledger.number(),
                     xad(live.subsidies),
                     range(live.imported),
+                    if cfg!(feature = "renewal-v19") {
+                        "conversion excess at most"
+                    } else {
+                        "reduction"
+                    },
                     xad(live.reduction)
                 );
                 println!(
@@ -531,13 +536,18 @@ impl Console {
                     conservation
                 );
                 println!(
-                    "Height {}   retained issuance {}   remaining {} to {}   last expired {} to {}   last reduction {} atoms",
+                    "Height {}   retained issuance {}   remaining {} to {}   last expired {} to {}   {} {} atoms",
                     ledger.number(),
                     supply.issued,
                     supply.remaining.low,
                     supply.remaining.high,
                     supply.expired.low,
                     supply.expired.high,
+                    if cfg!(feature = "renewal-v19") {
+                        "last public conversion excess"
+                    } else {
+                        "last reduction"
+                    },
                     supply.reduced
                 );
             }
@@ -599,7 +609,12 @@ impl Console {
                     remaining.high
                 );
                 if let Some(commitment) = ledger.pool_commitment(height) {
-                    println!("Pool commitment {}", mining::hex(&commitment));
+                    let label = if cfg!(feature = "renewal-v19") {
+                        "Nominal pool commitment"
+                    } else {
+                        "Pool commitment"
+                    };
+                    println!("{label} {}", mining::hex(&commitment));
                 }
                 println!(
                     "Miner {} atoms including {} in fees   ZeroSync {} atoms   conservation {} atoms",
@@ -890,6 +905,11 @@ impl Console {
                 let coins = self.wallet(name)?.coins(chain)?;
                 println!("Amounts at height {}", block_number(chain.next_height()));
                 if coins.iter().any(|c| c.renewable) {
+                    #[cfg(feature = "renewal-v19")]
+                    println!(
+                        "Renew early enough to confirm by the last spend height. A cutoff can reduce the new receipt. The first three atoms are protected before fees."
+                    );
+                    #[cfg(not(feature = "renewal-v19"))]
                     println!(
                         "Use renew for a private solo payment. It needs room in the public budget and must confirm by the last spend height."
                     );

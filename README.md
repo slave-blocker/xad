@@ -24,6 +24,13 @@ prover connects to a local helper over loopback.
 > validation pins, payment bodies and wallets with pending swaps separate.
 > Use the same version on every node in a test network.
 
+**Testing renewal availability.** The default build uses v18. The
+[opt-in v19 experiment](src/ledger/RENEWAL_CAPACITY.md) lets every
+otherwise valid, funded renewal pass the public capacity check. The
+trade-off is a possible reduction in the value of all surviving receipts
+at the cutoff. The first three atoms of each receipt are protected.
+Fees still apply and transactions still need confirmation before expiry.
+
 ## Build and run
 
 Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
@@ -142,6 +149,10 @@ once per build. Their setup and privacy properties need independent
 review. [See the byte breakdown](GUIDE.md#where-the-savings-come-from).
 
 ### Private solo renewals
+
+The room checks and failure rates below describe **v18**. See the
+[v19 rules and measurements](src/ledger/RENEWAL_CAPACITY.md) for the
+separate development network.
 
 Use `coins alice 2` to find the height and index of a renewable output.
 Then use `renew alice 2 HEIGHT INDEX` for self-payment or append `bob`

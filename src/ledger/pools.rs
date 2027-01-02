@@ -47,6 +47,8 @@ pub struct Supply {
     pub prover_issued: u64,
     pub remaining: Interval,
     pub expired: Interval,
+    /// v18 exact issuance reduction. In v19 this is the excess of the
+    /// public upper bound used to compute each receipt's conversion.
     pub reduced: u64,
 }
 
@@ -180,7 +182,14 @@ impl Immature {
 /// An active period must have room for every scheduled miner reward.
 pub(super) fn carry_limit(height: u64) -> u64 {
     let remaining = (RETAIN - height % RETAIN) % RETAIN;
-    RETAINED_LIMIT - remaining * subsidy(height)
+    // v19 can convert the full surviving balance at the cut. Only
+    // this period's outstanding issuance needs room before then.
+    let limit = if cfg!(feature = "renewal-v19") {
+        CAPACITY
+    } else {
+        RETAINED_LIMIT
+    };
+    limit - remaining * subsidy(height)
 }
 
 impl Ledger {
@@ -346,6 +355,8 @@ impl PoolLedger {
     pub fn pool_commitment(&self, height: u64) -> Option<Compressed> {
         let h = self.label(height)?;
         let value = if h == previous_period(self.tip + 1) {
+            // In v19 this is the nominal residual before the private
+            // cutoff loss. Effective public bounds are returned separately.
             self.accounts.opening - self.accounts.moved
         } else if h == self.tip {
             public(self.issued) + self.accounts.moved
@@ -400,12 +411,19 @@ impl PoolLedger {
             );
         }
         let floor = opening_floor(cut) + self.opening_prover;
+        let valid_scale = if cfg!(feature = "renewal-v19") {
+            self.opening.low >= floor.min(RETAINED_LIMIT)
+                && (s.reduced == 0 || self.opening.high == RETAINED_LIMIT)
+        } else {
+            self.opening.low + s.reduced >= floor
+                && (s.reduced == 0
+                    || (self.opening.low == RETAINED_LIMIT && floor == RETAINED_LIMIT + s.reduced))
+        };
         require(
             s.expired.valid(RETAINED_LIMIT)
                 && s.reduced <= maximum_reduction(cut)
-                && self.opening.low + s.reduced >= floor
-                && (s.reduced == 0
-                    || (self.opening.low == RETAINED_LIMIT && floor == RETAINED_LIMIT + s.reduced)),
+                && self.opening.high + s.reduced >= floor
+                && valid_scale,
             "invalid boundary reduction",
         )?;
         let prior = if self.wrapped {
@@ -418,8 +436,20 @@ impl PoolLedger {
         } else {
             RETAINED_LIMIT
         };
-        let imported_low = self.opening.low + s.reduced - floor;
+        // A capped lower endpoint no longer identifies the nominal
+        // import. The upper endpoint plus the excess still does.
+        let imported_low = if cfg!(feature = "renewal-v19") {
+            self.opening.low.saturating_sub(floor)
+        } else {
+            self.opening.low + self.supply.reduced - floor
+        };
         let imported_high = self.opening.high + s.reduced - floor;
+        if cfg!(feature = "renewal-v19") {
+            require(
+                imported_high + s.expired.low <= maximum,
+                "renewal ceiling exceeds prior opening",
+            )?;
+        }
         require(
             imported_high + s.expired.high >= opening_floor(prior)
                 && imported_low + s.expired.low <= maximum
@@ -522,13 +552,27 @@ impl PoolLedger {
 
     fn close_period(&mut self) -> Result<()> {
         // The last eligible renewal moves first. The unrenewed remainder
-        // then expires. Only public issuance can require a reduction.
+        // then expires. No owner or prover has to open a private balance.
         self.supply.expired = self.previous();
-        let reduction = self.issued.saturating_sub(RETAINED_LIMIT);
-        require(reduction == 0 || self.moved.high == 0, "private reduction")?;
-        self.supply.reduced = reduction;
-        self.opening = self.moved.plus(self.issued - reduction);
-        self.accounts.opening = public(self.issued - reduction) + self.accounts.moved;
+        #[cfg(feature = "renewal-v19")]
+        {
+            let nominal = self.moved.plus(self.issued);
+            require(nominal.high <= CAPACITY, "excess nominal opening")?;
+            self.supply.reduced = nominal.high.saturating_sub(RETAINED_LIMIT);
+            self.opening = Interval {
+                low: nominal.low.min(RETAINED_LIMIT),
+                high: nominal.high.min(RETAINED_LIMIT),
+            };
+            self.accounts.opening = public(self.issued) + self.accounts.moved;
+        }
+        #[cfg(not(feature = "renewal-v19"))]
+        {
+            let reduction = self.issued.saturating_sub(RETAINED_LIMIT);
+            require(reduction == 0 || self.moved.high == 0, "private reduction")?;
+            self.supply.reduced = reduction;
+            self.opening = self.moved.plus(self.issued - reduction);
+            self.accounts.opening = public(self.issued - reduction) + self.accounts.moved;
+        }
         self.accounts.moved = Point::IDENTITY;
         self.moved = Interval::default();
         self.issued = 0;

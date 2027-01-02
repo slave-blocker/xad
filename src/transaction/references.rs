@@ -7,7 +7,7 @@ use crate::protocol::{FIRST_PAYMENT_INDEX, RETAIN};
 // PaymentProof::read enforces this lower bound per credit, even for
 // renewals. Reserve every reward slot plus an entire block of credits.
 pub(super) const MIN_CREDIT_BYTES: usize = 4096;
-const SLOTS: u32 = 8_448;
+const SLOTS: u32 = crate::amount::SLOTS_PER_MASTER as u32;
 const _: () =
     assert!(FIRST_PAYMENT_INDEX as usize + MAX_BLOCK_BYTES / MIN_CREDIT_BYTES <= SLOTS as usize);
 const WORDS: u64 = RETAIN * SLOTS as u64;

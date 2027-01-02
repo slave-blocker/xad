@@ -12,6 +12,7 @@ use crate::{Error, Hash, Result};
 const _: () = {
     use crate::{amount, protocol};
     assert!(money::CAP == amount::CAPACITY && money::CARRY == amount::RETAINED_LIMIT);
+    assert!(money::BASIS == amount::CONVERTIBLE && money::PROTECTED == amount::PROTECTED);
     assert!(money::MAX_BONUS == protocol::MAX_PROVER_REWARD);
     assert!(money::INITIAL == protocol::INITIAL_SUBSIDY && money::TAIL == protocol::TAIL_SUBSIDY);
     assert!(money::MINER_SLOTS == protocol::MIN_BLOCK_OUTPUTS as u64);

@@ -13,6 +13,17 @@ pub const RESERVE: u64 = RETAIN * TAIL_SUBSIDY + crate::protocol::MAX_PROVER_REW
 pub const CAPACITY: u64 = 184_467_440_737;
 pub const RETAINED_LIMIT: u64 = CAPACITY - RESERVE;
 
+// The wire decoder and maximum block weight bound every miner, prover
+// and payment position. No height in a period can exceed this count.
+pub(crate) const SLOTS_PER_MASTER: u64 = 8_448;
+pub(crate) const PROTECTED: u64 = if cfg!(feature = "renewal-v19") {
+    crate::transaction::RENEWAL_FEE + 1
+} else {
+    0
+};
+pub(crate) const CONVERTIBLE: u64 = RETAINED_LIMIT - RETAIN * SLOTS_PER_MASTER * PROTECTED;
+const _: () = assert!(PROTECTED * RESERVE < CONVERTIBLE);
+
 pub(crate) const INITIAL_PROVER_ROOM: u64 = CAPACITY - HISTORY_LIMIT * INITIAL_SUBSIDY;
 const _: () = assert!(INITIAL_PROVER_ROOM >= crate::protocol::MAX_PROVER_REWARD);
 
@@ -32,6 +43,26 @@ pub(crate) struct Ratio {
 }
 
 impl Ratio {
+    pub fn at_cut(excess: u64) -> Self {
+        Self {
+            kept: CONVERTIBLE,
+            before: CONVERTIBLE + excess,
+        }
+    }
+
+    /// The public offset leaves amounts through the minimum funded
+    /// renewal unchanged. A zero input must still give a zero output.
+    pub fn offset(self) -> u64 {
+        PROTECTED * (self.before - self.kept)
+    }
+
+    /// Bound a group whose individual credits round separately.
+    pub fn upper(self, atoms: u64, slots: usize) -> u64 {
+        let value =
+            u128::from(atoms) * u128::from(self.kept) + u128::from(self.offset()) * slots as u128;
+        (value / u128::from(self.before)).min(u128::from(atoms)) as u64
+    }
+
     // At a cut each output rounds down independently. A balanced split
     // has at most two denominations, regardless of the number of slots.
     pub(crate) fn split_value(self, total: u64, count: usize) -> u64 {
@@ -48,7 +79,7 @@ impl Ratio {
     /// Only the product needs a double-width intermediate. Both operands,
     /// the quotient, the remainder and the live total fit in u64.
     pub fn divide(self, atoms: u64) -> (u64, u64) {
-        let product = u128::from(atoms) * u128::from(self.kept);
+        let product = u128::from(atoms) * u128::from(self.kept) + u128::from(self.offset());
         let divisor = u128::from(self.before);
         ((product / divisor) as u64, (product % divisor) as u64)
     }
@@ -122,10 +153,7 @@ impl DecimalScale {
     }
 
     pub(crate) fn ratio(self) -> Ratio {
-        Ratio {
-            kept: RETAINED_LIMIT,
-            before: RETAINED_LIMIT + self.shortfall,
-        }
+        Ratio::at_cut(self.shortfall)
     }
 
     pub fn next_cut_height(self) -> Option<u64> {

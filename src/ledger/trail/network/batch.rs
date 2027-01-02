@@ -86,7 +86,7 @@ impl Graph<'_> {
             require(seen <= count, "excess batch source positions")?;
             if let Some(r) = ratio.filter(|r| r.before != r.kept) {
                 low = r.divide(low).0.saturating_sub((count - 1) as u64);
-                high = r.divide(high).0;
+                high = r.upper(high, count);
             }
             costs.include(seen, count, low, high);
         }

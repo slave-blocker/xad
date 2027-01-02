@@ -327,13 +327,20 @@ renewal marker. The receiver decrypts and checks the exact amount, even
 after restoring a backup made before payment, as long as the new output
 is still retained and the wallet has its keys.
 
-If a ring includes a large decoy and little room remains, the wallet
+On the default v18 network, if a ring includes a large decoy and little room remains, the wallet
 can sign a smaller public limit. For a limit of 150 and a fee of two,
 the new receipt must contain between one and 148 atoms. The node checks
 this in the serial proof. The separate master proof adds 1,049 bytes
 to relay and master weight. Both travel in one submission.
 **Renew early and check confirmation.** Another renewal or a prover
 award may use the available room first. [How renewal works](src/transaction/RENEWALS.md)
+
+The [v19 experiment](src/ledger/RENEWAL_CAPACITY.md) uses the same
+commands on a fresh isolated chain. Its public budget always accommodates
+funded renewals. A conversion can reduce every surviving receipt at the
+cut, including new ones. A three-atom receipt retains enough to renew
+for two atoms and leave one. The resulting one-atom receipt cannot
+fund another renewal by itself.
 
 ### How does a cutoff happen?
 
@@ -519,7 +526,9 @@ Each strand caps live backing at **18,446,744.0737 XAD**. At a cut it
 keeps room for 207,360 XAD of tail mining rewards and 1,935.36 XAD
 for one maximum-span proof. Every accepted renewal must leave room
 for scheduled miner rewards through the next cut. This keeps the
-reduction calculable from public issuance.
+reduction calculable from public issuance in v18. In v19 the console
+reports the excess of the public upper bound. Individual balances use
+the [v19 conversion](src/ledger/RENEWAL_CAPACITY.md#what-a-receipt-is-worth).
 
 The report also counts masters where some combination of the public
 ranges could overdraw a pool. A positive count means the payment

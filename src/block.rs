@@ -31,7 +31,10 @@ const CHECKPOINT_SLAVE: u16 = 1 << 14;
 // Reserve a distinct count for the optional slave immediately before it.
 const CHECKPOINT_SUMMARY: u8 = u8::MAX;
 // A v18 master binds two independent coverage counts in its ticket.
+#[cfg(not(feature = "renewal-v19"))]
 const MASTER_FORMAT: u8 = 0x70;
+#[cfg(feature = "renewal-v19")]
+const MASTER_FORMAT: u8 = 0x78;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.
 const MAX_SLAVE_PAYMENTS: usize = SLAVE_TARGET_BYTES / MIN_SIGNED_INPUT_BYTES;

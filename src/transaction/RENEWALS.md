@@ -1,5 +1,7 @@
 # Private solo renewals in XAD v18
 
+For the opt-in v19 network see [renewal capacity and cutoff conversion](../ledger/RENEWAL_CAPACITY.md).
+
 A renewal spends one mature receipt from the preceding period and sends
 the converted value less a fee to one ordinary address on the same strand.
 The owner needs the wallet keys and an up-to-date view of that strand.

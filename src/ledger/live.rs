@@ -31,12 +31,24 @@ pub struct LiveSupply {
     pub required_opening: u64,
     /// Preceding period's issuance floor.
     pub opening_floor: u64,
+    /// In v19 the surviving masters alone give only an upper bound
+    /// on the conversion shortfall. The sealed replay gives its exact value.
     pub reduction: u64,
+    #[cfg(feature = "renewal-v19")]
+    backing: Interval,
     pub previous: Interval,
     pub current: Interval,
     /// Masters where some combination of the public ranges would
     /// overdraw a pool. Full validation always checks the actual sources.
     pub source_dependent_masters: u64,
+}
+
+fn maximum_loss() -> u64 {
+    if cfg!(feature = "renewal-v19") {
+        RESERVE
+    } else {
+        0
+    }
 }
 
 pub(super) fn maximum_reduction(height: u64) -> u64 {
@@ -56,10 +68,7 @@ pub(super) fn locked_subsidies(boundary: u64, height: u64, reduction: u64, rewar
     if count == 0 {
         return 0;
     }
-    let ratio = Ratio {
-        kept: RETAINED_LIMIT,
-        before: RETAINED_LIMIT + reduction,
-    };
+    let ratio = Ratio::at_cut(reduction);
     let reward = subsidy(boundary);
     if reduction == 0 {
         return count * reward;
@@ -90,6 +99,9 @@ impl LiveSupply {
     }
 
     pub fn remaining(&self) -> Interval {
+        #[cfg(feature = "renewal-v19")]
+        return self.backing;
+        #[cfg(not(feature = "renewal-v19"))]
         self.imported.plus(self.subsidies - self.reduction)
     }
 
@@ -98,7 +110,8 @@ impl LiveSupply {
         let supply = pools.supply();
         require(
             supply.issued == self.subsidies
-                && supply.reduced == self.reduction
+                && (supply.reduced == self.reduction
+                    || (cfg!(feature = "renewal-v19") && supply.reduced < self.reduction))
                 && inside(supply.remaining, self.remaining())
                 && inside(pools.previous(), self.previous)
                 && inside(pools.current(), self.current),
@@ -194,7 +207,7 @@ impl Window {
         self.issued += issue;
         self.live.subsidies += issue;
         require(
-            self.issued <= CAPACITY && self.live.subsidies <= CAPACITY,
+            self.issued <= CAPACITY && self.live.subsidies <= CAPACITY + maximum_loss(),
             "excess retained issuance",
         )?;
 
@@ -213,7 +226,7 @@ impl Window {
         self.moved.low += gross.low;
         self.moved.high = (self.moved.high + gross.high).min(available);
         if self.moved.low != 0 {
-            // A valid active period cannot have a private reduction.
+            // A valid active period must still fund its scheduled issuance.
             // Here the old opening is unknown. The pinned validator checks
             // the entire derived interval before accepting a new block.
             self.moved.high = self
@@ -240,8 +253,19 @@ impl Window {
             pool.prover_reward(),
         )?;
         if h.is_multiple_of(RETAIN) {
-            self.live.reduction = self.issued.saturating_sub(RETAINED_LIMIT);
-            self.opening = self.moved.plus(self.issued - self.live.reduction);
+            if cfg!(feature = "renewal-v19") {
+                // With no pinned parent the real nominal high may be
+                // smaller. Capping the stock is monotone at both endpoints.
+                let nominal = self.moved.plus(self.issued);
+                self.live.reduction = nominal.high.saturating_sub(RETAINED_LIMIT);
+                self.opening = Interval {
+                    low: nominal.low.min(RETAINED_LIMIT),
+                    high: nominal.high.min(RETAINED_LIMIT),
+                };
+            } else {
+                self.live.reduction = self.issued.saturating_sub(RETAINED_LIMIT);
+                self.opening = self.moved.plus(self.issued - self.live.reduction);
+            }
             self.live.previous = self.opening;
             self.live.current = Interval::default();
             self.moved = Interval::default();
@@ -258,12 +282,24 @@ impl Window {
             "incomplete supply window",
         )?;
         let stock_limit = CAPACITY - crate::amount::mining_reserve(self.tip);
+        #[cfg(feature = "renewal-v19")]
+        {
+            self.live.backing = self.opening.plus(self.issued);
+            self.live.backing.high = self.live.backing.high.min(stock_limit);
+        }
         require(
             self.live.remaining().low <= stock_limit,
             "excess live issuance",
         )?;
-        let room = stock_limit - (self.live.subsidies - self.live.reduction);
+        // The realizable loss cannot exceed the public shortfall.
+        let room = (stock_limit + self.live.reduction)
+            .checked_sub(self.live.subsidies)
+            .ok_or(Error("unfunded retained issuance"))?;
         self.live.imported.high = self.live.imported.high.min(room);
+        require(
+            self.live.imported.low <= self.live.imported.high,
+            "excess imports",
+        )?;
         Ok(self.live)
     }
 }

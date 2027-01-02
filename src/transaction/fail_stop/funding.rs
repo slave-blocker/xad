@@ -203,7 +203,9 @@ impl Debit {
             let rounded = read_range(input, CAPACITY)?;
             let remainder = read_range(input, ratio.before - 1)?;
             require(
-                prior * Fr::from(ratio.kept) - rounded * Fr::from(ratio.before) == remainder,
+                prior * Fr::from(ratio.kept) + Binding::public(ratio.offset())
+                    - rounded * Fr::from(ratio.before)
+                    == remainder,
                 "incorrect funding conversion",
             )?;
             rounded

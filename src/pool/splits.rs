@@ -107,7 +107,7 @@ impl Ceilings {
             let one = ratio.divide(src.slot_limit()).0;
             values.push(one);
             if *eligible == 2 {
-                let both = ratio.divide(src.total).0.min(2 * one);
+                let both = ratio.upper(src.total, 2).min(2 * one);
                 values.push(both - one);
             }
         }
