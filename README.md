@@ -103,10 +103,14 @@ a payment in **month 3** on strand 2.
 
 ### Private solo renewals
 
-**Every otherwise valid, funded renewal fits the v19 public budget.**
-A large decoy or someone else’s earlier renewal cannot exhaust that
-budget. The owner signs alone. The recipient and all 15 decoy owners
-can be offline.
+**You can privately renew any eligible receipt that covers the fee
+and leaves at least one atom.** At the minimum fee of two atoms,
+the receipt itself must be worth at least three atoms after any
+cutoff conversion.
+
+Choose a mature, unspent receipt from the preceding period. The wallet
+forms a ring with 15 eligible decoys. Only you need to sign. The
+recipient and all 15 decoy owners can be offline.
 
 ```text
 coins alice 2
@@ -116,24 +120,15 @@ renew alice 2 HEIGHT INDEX
 Replace `HEIGHT INDEX` with the position shown by `coins`. Append `bob`
 to the second command to send the renewed receipt to Bob.
 
-**Example.** Alice renews 100 atoms and pays two in fees. Bob gets
-98 atoms. A 200-atom decoy can raise the public upper bound, but only
-100 atoms move. Validators derive the public bound from the ring
-and the strand’s history.
+If Alice renews a receipt worth 100 atoms and pays a two-atom fee,
+Bob receives 98 atoms.
 
 > [!IMPORTANT]
-> **Check confirmation before expiry.** The minimum fee is two atoms
-> and a renewal must leave at least one. A three-atom receipt can renew
-> once into one atom. That atom can be combined with other funds during
-> its spending period. It cannot cover another solo renewal on its own.
-> A valid ring, block space and timely inclusion are still required.
+> **Renew early and check confirmation.** A miner must include the
+> renewal in a block by the cutoff. Paying the fee cannot guarantee
+> a place in a block before the deadline.
 
-In a [single-strand simulation](src/ledger/RENEWAL_CAPACITY.md#measurements),
-all 62,193,656 funded requests passed the public budget check over four
-cuts. When a separate run limited service to 20 renewals per master,
-5,530,390 requests were still waiting at the second cut.
-
-[Wallet examples](src/transaction/RENEWALS.md) · [Capacity proof and simulations](src/ledger/RENEWAL_CAPACITY.md)
+[Wallet examples](src/transaction/RENEWALS.md) · [Renewal requirements](src/ledger/RENEWAL_CAPACITY.md#what-is-guaranteed)
 
 ### What happens at a cut?
 
@@ -163,6 +158,18 @@ previous = opening − renewed
 current  = issuance + renewed
 combined = opening + issuance
 ```
+
+Validators derive the public bounds from the rings and the strand’s
+history. In Alice’s example, a 200-atom decoy can raise the upper
+bound even though the renewal moves only 100 atoms. The combined
+balance stays the same.
+
+The [v19 accounting rule](src/ledger/RENEWAL_CAPACITY.md#why-the-room-check-passes)
+allows every otherwise valid, funded renewal. In a [single-strand
+simulation](src/ledger/RENEWAL_CAPACITY.md#measurements), all 62,193,656
+funded requests passed this check over four cuts. A separate run
+limited miners to 20 renewals per master and left 5,530,390 requests
+queued at the second cut.
 
 A node checks integer bounds on both pools. The combined cap is
 **18,446,744.0737 XAD per strand**. Run `supply 2` to check the pinned
