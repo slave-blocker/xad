@@ -18,7 +18,7 @@ payments, rewards and expiry dates.
 
 **120 seconds** per master per strand at target · **10,000 atoms** per XAD
 
-[⚡ Run XAD](#build-and-run) · [👛 Wallet guide](GUIDE.md) · [♻️ Renew coins](#private-solo-renewals) · [🏆 Rewards](#who-gets-paid) · [🧪 Benchmarks](BENCHMARKS.md)
+[⚡ Run XAD](#build-and-run) · [👛 Wallet guide](GUIDE.md) · [♻️ Renew coins](#private-solo-renewals) · [🔍 Debit serials](#how-debit-serials-protect-private-payments) · [🏆 Rewards](#who-gets-paid) · [🧪 Benchmarks](BENCHMARKS.md)
 
 > [!WARNING]
 > **Experimental software. XAD runs v19 only.** Use disposable wallets
@@ -147,6 +147,59 @@ A fresh node replays retained blocks and assumes the strongest available
 settled checkpoint history is honest for the discarded portion. A receipt
 cannot recheck discarded tickets or payments.
 [Read the ZeroSync trust assumptions](GUIDE.md#what-happens-at-a-cut).
+
+## How debit serials protect private payments
+
+**How can a node catch an extra atom if it can't see the amounts?**
+
+Alice spends a 100-atom receipt. She pays Bob 60 atoms, gets 39 back
+and pays a one-atom fee. The amounts below are for illustration. On
+the network, the fee is public and the payment amounts are hidden.
+
+| What Alice tries | What the node checks | Result |
+|---|---|---|
+| Pay Bob and take the correct change | 60 + 39 + 1 = 100 | ✅ Balanced |
+| Take one extra atom of change | 60 + 40 + 1 = 101 | ❌ Exceeds the input |
+| Repeat the balanced payment from the same receipt with different decoys | The same debit serial appears again | ❌ Already spent |
+
+The last payment balances perfectly on its own. Accepting it twice
+would let one receipt fund 200 atoms of payments, change and fees.
+
+Each ordinary input and each solo renewal publishes a **debit serial**.
+The [mandatory funding proof](src/transaction/fail_stop/funding/compact.rs)
+ties that serial to one of the 16 ring members and counts that member's
+value towards the payment. Changing the other 15 members leaves the
+serial unchanged. Using a receipt as a decoy does not spend it.
+
+The [validator](src/transaction.rs) rejects a repeated serial in the
+same transaction, elsewhere in the block or in the strand's spent
+records. The amount equations require the effective inputs to equal
+the outputs plus the fee. Together these checks prevent a payment from
+creating value by overstating a credit or counting a source twice.
+
+<details>
+<summary>🧮 Why can't Alice choose another serial?</summary>
+
+For a debit key `K`, the proof requires the same nonzero scalar `a`
+to satisfy both equations in the debit group with generator `G`.
+
+```text
+K = a × G
+a × S = G
+```
+
+The first equation fixes `a` modulo the group order. The second then
+fixes exactly one serial `S`. Nodes can check the proof without learning
+`a` or being told which ring position funded the payment.
+
+This argument assumes authentic source records and correct verification
+of the funding equations. The serial alone cannot establish the amount.
+CLSAG separately checks spending authorization. A swap claim and refund
+share a single consumable lock ID.
+
+[Serial encoding](src/transaction/fail_stop/funding/serial.rs) · [Conservation argument and assumptions](src/ledger/CONSERVATION.md#1-count-the-source-once)
+
+</details>
 
 ## What keeps the supply in check?
 
