@@ -53,10 +53,6 @@ fetch() {
 
 build_guest() (
     cd zerosync
-    local features=paid-checkpoints
-    if [[ ${XAD_RENEWAL_V19:-0} == 1 ]]; then
-        features+=,renewal-v19
-    fi
     local flags=(
         -C passes=lower-atomic -C link-arg=-Ttext=0x00200800
         -C link-arg=--fatal-warnings -C panic=abort
@@ -68,7 +64,7 @@ build_guest() (
     local encoded
     printf -v encoded '%s\x1f' "${flags[@]}"
     CARGO_ENCODED_RUSTFLAGS=${encoded%?} \
-        cargo build --jobs 1 --offline --locked --profile guest -p xad-checkpoint-guest --target "$guest" --bin paid_guest --features "$features"
+        cargo build --jobs 1 --offline --locked --profile guest -p xad-checkpoint-guest --target "$guest" --bin paid_guest --features paid-checkpoints
 )
 
 if [[ ${1:-} == fetch ]]; then
@@ -77,9 +73,6 @@ if [[ ${1:-} == fetch ]]; then
 fi
 export RUSTDOC="$zk/rust/bin/rustdoc_tool_binary"
 release=(--offline --locked --release)
-if [[ ${XAD_RENEWAL_V19:-0} == 1 ]]; then
-    release+=(--features renewal-v19)
-fi
 command=${1:-demo}
 # The recorded blocks, receipts and their test programs live in the local archive.
 case "$command" in

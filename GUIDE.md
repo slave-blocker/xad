@@ -2,7 +2,7 @@
 
 [Back to XAD](README.md) · [Benchmarks and tests](BENCHMARKS.md)
 
-The examples use the v18 node. Start with [a fresh local chain](#build-and-run).
+The examples use the v19 node. Start with [a fresh local chain](#build-and-run).
 The first session needs no wallet. The payment and renewal examples assume
 you already have mature test funds on the selected strand.
 
@@ -78,7 +78,7 @@ cargo test --release --locked --offline --jobs 1 --lib wallet_to_block -- --igno
 
 > [!WARNING]
 > **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. Upgrade every node together. Each node requires the v18 master
+> chain. Upgrade every node together. Each node requires the v19 master
 > format, dedicated proof slaves for new checkpoints and the
 > [current verifier](zerosync/PAID.md). Keep old snapshots, validation
 > pins and wallets with pending swaps separate.
@@ -98,7 +98,7 @@ cargo build --release --locked --offline
 ./target/release/xad shell
 ```
 
-The console uses `.xad-expiry/master-pools-v18/`. Node 0 starts with mining off. You can try these commands without a wallet.
+The console uses `.xad-expiry/master-pools-v19/`. Node 0 starts with mining off. You can try these commands without a wallet.
 
 | At the `xad>` prompt | What to look for |
 |---|---|
@@ -327,20 +327,17 @@ renewal marker. The receiver decrypts and checks the exact amount, even
 after restoring a backup made before payment, as long as the new output
 is still retained and the wallet has its keys.
 
-On the default v18 network, if a ring includes a large decoy and little room remains, the wallet
-can sign a smaller public limit. For a limit of 150 and a fee of two,
-the new receipt must contain between one and 148 atoms. The node checks
-this in the serial proof. The separate master proof adds 1,049 bytes
-to relay and master weight. Both travel in one submission.
-**Renew early and check confirmation.** Another renewal or a prover
-award may use the available room first. [How renewal works](src/transaction/RENEWALS.md)
+The v19 wallet renews without signing a separate public ceiling. A
+large decoy cannot exhaust the public budget for a funded renewal.
+An independent signer may still attach a proof of a tighter bound.
+[How renewal works](src/transaction/RENEWALS.md)
 
-The [v19 experiment](src/ledger/RENEWAL_CAPACITY.md) uses the same
-commands on a fresh isolated chain. Its public budget always accommodates
-funded renewals. A conversion can reduce every surviving receipt at the
-cut, including new ones. A three-atom receipt retains enough to renew
-for two atoms and leave one. The resulting one-atom receipt cannot
-fund another renewal by itself.
+**Renew early and check confirmation.** A fee of two atoms needs a
+receipt worth at least three. A three-atom receipt leaves one atom,
+too little for another solo renewal. Block space and time still matter.
+At a cut, [conversion](src/ledger/RENEWAL_CAPACITY.md) can reduce any
+surviving receipt, including a new payment or a miner reward. The
+first three atoms of each receipt are protected during conversion.
 
 ### How does a cutoff happen?
 
@@ -399,7 +396,7 @@ can check `locked amount = new credit + fee`.
 <details>
 <summary>🔐 Wallet files and recovery</summary>
 
-Keep `.xad-expiry/master-pools-v18/` private. The [wallet](src/wallet/vault.rs) stages
+Keep `.xad-expiry/master-pools-v19/` private. The [wallet](src/wallet/vault.rs) stages
 encrypted data in `.pending` before replacing `.current` and keeps one
 `.previous` backup. An interrupted save can leave a staging file that
 blocks another save. Preserve all three files. A backup can lack recent
@@ -417,7 +414,7 @@ work and can include a proof of the public pool arithmetic. Nodes check
 the recorded tips against the history named by the mining ticket. RandomX still selects the strand and determines native
 [fork choice](src/node/choice.rs).
 
-In five [v18 fresh-node runs](BENCHMARKS.md#fresh-node-sync), the median
+In five archived [v18 fresh-node runs](BENCHMARKS.md#fresh-node-sync), the median
 time to sync 21 masters across eight strands was **6.221 seconds**.
 Each run used one local peer and a warm RandomX engine. The timer covered
 receipt verification and native replay. It excluded mining and proof
@@ -507,7 +504,7 @@ proof. A new settlement can make a pending file stale. Run
 Run `supply all` to see the range of live backing across the eight
 local tips. Together they have a **147,573,952.5896 XAD** ceiling.
 Run `supply 2` for strand 2’s miner and prover issuance, the limits on
-remaining and expired balances and the latest reduction. The node
+remaining and expired balances and the latest public conversion excess. The node
 replays the signed masters from genesis or the pinned boundary and
 compares the result with its accounts.
 
@@ -516,19 +513,17 @@ range when the initial balance is unknown. A renewal moves the same
 hidden amount from the old pool to the new pool. It cancels out in
 their sum. The previous period’s imports can still affect that sum.
 
-```text
-live backing = retained miner and prover issuance
-             + value renewed from discarded history
-             − reduction at the retained cut
-```
-
 Each strand caps live backing at **18,446,744.0737 XAD**. At a cut it
 keeps room for 207,360 XAD of tail mining rewards and 1,935.36 XAD
-for one maximum-span proof. Every accepted renewal must leave room
-for scheduled miner rewards through the next cut. This keeps the
-reduction calculable from public issuance in v18. In v19 the console
-reports the excess of the public upper bound. Individual balances use
-the [v19 conversion](src/ledger/RENEWAL_CAPACITY.md#what-a-receipt-is-worth).
+for one maximum-span proof. The opening balance is the smaller of
+the surviving backing and the cap less that reserve. Add issuance
+since the cut to get total live backing.
+
+The console reports how far the public upper bound exceeded the
+opening limit. A replay from retained masters alone can give a larger
+estimate. Individual receipts use the [conversion fixed at the sealed
+boundary](src/ledger/RENEWAL_CAPACITY.md#what-a-receipt-is-worth).
+The sum lost by holders can differ from either public figure.
 
 The report also counts masters where some combination of the public
 ranges could overdraw a pool. A positive count means the payment

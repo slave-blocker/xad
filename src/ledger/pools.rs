@@ -22,6 +22,16 @@ pub struct Interval {
 }
 
 impl Interval {
+    /// Both endpoints use the same monotone cap. The excess is public,
+    /// while each owner computes the change to their individual receipts.
+    pub(super) fn at_cut(self) -> (Self, u64) {
+        let opening = Self {
+            low: self.low.min(RETAINED_LIMIT),
+            high: self.high.min(RETAINED_LIMIT),
+        };
+        (opening, self.high - opening.high)
+    }
+
     fn valid(self, limit: u64) -> bool {
         self.low <= self.high && self.high <= limit
     }
@@ -47,8 +57,7 @@ pub struct Supply {
     pub prover_issued: u64,
     pub remaining: Interval,
     pub expired: Interval,
-    /// v18 exact issuance reduction. In v19 this is the excess of the
-    /// public upper bound used to compute each receipt's conversion.
+    /// Excess of the public upper bound used for the cutoff conversion.
     pub reduced: u64,
 }
 
@@ -182,14 +191,7 @@ impl Immature {
 /// An active period must have room for every scheduled miner reward.
 pub(super) fn carry_limit(height: u64) -> u64 {
     let remaining = (RETAIN - height % RETAIN) % RETAIN;
-    // v19 can convert the full surviving balance at the cut. Only
-    // this period's outstanding issuance needs room before then.
-    let limit = if cfg!(feature = "renewal-v19") {
-        CAPACITY
-    } else {
-        RETAINED_LIMIT
-    };
-    limit - remaining * subsidy(height)
+    CAPACITY - remaining * subsidy(height)
 }
 
 impl Ledger {
@@ -305,14 +307,11 @@ impl PoolLedger {
     }
 
     pub(crate) fn prover_room(&self) -> u64 {
-        let room = CAPACITY
+        // Remaining stock already covers every possible renewal. Moving
+        // backing between the pools cannot change this issuance budget.
+        CAPACITY
             .saturating_sub(self.supply.remaining.high)
-            .saturating_sub(mining_reserve(self.tip));
-        if self.moved.high > 0 {
-            room.min(carry_limit(self.tip).saturating_sub(self.current().high))
-        } else {
-            room
-        }
+            .saturating_sub(mining_reserve(self.tip))
     }
 
     /// Public estimates at this tip. Ticket ages, new awards and other
@@ -400,7 +399,11 @@ impl PoolLedger {
                         + (s.prover_issued - self.opening_prover),
             "incorrect issuance",
         )?;
-        let cut = last_cutoff(height);
+        self.check_opening(last_cutoff(height))
+    }
+
+    fn check_opening(&self, cut: u64) -> Result<()> {
+        let s = self.supply;
         if cut == 0 {
             return require(
                 s.remaining.low == s.issued
@@ -411,14 +414,8 @@ impl PoolLedger {
             );
         }
         let floor = opening_floor(cut) + self.opening_prover;
-        let valid_scale = if cfg!(feature = "renewal-v19") {
-            self.opening.low >= floor.min(RETAINED_LIMIT)
-                && (s.reduced == 0 || self.opening.high == RETAINED_LIMIT)
-        } else {
-            self.opening.low + s.reduced >= floor
-                && (s.reduced == 0
-                    || (self.opening.low == RETAINED_LIMIT && floor == RETAINED_LIMIT + s.reduced))
-        };
+        let valid_scale = self.opening.low >= floor.min(RETAINED_LIMIT)
+            && (s.reduced == 0 || self.opening.high == RETAINED_LIMIT);
         require(
             s.expired.valid(RETAINED_LIMIT)
                 && s.reduced <= maximum_reduction(cut)
@@ -438,18 +435,12 @@ impl PoolLedger {
         };
         // A capped lower endpoint no longer identifies the nominal
         // import. The upper endpoint plus the excess still does.
-        let imported_low = if cfg!(feature = "renewal-v19") {
-            self.opening.low.saturating_sub(floor)
-        } else {
-            self.opening.low + self.supply.reduced - floor
-        };
+        let imported_low = self.opening.low.saturating_sub(floor);
         let imported_high = self.opening.high + s.reduced - floor;
-        if cfg!(feature = "renewal-v19") {
-            require(
-                imported_high + s.expired.low <= maximum,
-                "renewal ceiling exceeds prior opening",
-            )?;
-        }
+        require(
+            imported_high + s.expired.low <= maximum,
+            "renewal ceiling exceeds prior opening",
+        )?;
         require(
             imported_high + s.expired.high >= opening_floor(prior)
                 && imported_low + s.expired.low <= maximum
@@ -554,25 +545,10 @@ impl PoolLedger {
         // The last eligible renewal moves first. The unrenewed remainder
         // then expires. No owner or prover has to open a private balance.
         self.supply.expired = self.previous();
-        #[cfg(feature = "renewal-v19")]
-        {
-            let nominal = self.moved.plus(self.issued);
-            require(nominal.high <= CAPACITY, "excess nominal opening")?;
-            self.supply.reduced = nominal.high.saturating_sub(RETAINED_LIMIT);
-            self.opening = Interval {
-                low: nominal.low.min(RETAINED_LIMIT),
-                high: nominal.high.min(RETAINED_LIMIT),
-            };
-            self.accounts.opening = public(self.issued) + self.accounts.moved;
-        }
-        #[cfg(not(feature = "renewal-v19"))]
-        {
-            let reduction = self.issued.saturating_sub(RETAINED_LIMIT);
-            require(reduction == 0 || self.moved.high == 0, "private reduction")?;
-            self.supply.reduced = reduction;
-            self.opening = self.moved.plus(self.issued - reduction);
-            self.accounts.opening = public(self.issued - reduction) + self.accounts.moved;
-        }
+        let nominal = self.moved.plus(self.issued);
+        require(nominal.high <= CAPACITY, "excess nominal opening")?;
+        (self.opening, self.supply.reduced) = nominal.at_cut();
+        self.accounts.opening = public(self.issued) + self.accounts.moved;
         self.accounts.moved = Point::IDENTITY;
         self.moved = Interval::default();
         self.issued = 0;

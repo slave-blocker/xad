@@ -23,16 +23,10 @@ use crate::{Error, Hash, Result, require};
 use protocol::{JOURNAL_LEN, State};
 use risc0_zkvm::{Digest, InnerReceipt, Receipt, digest};
 
-#[cfg(not(feature = "renewal-v19"))]
-const MAGIC: &[u8; 8] = b"XADpkt04";
-#[cfg(feature = "renewal-v19")]
 const MAGIC: &[u8; 8] = b"XADpkt05";
 const ENVELOPE: usize = 16;
 pub const MAX_PACKET_BYTES: usize = ENVELOPE + (1 << 20);
-#[cfg(not(feature = "renewal-v19"))]
-const IMAGE: Digest = digest!("dde7cf219ef87133c597349173bde223c84161d7f8aace0954b8d69a3a804f7c");
-#[cfg(feature = "renewal-v19")]
-const IMAGE: Digest = digest!("69123eeb52983fb8d22743e845fe28ccc19b70d1c4896e5816292bd3d54597ca");
+const IMAGE: Digest = digest!("99d05c80426e80ae1d1dc7b93251dc618e18933c19b60d2c703bae5b8c8895f9");
 const _: () =
     assert!(STRANDS == protocol::STRANDS && crate::protocol::MAX_HEIGHT == protocol::MAX_HEIGHT);
 
@@ -95,19 +89,19 @@ impl Checkpoint {
 
 impl Statement {
     fn read(journal: &[u8]) -> Result<Self> {
-        let payee = {
-            let bytes = &journal[JOURNAL_LEN..JOURNAL_LEN + protocol::paid::ADDRESS];
-            crate::output::Address::from_bytes(bytes)?;
-            bytes
-                .try_into()
-                .map_err(|_| Error("invalid ZeroSync payee"))?
-        };
+        require(
+            journal.len() == Self::SIZE,
+            "invalid ZeroSync journal length",
+        )?;
+        let mut input = Reader::new(journal);
         let (image, state) =
-            State::read(&journal[..JOURNAL_LEN]).map_err(|_| Error("invalid ZeroSync journal"))?;
+            State::read(input.take(JOURNAL_LEN)?).map_err(|_| Error("invalid ZeroSync journal"))?;
         require(image == Hash::from(IMAGE), "wrong ZeroSync guest")?;
         require(state.network == genesis().network, "wrong ZeroSync genesis")?;
         require(state.count != 0, "empty ZeroSync checkpoint")?;
-        let audit = Audit::read(&journal[JOURNAL_LEN + protocol::paid::ADDRESS..])
+        let payee = input.array::<{ protocol::paid::ADDRESS }>()?;
+        crate::output::Address::from_bytes(&payee)?;
+        let audit = Audit::read(input.take(input.remaining())?)
             .map_err(|_| Error("invalid conservation journal"))?;
         if audit.amount != 0 {
             crate::output::Address::from_bytes(&audit.payee)?;

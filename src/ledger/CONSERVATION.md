@@ -1,7 +1,7 @@
 # From one debit to eight supply limits
 
-These are the v18 equations. The [v19 accounting argument](RENEWAL_CAPACITY.md)
-changes the conversion equation, the active reserve and the cutoff balance.
+For the active reserve, protected conversion and cutoff induction,
+see the [v19 accounting argument](RENEWAL_CAPACITY.md).
 
 A serial answers **can this source pay twice?** The amount equations answer
 **how much can it pay?** The public accounts answer **how much backing
@@ -11,7 +11,11 @@ sources cannot establish the amount of a private receipt by itself.
 ## What Lean checks
 
 The [local archive](../../README.md#local-tests-and-research) contains
-the proofs in `research/zero-knowledge-pools/`. Two questions matter.
+the v19 arithmetic proof in `research/renewal-v19/Renewal.lean`.
+It covers the renewal budget and conversion under explicit funding
+and count assumptions. The following theorem names refer to the earlier
+`research/zero-knowledge-pools/` model. Those proofs cover the earlier
+equations and do not certify the full v19 transition.
 
 1. **Can the public counters exceed the cap?** `Accounts.public_bounds`
    starts at zero and uses integer comparisons alone. At each step the
@@ -167,13 +171,14 @@ Swap settlement checks `[0,CAPACITY]`. On a reduction the old amount
 is selected first, and a separate range check enforces
 
 ```text
-kept × old = before × (new + fee) + remainder
+offset = 3 × (before − kept)
+kept × old + offset = before × (new + fee) + remainder
 0 ≤ remainder < before
 ```
 
 This is exact floor division. Each amount, fee and ratio component is
 bounded by strand capacity `C`. The intermediate values satisfy
-`2 C² + C < 2^78`. The scalar modulus exceeds `2^254`.
+`2 C² + 4 C < 2^78`. The scalar modulus exceeds `2^254`.
 
 ### The renewal limit
 
@@ -187,7 +192,8 @@ D = N + F
 F + 1 ≤ D ≤ U
 ```
 
-The [wallet](../transaction.rs) chooses the limit before signing.
+The [normal wallet](../transaction.rs) needs no declared limit. An
+independent signer can choose one before signing.
 The [decoder](../transaction/wire.rs) reads it from the renewal nonce.
 The [verifier](../transaction/fail_stop/funding/compact.rs) requires the
 same limit in the master slot and checks `F < U ≤ C`. The ordinary
@@ -245,9 +251,10 @@ The public counters alone cannot authenticate that history.
 commitment and limits from the bodies. Each renewed receipt contributes
 at least its fee plus one. Floor conversion is monotone. For a pair of
 positive outputs with a shared nominal limit `S`, either alone can
-contribute at most `floor(r × (S − 1))`, where `r` is the conversion
-ratio. Together they contribute at most `floor(r × S)` and at most
-twice the single limit. The [split calculation](../pool/splits.rs)
+contribute at most `q(S − 1)`, using the [receipt conversion](RENEWAL_CAPACITY.md#what-a-receipt-is-worth).
+Together they contribute at most the smallest of `S`, twice that single
+limit and `floor((kept × S + 2 × offset) / before)`. The
+[split calculation](../pool/splits.rs)
 uses these two increments once per distinct group. The largest `n`
 increments cover any assignment of `n` distinct inputs. The sum of
 the individual row ceilings also covers that assignment, so the
@@ -256,8 +263,8 @@ smaller of the two bounds is safe under the stated assumptions.
 The code takes the first unused increment as a cutoff. It counts that
 cutoff once per renewal, then adds the excess of each increment above
 it. This gives the sum of the largest increments, including ties.
-Every cutoff gives a safe upper bound. An imperfect choice can waste
-room for a renewal. `Native.tight_cost` proves when the result is exact.
+Every cutoff gives a safe upper bound. A loose bound can increase
+the public conversion excess. `Native.tight_cost` proves when the result is exact.
 
 `Execution.derive` combines this interval with the maturity check.
 It follows the youngest reward slots across a cut and counts only
@@ -308,12 +315,12 @@ A lower bound that exceeds the opening is a contradiction. Bounding
 the total uses the opening plus issuance, so choosing the maximum
 of each pool independently cannot inflate the total.
 
-At the cut `E = P'` expires. Active renewals must leave room for every
-scheduled miner reward through the cut. In that case the reduction
-`R` is zero. Otherwise the surviving pool contains only public issuance
-and `R = max(0, Q' − RETAINED_LIMIT)`. Each surviving receipt rounds
-down separately. Their sum cannot exceed the floor of their combined
-value. The next opening is `Q' − R`, with no current balance yet.
+At the cut `E = P'` expires. The exact backing retired is
+`R = max(0, Q' − RETAINED_LIMIT)`. The next opening is `Q' − R`,
+with no current balance yet. Conversion uses the public upper bound
+on R. The [conversion proof](RENEWAL_CAPACITY.md#proof-of-the-conversion-bound)
+shows why the sum of converted claims fits the new backing even with
+a separate protected offset on each receipt.
 
 ```text
 old backing + J = new backing + E + R

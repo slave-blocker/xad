@@ -16,11 +16,7 @@ pub const RETAINED_LIMIT: u64 = CAPACITY - RESERVE;
 // The wire decoder and maximum block weight bound every miner, prover
 // and payment position. No height in a period can exceed this count.
 pub(crate) const SLOTS_PER_MASTER: u64 = 8_448;
-pub(crate) const PROTECTED: u64 = if cfg!(feature = "renewal-v19") {
-    crate::transaction::RENEWAL_FEE + 1
-} else {
-    0
-};
+pub(crate) const PROTECTED: u64 = crate::transaction::RENEWAL_FEE + 1;
 pub(crate) const CONVERTIBLE: u64 = RETAINED_LIMIT - RETAIN * SLOTS_PER_MASTER * PROTECTED;
 const _: () = assert!(PROTECTED * RESERVE < CONVERTIBLE);
 

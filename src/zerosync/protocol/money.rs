@@ -10,6 +10,8 @@ pub const INITIAL: u64 = 264_000;
 pub const TAIL: u64 = 6_000;
 pub const CARRY: u64 = CAP - PERIOD * TAIL - MAX_BONUS;
 pub const MIN_FEE: u64 = 2;
+pub const PROTECTED: u64 = MIN_FEE + 1;
+pub const BASIS: u64 = CARRY - PERIOD * 8_448 * PROTECTED;
 pub const REWARDS: usize = 60;
 pub const PAYMENTS: usize = 10;
 pub const MINER_SLOTS: u64 = 16;
@@ -290,8 +292,8 @@ impl Book {
         let credit = self.issued + self.moved_high;
         let due = (PERIOD - h % PERIOD) % PERIOD * subsidy(h);
         ensure!(
-            self.moved_high == 0 || credit + due <= ACTIVE_LIMIT,
-            "private reduction"
+            self.moved_high == 0 || credit + due <= CAP,
+            "insufficient retention room"
         );
         self.release(h, row, credit)?;
         if h.is_multiple_of(PERIOD) {
@@ -299,12 +301,12 @@ impl Book {
         }
         Ok(())
     }
-    #[cfg(not(feature = "renewal-v19"))]
+
     fn close(&mut self) {
-        self.reduction = self.issued.saturating_sub(CARRY);
-        let kept = self.issued - self.reduction;
-        self.opening_low = kept + self.moved_low;
-        self.opening_high = kept + self.moved_high;
+        let high = self.issued + self.moved_high;
+        self.reduction = high.saturating_sub(CARRY);
+        self.opening_low = (self.issued + self.moved_low).min(CARRY);
+        self.opening_high = high.min(CARRY);
         self.moved_low = 0;
         self.moved_high = 0;
         self.issued = 0;
@@ -327,32 +329,3 @@ pub fn link(previous: Hash, before: Hash, after: Hash, strand: usize, h: u64, ro
     bytes[120..].copy_from_slice(&row.bytes());
     digest(&bytes)
 }
-// A v19 period reserves the next period's issuance at conversion.
-const ACTIVE_LIMIT: u64 = if cfg!(feature = "renewal-v19") {
-    CAP
-} else {
-    CARRY
-};
-
-#[cfg(feature = "renewal-v19")]
-impl Book {
-    fn close(&mut self) {
-        let high = self.issued + self.moved_high;
-        self.reduction = high.saturating_sub(CARRY);
-        self.opening_low = (self.issued + self.moved_low).min(CARRY);
-        self.opening_high = high.min(CARRY);
-        self.moved_low = 0;
-        self.moved_high = 0;
-        self.issued = 0;
-        self.rewards.fill(0);
-        self.payments.fill(0);
-        self.held = 0;
-    }
-}
-
-pub const PROTECTED: u64 = if cfg!(feature = "renewal-v19") {
-    MIN_FEE + 1
-} else {
-    0
-};
-pub const BASIS: u64 = CARRY - PERIOD * 8_448 * PROTECTED;

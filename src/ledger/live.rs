@@ -34,21 +34,12 @@ pub struct LiveSupply {
     /// In v19 the surviving masters alone give only an upper bound
     /// on the conversion shortfall. The sealed replay gives its exact value.
     pub reduction: u64,
-    #[cfg(feature = "renewal-v19")]
     backing: Interval,
     pub previous: Interval,
     pub current: Interval,
     /// Masters where some combination of the public ranges would
     /// overdraw a pool. Full validation always checks the actual sources.
     pub source_dependent_masters: u64,
-}
-
-fn maximum_loss() -> u64 {
-    if cfg!(feature = "renewal-v19") {
-        RESERVE
-    } else {
-        0
-    }
 }
 
 pub(super) fn maximum_reduction(height: u64) -> u64 {
@@ -99,10 +90,7 @@ impl LiveSupply {
     }
 
     pub fn remaining(&self) -> Interval {
-        #[cfg(feature = "renewal-v19")]
-        return self.backing;
-        #[cfg(not(feature = "renewal-v19"))]
-        self.imported.plus(self.subsidies - self.reduction)
+        self.backing
     }
 
     fn check(&self, pools: &PoolLedger) -> Result<()> {
@@ -110,8 +98,7 @@ impl LiveSupply {
         let supply = pools.supply();
         require(
             supply.issued == self.subsidies
-                && (supply.reduced == self.reduction
-                    || (cfg!(feature = "renewal-v19") && supply.reduced < self.reduction))
+                && supply.reduced <= self.reduction
                 && inside(supply.remaining, self.remaining())
                 && inside(pools.previous(), self.previous)
                 && inside(pools.current(), self.current),
@@ -165,29 +152,8 @@ impl Window {
         solos: usize,
         ages: SpendAges,
     ) -> Result<()> {
-        require(
-            self.seen < self.length && (1..=MAX_HEIGHT).contains(&h),
-            "unexpected supply height",
-        )?;
+        self.check_height(h)?;
         require(ages.valid(), "invalid supply ages")?;
-        let boundary = previous_period(h);
-        if self.seen == 0 {
-            require(
-                linear_height(h, self.tip) == first_retained(self.tip),
-                "wrong first supply master",
-            )?;
-            self.live.opening_floor = opening_floor(boundary);
-            self.opening = Interval {
-                low: self.live.opening_floor,
-                high: match boundary {
-                    0 => 0,
-                    RETAIN => self.live.opening_floor + crate::amount::INITIAL_PROVER_ROOM,
-                    _ => RETAINED_LIMIT,
-                },
-            };
-        } else {
-            require(next_height(self.last) == h, "nonconsecutive supply masters")?;
-        }
         pool.check_balance(h, pool.fees())?;
         require(
             pool.renewal_count() == solos && reward == subsidy(h) + pool.fees(),
@@ -207,17 +173,69 @@ impl Window {
         self.issued += issue;
         self.live.subsidies += issue;
         require(
-            self.issued <= CAPACITY && self.live.subsidies <= CAPACITY + maximum_loss(),
+            self.issued <= CAPACITY && self.live.subsidies <= CAPACITY + RESERVE,
             "excess retained issuance",
         )?;
 
+        self.record_renewals(h, gross, ages.reward)?;
+        self.live.previous = self.opening.less(self.moved);
+        self.live.current = self.moved.plus(self.issued);
+        self.immature = self.immature.advance_paid(
+            h,
+            self.live.current.high,
+            solos as u64,
+            pool.fees(),
+            ages,
+            pool.prover_reward(),
+        )?;
+        if h.is_multiple_of(RETAIN) {
+            // A missing parent can widen the interval and the excess.
+            (self.opening, self.live.reduction) = self.live.current.at_cut();
+            self.live.previous = self.opening;
+            self.live.current = Interval::default();
+            self.moved = Interval::default();
+            self.issued = 0;
+        }
+        self.last = h;
+        self.seen += 1;
+        Ok(())
+    }
+
+    fn check_height(&mut self, h: u64) -> Result<()> {
+        require(
+            self.seen < self.length && (1..=MAX_HEIGHT).contains(&h),
+            "unexpected supply height",
+        )?;
+        let boundary = previous_period(h);
+        if self.seen == 0 {
+            require(
+                linear_height(h, self.tip) == first_retained(self.tip),
+                "wrong first supply master",
+            )?;
+            self.live.opening_floor = opening_floor(boundary);
+            self.opening = Interval {
+                low: self.live.opening_floor,
+                high: match boundary {
+                    0 => 0,
+                    RETAIN => self.live.opening_floor + crate::amount::INITIAL_PROVER_ROOM,
+                    _ => RETAINED_LIMIT,
+                },
+            };
+        } else {
+            require(next_height(self.last) == h, "nonconsecutive supply masters")?;
+        }
+        Ok(())
+    }
+
+    fn record_renewals(&mut self, h: u64, gross: Interval, reward_age: u64) -> Result<()> {
+        let boundary = previous_period(h);
         let importing = self.seen < RETAIN;
         let reduction = if importing {
             maximum_reduction(boundary)
         } else {
             self.live.reduction
         };
-        let locked = locked_subsidies(boundary, h, reduction, ages.reward);
+        let locked = locked_subsidies(boundary, h, reduction, reward_age);
         let available = self
             .opening
             .high
@@ -242,37 +260,6 @@ impl Window {
             self.live.imported = self.moved;
             self.live.required_opening = self.live.required_opening.max(self.moved.low + locked);
         }
-        self.live.previous = self.opening.less(self.moved);
-        self.live.current = self.moved.plus(self.issued);
-        self.immature = self.immature.advance_paid(
-            h,
-            self.live.current.high,
-            solos as u64,
-            pool.fees(),
-            ages,
-            pool.prover_reward(),
-        )?;
-        if h.is_multiple_of(RETAIN) {
-            if cfg!(feature = "renewal-v19") {
-                // With no pinned parent the real nominal high may be
-                // smaller. Capping the stock is monotone at both endpoints.
-                let nominal = self.moved.plus(self.issued);
-                self.live.reduction = nominal.high.saturating_sub(RETAINED_LIMIT);
-                self.opening = Interval {
-                    low: nominal.low.min(RETAINED_LIMIT),
-                    high: nominal.high.min(RETAINED_LIMIT),
-                };
-            } else {
-                self.live.reduction = self.issued.saturating_sub(RETAINED_LIMIT);
-                self.opening = self.moved.plus(self.issued - self.live.reduction);
-            }
-            self.live.previous = self.opening;
-            self.live.current = Interval::default();
-            self.moved = Interval::default();
-            self.issued = 0;
-        }
-        self.last = h;
-        self.seen += 1;
         Ok(())
     }
 
@@ -282,11 +269,8 @@ impl Window {
             "incomplete supply window",
         )?;
         let stock_limit = CAPACITY - crate::amount::mining_reserve(self.tip);
-        #[cfg(feature = "renewal-v19")]
-        {
-            self.live.backing = self.opening.plus(self.issued);
-            self.live.backing.high = self.live.backing.high.min(stock_limit);
-        }
+        self.live.backing = self.opening.plus(self.issued);
+        self.live.backing.high = self.live.backing.high.min(stock_limit);
         require(
             self.live.remaining().low <= stock_limit,
             "excess live issuance",

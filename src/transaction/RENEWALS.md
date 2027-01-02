@@ -1,6 +1,8 @@
-# Private solo renewals in XAD v18
+# Private solo renewals in XAD v19
 
-For the opt-in v19 network see [renewal capacity and cutoff conversion](../ledger/RENEWAL_CAPACITY.md).
+The [capacity rule](../ledger/RENEWAL_CAPACITY.md) leaves room for
+every funded renewal. The normal wallet uses the bound derived from
+the ring. It signs no separate public ceiling.
 
 A renewal spends one mature receipt from the preceding period and sends
 the converted value less a fee to one ordinary address on the same strand.
@@ -30,8 +32,8 @@ It chooses 15 distinct passive decoys. All 16 members must be mature
 and belong to the same previous period. They may share a month.
 
 **Confirm before expiry.** The wallet’s `renewable` flag checks age,
-period and minimum fee. It cannot guarantee that the chosen ring will
-fit the remaining backing or that a miner will include the transaction.
+period and minimum fee. You still need 15 eligible decoys and a miner to include the transaction
+by the last eligible height.
 The node never switches to a public amount as a fallback.
 
 ## What the wallet signs
@@ -67,8 +69,7 @@ rules. There is no separate renewal job or pre-mining commitment.
 
 Alice owns a 100-atom receipt. She pays a fee of two atoms and renews
 to Bob. Suppose the largest candidate in the ring has a public limit
-of 200 atoms, there is no reduction and at least 200 atoms of headroom
-remain. Alice presses Send once.
+of 200 atoms and there is no conversion. Alice presses Send once.
 
 | Participant | What changes |
 |---|---|
@@ -83,13 +84,12 @@ A full replay sees the ring, the fee, the new output commitment and a
 public upper bound. An observer who knows all candidate values may
 learn more. In a ring of equal public rewards the debit is already known.
 
-### When the ring’s limit is too high
+### Optional signed limits
 
-Now suppose the current period can take only 150 more atoms after
-allowing for future mining. The wallet signs that public ceiling in
-the first eight bytes of the renewal nonce. Zero means the ring limit
-suffices. The other 24 bytes are random. Ordinary payment nonces keep
-their original meaning.
+A separate signer can still choose a tighter public bound. For example,
+a signer can encode 150 in the first eight bytes of the renewal nonce.
+Zero means the ring bound suffices. The other 24 bytes are random.
+Ordinary payment nonces keep their original meaning.
 
 The [serial verifier](fail_stop/funding/compact.rs) checks the new
 credit minus one from zero through `150 − 2 − 1 = 147`. That permits
@@ -120,16 +120,10 @@ give a 7,552-byte signed payment and an 8,601-byte submission.
 With no room beyond the fee and one atom, the only legal output
 is one atom. The verifier still checks both binding coordinates.
 
-A limit of 150 covers Alice’s 100. A limit of 100 also works. A limit
-of 99 fails. For a single funded renewal at a fixed quote, choosing
-a different valid ceiling cannot turn a failed room check into a pass.
-The [local Lean study](../../README.md#zero-knowledge-master-pools)
-checks this in `best_solo_quote`, including the wallet's digit encoding.
-
-The public estimate may still be conservative. A miner has no private
-mask with which to make a tighter proof. Two independent renewals can
-each fit alone and exceed the remaining room together. A stale
-submission may need to be rebuilt.
+A limit of 150 covers Alice’s 100. A limit of 100 also works and
+99 fails. A tighter limit reveals more about the possible amount.
+The normal wallet needs no attachment because the maximum increase
+in the public balance already fits the active budget.
 
 ### How several renewals share a limit
 
@@ -137,7 +131,8 @@ The [validator](../pool/splits.rs) looks up each ring position in
 the parent. A payment with two positive outputs and a total limit of
 200 gives either output a limit of 199. Together they can use at most
 200. A position appearing in several rings counts once. After a
-reduction, the node rounds each bound down in the new units.
+reduction, the node includes the protected offset once per output
+and caps both outputs together at the original total.
 
 The node combines these constraints with any sender proofs. The
 result bounds the possible total. It can still overestimate the

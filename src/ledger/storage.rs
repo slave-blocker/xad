@@ -13,13 +13,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 // Old snapshots do not carry the same validation rules or pruned records.
-#[cfg(not(feature = "renewal-v19"))]
-const MAGIC: &[u8; 8] = b"XADDEV32";
-#[cfg(feature = "renewal-v19")]
 const MAGIC: &[u8; 8] = b"XADDEV33";
-#[cfg(not(feature = "renewal-v19"))]
-const LOCAL_MAGIC: &[u8; 8] = b"XADLOC32";
-#[cfg(feature = "renewal-v19")]
 const LOCAL_MAGIC: &[u8; 8] = b"XADLOC33";
 const COMPACT: u64 = 1 << 63;
 const PRUNED_PROOF: u64 = 1 << 62;
@@ -122,11 +116,7 @@ fn read_manifest(input: &mut impl Read, pins: &Pins) -> Result<Vec<u8>> {
 // Pruning removes the sender work and settlement proofs. The local pin
 // must attest to the same validation rules used for full blocks.
 fn compact_digest(bytes: &[u8]) -> Hash {
-    let domain = if cfg!(feature = "renewal-v19") {
-        b"snapshot/compact/master-pools/v19"
-    } else {
-        b"snapshot/compact/master-pools/v18"
-    };
+    let domain = b"snapshot/compact/master-pools/v19";
     hash(domain, &[&SLAVE_TARGET_BYTES.to_le_bytes(), bytes])
 }
 
@@ -194,10 +184,8 @@ impl Node {
             let chain = self.ledger(strand);
             (chain.window as u32).encode(&mut bytes);
             local |= chain.window != HISTORY_LIMIT;
-            {
-                (chain.zerosync_window as u32).encode(&mut bytes);
-                local |= chain.zerosync_window != super::DEFAULT_ZEROSYNC_WINDOW;
-            }
+            (chain.zerosync_window as u32).encode(&mut bytes);
+            local |= chain.zerosync_window != super::DEFAULT_ZEROSYNC_WINDOW;
         }
         for strand in Strand::all() {
             for entry in &self.ledger(strand).entries {
@@ -281,9 +269,7 @@ impl Node {
         if pins.manifest.is_some() {
             for i in 0..STRANDS {
                 windows[i] = u64::from(u32::decode(&mut manifest)?);
-                {
-                    zerosync_windows[i] = u64::from(u32::decode(&mut manifest)?);
-                }
+                zerosync_windows[i] = u64::from(u32::decode(&mut manifest)?);
             }
         }
         let mut ledgers = Strand::all().map(Ledger::new);

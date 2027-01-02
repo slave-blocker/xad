@@ -30,10 +30,7 @@ const CHECKPOINT_SLAVE: u16 = 1 << 14;
 // An image-free summary normally encodes a coinbase age in 0..REWARD_AGE.
 // Reserve a distinct count for the optional slave immediately before it.
 const CHECKPOINT_SUMMARY: u8 = u8::MAX;
-// A v18 master binds two independent coverage counts in its ticket.
-#[cfg(not(feature = "renewal-v19"))]
-const MASTER_FORMAT: u8 = 0x70;
-#[cfg(feature = "renewal-v19")]
+// Only v19 is valid. The high bit selects merged mining and the low three select the strand.
 const MASTER_FORMAT: u8 = 0x78;
 // Every payment has at least one signed input. Bound both wire lists
 // before decoding, then check the actual body length including its header.

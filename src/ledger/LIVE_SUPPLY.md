@@ -1,7 +1,7 @@
 # How to check the supply
 
-This page describes the default v18 rules. The [v19 experiment](RENEWAL_CAPACITY.md)
-changes the timing of the reserve and how to interpret the public shortfall.
+XAD v19 keeps two public balance ranges per strand. The
+[cutoff rule](RENEWAL_CAPACITY.md) protects space for future issuance.
 
 Run `supply 2` to audit strand 2 from its pinned opening. Run
 `supply 2 live` to see what the retained master statements alone
@@ -36,7 +36,9 @@ total    = A + I
 ```
 
 [PoolLedger](pools.rs) carries an interval for each of `A` and `M`,
-an exact integer for `I` and commitments to the two hidden values.
+an exact integer for `I` and commitments to the nominal opening and
+the moved value. After conversion the opening commitment still records
+the amount before capping.
 The maximum possible previous balance and maximum possible current
 balance may require different choices of `M`. Adding those maxima
 would double count money. The public upper bound on the total is
@@ -51,7 +53,7 @@ opening key, a private balance database or a second message from Alice.
 
 ## What the master signs
 
-Every [master](../block.rs) uses format bits `0x70`. The high bit
+Every [master](../block.rs) uses format bits `0x78`. The high bit
 indicates merged mining and the low three bits select a strand.
 The [pool fields](../pool/mod.rs) have the following sizes.
 
@@ -89,31 +91,30 @@ binds the body hash, payment and renewal counts and ordered key images.
    fit after those rewards. A checkpoint claim must also fit. Commit
    the new accounts only after every check passes.
 
-An upper bound can still be loose. An early renewal that moved 100
-with a limit of 150 can displace a later 50-atom renewal near the cap.
-Different proposals can also compete for the same room. The rules
-reduce false rejections without guaranteeing inclusion.
+The public upper bound on cumulative renewals cannot exceed the
+opening stock. Moving backing between pools leaves the total unchanged.
+An earlier renewal with a loose bound cannot use up the public budget
+for a later funded renewal. Block space can still run out.
 
 ## Expiry, reduction and pruning
 
-The last eligible master moves its renewals before expiry. The
-unrenewed part of the old pool then expires. The current balance
-becomes the next opening. Before that handoff, the strand must keep
-room for a full period of tail subsidies and one maximum checkpoint
-award. This leaves a retained limit of 182,374,487,137 atoms.
+The last eligible master moves its renewals before expiry. Unrenewed
+old backing expires. To leave room for a full period of tail subsidies
+and one maximum checkpoint award, cap both endpoints of the current
+balance at 182,374,487,137 atoms. This gives the next opening interval.
 
-If public issuance alone exceeds the retained limit, no renewal
-can have entered that period. The exact reduction is then the excess
-of issuance over the limit. Convert each surviving receipt by
-multiplying by the retained limit, dividing by the original total
-and rounding down. Separate rounding may leave unspendable residue.
+The public excess is the amount by which the upper endpoint exceeded
+that limit. It determines the [conversion](RENEWAL_CAPACITY.md#what-a-receipt-is-worth)
+of each surviving receipt. The first three atoms are protected. A loose
+bound can cause conversion even when the exact balance would have fit.
+The actual loss depends on the individual receipts and rounding.
 
 A [boundary](boundary.rs) commits to the opening interval, commitment,
 losses, maturity data and authenticated source records. It preserves
 which outputs share a payment limit. Local [pruning](compact.rs) keeps
 the signed master, output records, fees, payment references and IDs
 needed to recheck the attached Curve41417 proofs. A compact restart
-relies on local v18 validation pins for the discarded serial proofs.
+relies on local v19 validation pins for the discarded serial proofs.
 A fresh audit needs the original authenticated bodies. Expired outputs
 cannot return.
 
@@ -151,6 +152,5 @@ This result needs correct arithmetic, fixed public parameters and
 the actual parent records. The [conservation argument](CONSERVATION.md)
 separates that result from history validation and the Curve41417 proof.
 
-**Availability.** One submission is enough for the protocol. Limits,
-maturity, contention, fees and expiry can still cause rejection. A
-smaller limit can improve admission while revealing more information.
+**Availability.** Each funded, eligible renewal fits the public budget.
+Inclusion still depends on the ring, fees, block space and time to expiry.

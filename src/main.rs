@@ -4,13 +4,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use xad::{Error, Result};
 
 fn run() -> Result<()> {
-    #[cfg(feature = "renewal-v19")]
     eprintln!(
         "XAD v19 experiment. Cutoff conversion can reduce all surviving receipts. Use isolated test funds."
-    );
-    #[cfg(not(feature = "renewal-v19"))]
-    eprintln!(
-        "XAD v18 with rolling conservation rewards. Experiments only. Use isolated test funds."
     );
     let mut console = app::Console::new()?;
     let args: Vec<_> = std::env::args().skip(1).collect();

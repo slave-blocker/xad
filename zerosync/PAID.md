@@ -11,9 +11,11 @@ records, so the sender can go offline. A miner can keep mining without
 a proof. A ZeroSync prover can publish a checkpoint while the conservation
 prover is still working.
 
-The [v18 node](../src/zerosync.rs) accepts master format `0x70`,
-version 4 receipts (`XADpkt04`) and snapshots `XADDEV32` and `XADLOC32`.
-Start a fresh local history and upgrade every node together. Ordinary
+The [v19 node](../src/zerosync.rs) accepts master format `0x78`,
+version 5 receipts (`XADpkt05`) and snapshots `XADDEV33` and `XADLOC33`.
+The verifier pins the v19 guest image. Receipts from the experimental
+build use a different image and must be regenerated. Start a fresh local
+history and upgrade every node together. Ordinary
 payments keep their v15 encoding.
 
 ## Try it
@@ -38,7 +40,7 @@ zerosync
 ```
 
 The first proof goes to
-`.xad-expiry/master-pools-v18/zerosync/batch1.audit`. The optional last
+`.xad-expiry/master-pools-v19/zerosync/batch1.audit`. The optional last
 number limits the work and defaults to 20. The `zerosync prove` command
 reads this file and publishes one combined receipt. The operators can
 be different people. They only need to share the public contribution and
@@ -289,10 +291,11 @@ validation pins. Initialized nodes keep native fork choice and ordinary
 
 ## Timing and limits
 
-The [measured v18 run](../BENCHMARKS.md#generating-receipts) checked
-20 masters in a 210,512-byte off-chain proof. A single 210,583-byte
-checkpoint paid 20 atoms to each prover alongside the full miner subsidy. A short proof run
-cannot predict the cost of replaying a complete retained period.
+The [measured v19 run](../BENCHMARKS.md#generating-receipts) checked
+20 masters in a 208,554-byte off-chain proof. A single 208,807-byte
+checkpoint paid 20 atoms to each prover alongside the full miner subsidy.
+A short proof run cannot predict the cost of replaying a complete
+retained period.
 
 At a fixed 20-bit target, a search takes about 1,048,576 trials on average.
 The target can change every 16 checkpoints. A span below 2,250 seconds
@@ -303,7 +306,7 @@ timestamps. The target does not directly adjust the CPU cost of recursion.
 Masters added during proving can earn a reward in the next checkpoint.
 Producing the first proof does not guarantee settlement. The miner
 selects a receipt and binds it to a ticket. The signed 20-master sample
-occupies 315,200 bytes, including one 211,342-byte genesis proof slave.
+occupies 313,426 bytes, including one 209,568-byte genesis proof slave.
 Each of the eight strands can require its own copy of a receipt.
 
 The guest checks SHA-256d linkage, work, the view and any public replay. Nodes still

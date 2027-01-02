@@ -1,44 +1,22 @@
-# XAD — yacc (yet another crypto currency)
+# XAD · Eight strands, one wallet
 
-## A note from the creator
+**A Monero-inspired node and wallet in Rust.** A single node follows
+eight chains in parallel. Each has its own miners’ rewards, payments,
+expiry calendar and supply audit. One RandomX ticket selects the
+strand a miner can extend.
 
-> The creator of this repo used a prompt box to purify its input from all
-> profanities, and will never ever code another line himself.
+[Run it](#build-and-run) · [Renew coins](#private-solo-renewals) · [See the rewards](#who-gets-paid) · [Wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md)
 
-**XAD is a Monero-inspired node and wallet written in Rust.** Every node
-follows eight parallel blockchains called *strands*. You can run several
-nodes, connect them, mine blocks and send payments in one local process.
-The ordinary console simulates peer links in memory. The optional CPU
-prover connects to a local helper over loopback.
-
-- 📨 **Pay an offline recipient.** Each input puts the real source in a ring with 15 decoys. The recipient scans for the payment later.
-- ⛏️ **Mine across eight strands.** The last three bits of a successful RandomX ticket select the strand. Each strand targets one master block every two minutes.
-- ✂️ **Renew before expiry.** Each strand periodically discards old blocks. Renew an old receipt privately on your own before the cutoff.
-- 🧮 **Check the supply.** Anyone can check issuance and balance ranges in whole atoms. Wallets decrypt their own amounts.
-
-[Run XAD](#build-and-run) · [Rewards](#who-gets-paid) · [Payment sizes](#transaction-sizes) · [Node and wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md) · [Security limits](#security-disclaimer)
+| 8 strands | 16 ring members | 120 seconds | 10,000 atoms |
+|:---:|:---:|:---:|:---:|
+| per node | per input | target per strand | per XAD |
 
 > [!WARNING]
-> **Experimental and unaudited.** Use disposable wallets and a fresh local
-> chain. The v18 node rejects older masters. Keep old snapshots,
-> validation pins, payment bodies and wallets with pending swaps separate.
-> Use the same version on every node in a test network.
-
-**Can everyone renew their XAD?** On **v18** (the default), public
-capacity can run out even if you can pay the fee. The extra proof
-helps when a large decoy makes your renewal look too expensive.
-It cannot raise the public limit on renewals.
-
-On the [opt-in v19 network](src/ledger/RENEWAL_CAPACITY.md), every
-otherwise valid solo renewal passes the public capacity check, even
-if everyone renews. At the cutoff, all surviving receipts can lose
-value above their first three atoms.
-
-**Neither version guarantees confirmation before expiry.** Miners
-need enough block space to include your renewal. Renew early and
-check confirmation. Your receipt must also leave at least one atom
-after the fee. A three-atom receipt renewed for a two-atom fee leaves
-one atom, too little to renew again on its own.
+> **Experimental software. XAD runs v19 only.** Use disposable wallets
+> on a fresh isolated chain. Keep earlier data, backups and pending swaps
+> separate. Upgrade every node together. Old snapshots and proof packets
+> have no migration path. The current ZeroSync guest also has a different
+> image ID from the earlier v19 experiment.
 
 ## Build and run
 
@@ -46,7 +24,7 @@ Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
 On x86-64 Ubuntu 24.04 or Linux Mint 22, install the system dependencies
 with `sudo apt install git build-essential librandomx-dev`.
 
-The console keeps its data under `.xad-expiry/master-pools-v18/`.
+The console keeps its data under `.xad-expiry/master-pools-v19/`.
 Build it from the repository root. If the
 [locked dependencies](Cargo.lock) are already cached, you can add
 `--offline` to the build command.
@@ -74,161 +52,8 @@ quotes on strand 2 should be **one atom** and **two atoms**. `supply all`
 replays the eight ledgers and totals the lower and upper bounds. The last query
 rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut).
 
-## What keeps the supply in check?
-
-Each debit has a one-use serial. The payment proof checks that the
-inputs cover the outputs and fee. On each strand, a renewal moves the
-same hidden amount from the previous period’s pool to the current one.
-Validators update both pool commitments from the signed payments and
-track a [public range for each balance](src/ledger/LIVE_SUPPLY.md#two-balances-and-one-total).
-
-**A large decoy alone cannot block a solo renewal that fits the current
-quote.** Alice renews a 100-atom receipt to Bob with a two-atom fee
-and no reduction. Bob receives 98 atoms and the miner collects two.
-If a decoy raises the
-ring’s upper bound to 200 atoms and only 150 atoms of room remain,
-Alice’s wallet [proves the debit fits](#private-solo-renewals) in
-one submission. Only 100 atoms move.
-
-The eight strands together have a **147,573,952.5896 XAD** ceiling on live
-backing. Expiry and reductions make room for ongoing issuance. There is
-no lifetime issuance cap. A bad proposal is rejected. A node that finds
-a contradiction in its accepted accounts halts and alerts its peers.
-The [conservation argument](src/ledger/CONSERVATION.md) explains the
-checks and their assumptions.
-
-The [local research archive](#local-tests-and-research) includes the
-illustrated serial report and the v18 proofs in
-`research/zero-knowledge-pools/`. One proof checks the public counters
-using integers alone. A second connects the credits to those counters
-using the payment equations and the records of the validated branch.
-
-## Who gets paid?
-
-One coinbase can pay three people. **Sending still takes one action.**
-The provers work from public records after the payments have confirmed.
-
-| Role | Work | Reward |
-|---|---|---|
-| Miner | Finds a RandomX ticket and signs the master | 26.4 XAD through height 691,200 on that strand, then 0.6 XAD, plus fees |
-| ZeroSync prover | Links the eight strand tips to the previous checkpoint | 1 atom per newly checkpointed master |
-| Conservation prover | Replays the public pool arithmetic for a batch of masters | 1 atom per newly checked master |
-
-For example, the first paid checkpoint covers **20 masters** and includes
-conservation work for the same 20. With no fees, its settling block pays
-**264,000 + 20 + 20 = 264,040 atoms**. One XAD is 10,000 atoms.
-Conservation is paid in **that same coinbase**, only if its proof was
-included. ZeroSync can settle alone. Reusing the checkpoint pays neither
-prover a second time.
-
-The two counts can differ. The conservation prover can catch up while
-the records remain available. In a [measured run](BENCHMARKS.md#generating-receipts)
-ZeroSync combined both proofs into **one 210,583-byte receipt**. The first
-use on each strand carries the full packet. Reusing the active checkpoint
-needs only its ID and two counts, 40 bytes in the ticket.
-
-The prover addresses, fees and rewards are public. The conservation
-prover sees the same balance ranges as anyone replaying the chain.
-It needs no private amounts. A range can sometimes narrow to a single
-value. Every node still checks payments, public bounds and rewards.
-[How to prove and claim a reward](zerosync/PAID.md#try-it)
-
-## Transaction sizes
-
-The v18 node keeps the **v15 payment format**. Plain payments have
-four fixed signed lengths, including every mandatory proof and signature. Change counts as
-an output. Sending a different amount with the same shape keeps the same
-size.
-
-| Inputs → outputs | Signed bytes | Empty-queue bid |
-|---|---:|---:|
-| 1 → 1 | 10,414 | 1 atom |
-| 1 → 2 | 14,658 | 1 atom |
-| 2 → 1 | 14,477 | 1 atom |
-| 2 → 2 | 18,720 | 2 atoms |
-
-**Why does a payment still need its own proof?** The node has to check
-a payment as soon as it arrives. In a one-input, one-output payment,
-7,918 bytes prove funding. A later checkpoint replays public accounting
-for confirmed masters. It cannot replace the sender’s proof.
-
-A two-input, two-output payment saves 1,383 bytes compared with v14.
-The [new proof tables](src/transaction/fail_stop/funding/parameters.rs) add 97,248 bytes
-once per build. Their setup and privacy properties need independent
-review. [See the byte breakdown](GUIDE.md#where-the-savings-come-from).
-
-### Private solo renewals
-
-The room checks and failure rates below describe **v18**. See the
-[v19 rules and measurements](src/ledger/RENEWAL_CAPACITY.md) for the
-separate development network.
-
-Use `coins alice 2` to find the height and index of a renewable output.
-Then use `renew alice 2 HEIGHT INDEX` for self-payment or append `bob`
-to send the new receipt to Bob. The owner signs alone. The 15 decoy
-owners and recipient can all be offline. The fee starts at two atoms.
-
-| Renewal | Signed bytes | Extra bytes sent with it |
-|---|---:|---:|
-| Ring limit fits | 10,414 | 0 |
-| Ring limit fits after a reduction | 15,306 | 0 |
-| Smaller signed limit | 6,598–10,414 | 1,049 |
-| Smaller signed limit after a reduction | 11,488–15,306 | 1,049 |
-
-The wallet checks how much the ring can raise the public upper bound
-on renewals, allowing for the mature backing in the old pool. If that
-increase fits after reserving scheduled mining rewards, the ring alone
-suffices. Otherwise the wallet signs the remaining room as a ceiling.
-The serial proof checks that the new receipt plus the fee fits. The
-wallet sends an additional range proof for the miner to include in
-the master.
-
-**What does the next sender see?** In Alice’s example, assume the old
-pool has ample backing. Her wallet signs a ceiling of 150. The proof
-certifies a debit of at most 150. The next sender sees zero guaranteed
-room. A ceiling of 100 would have left 50 available. The next sender
-cannot change the ceiling Alice signed.
-
-Another renewal or a prover reward can change the quote before
-confirmation. When several renewals share a master, validators
-[count each candidate output once](src/pool/splits.rs)
-and keep both outputs of a split payment within their shared limit.
-[See the worked example](src/transaction/RENEWALS.md#a-renewal-of-100-atoms).
-
-**How often does room run out?** In a [simulation of the first cutoff](BENCHMARKS.md#renewal-capacity)
-with two split payments per eligible master, public limits blocked
-no requests at 80% receipt participation and 1.33% to 1.35% at 90%.
-The exact amounts fit in both cases. These are synthetic workloads.
-There is no measured failure rate for real wallets.
-
-### Which amounts can an observer see?
-
-Follow one receipt across a cutoff. All numbers are atoms. Assume no
-reduction, an initial ring of equal miner payouts and no larger decoy
-limit at renewal. The wallet column combines the views of the people
-involved. An observer does not see those private wallet records.
-
-| Step | What the wallets know | What anyone can see or calculate |
-|---|---|---|
-| Miner payout | The miner receives 16,500 | The payout is 16,500 |
-| Payment in month eight | Bob receives 10,000 and the miner keeps 6,499 in change | Fee 1, two outputs sharing 16,499, and 16 ring members |
-| Bob renews in the next period | Bob spends 10,000 and receives 9,998 | Fee 2, one output, 16 ring members and a gross range of 3 to 16,498 |
-| After the cutoff | Bob can recover 9,998 with his keys | The new receipt has an upper limit of 16,496 |
-
-Each output in the split needs at least one atom. Either can therefore
-hold at most 16,498. The [master](src/ledger/LIVE_SUPPLY.md) commits to
-the 10,000 actually moved. The public upper bound is a limit, never an
-extra credit. A full replay can sometimes narrow the range to a single
-value. For example, all eligible inputs might be equal public rewards.
-
-### Sender work and fees
-
-One XAD equals 10,000 atoms. An empty relay queue asks for one atom per
-started 16 KiB, so **a two-input, two-output payment costs two
-atoms to relay**. A busy queue can ask for more.
-The miner ranks eligible payments by fee per byte. Signed sender work
-determines how far into an expanded block a payment can fit.
-[Check the fee and work rules](GUIDE.md#sender-work-and-fees).
+The console simulates peers in one process. The optional
+[CPU prover](zerosync/README.md) uses a local helper over loopback.
 
 ## Using the wallet
 
@@ -241,25 +66,139 @@ determines how far into an expanded block a payment can fit.
 
 ### When do my coins expire?
 
-Each strand counts one month per 21,600 master blocks. An output received
-in **month 3** can be spent normally through month 16. In months 17–32
-it can only be renewed. A renewal confirmed in month 20 moves its deadline
-to the end of month 48. A queued renewal alone leaves the original
-output to expire at the end of month 32.
+Each strand counts one month every 21,600 masters. Say Alice receives
+a payment in **month 3** on strand 2.
 
-Check `coins alice 2` for Alice’s deadlines on strand 2.
-[See the cutoff calendar](GUIDE.md#one-strand-across-five-cuts).
+| Months on strand 2 | What Alice can do |
+|---|---|
+| 3–16 | Spend the payment once it matures. Change shares its original deadline. |
+| 17–32 | Renew it to herself or another address. A renewal confirmed in month 20 moves the new receipt’s deadline to month 48. |
+| End of 32 | The original receipt expires. A renewal still in the queue has missed the cut. |
+
+[Follow one strand across five cuts](GUIDE.md#one-strand-across-five-cuts)
+
+### Private solo renewals
+
+**Every otherwise valid, funded renewal fits the v19 public budget.**
+A large decoy or someone else’s earlier renewal cannot exhaust that
+budget. The owner signs alone. The recipient and all 15 decoy owners
+can be offline.
+
+```text
+coins alice 2
+renew alice 2 HEIGHT INDEX
+```
+
+Replace `HEIGHT INDEX` with the position shown by `coins`. Append `bob`
+to the second command to send the renewed receipt to Bob.
+
+**Example.** Alice renews 100 atoms and pays two in fees. Bob gets
+98 atoms. A 200-atom decoy can raise the public upper bound, but only
+100 atoms move. The normal wallet signs no separate ceiling. A custom
+signer can still include a tighter public limit and prove it.
+
+> [!IMPORTANT]
+> **Check confirmation before expiry.** The minimum fee is two atoms
+> and a renewal must leave at least one. A three-atom receipt can renew
+> once into one atom. That atom can be combined with other funds during
+> its spending period. It cannot cover another solo renewal on its own.
+> A valid ring, block space and timely inclusion are still required.
+
+In a [single-strand simulation](src/ledger/RENEWAL_CAPACITY.md#measurements),
+all 62,193,656 funded requests passed the public budget check over four
+cuts. When a separate run limited service to 20 renewals per master,
+5,530,390 requests were still waiting at the second cut.
+
+[Wallet examples](src/transaction/RENEWALS.md) · [Capacity proof and simulations](src/ledger/RENEWAL_CAPACITY.md)
 
 ### What happens at a cut?
 
-At month 32 and every 16 months thereafter, the strand keeps the newest
-345,600 masters plus genesis. Outputs in discarded blocks expire permanently.
-Local pruning only changes which block bodies a node stores.
+At month 32 and every 16 months thereafter, the strand keeps genesis
+and its newest 345,600 masters. Receipts in discarded blocks expire
+permanently. Local pruning only changes which bodies the node stores.
+
+**Surviving balances can fall.** Each cut makes room for future rewards.
+If the public upper bound exceeds the opening limit, the wallet applies
+the same [conversion rule](src/ledger/RENEWAL_CAPACITY.md#what-a-receipt-is-worth)
+to each surviving receipt, including new payments and rewards. The first
+three atoms are protected. The excess scales down and rounds down to
+whole atoms. Fees apply separately.
 
 A fresh node replays retained blocks and assumes the strongest available
 settled checkpoint history is honest for the discarded portion. A receipt
 cannot recheck discarded tickets or payments.
 [Read the ZeroSync trust assumptions](GUIDE.md#what-happens-at-a-cut).
+
+## What keeps the supply in check?
+
+A renewal moves backing from the previous period to the current period.
+Both balances contain the same hidden transfer with opposite signs.
+
+```text
+previous = opening − renewed
+current  = issuance + renewed
+combined = opening + issuance
+```
+
+A node checks integer bounds on both pools. The combined cap is
+**18,446,744.0737 XAD per strand**. Run `supply 2` to check the pinned
+history and `supply 2 live` to check what the retained masters alone
+establish. The latter can give a wider range. The public conversion
+excess is an upper bound on backing retired at the cut. A wallet
+computes its own loss receipt by receipt.
+
+[Public accounts](src/ledger/LIVE_SUPPLY.md) · [Conservation and assumptions](src/ledger/CONSERVATION.md)
+
+## Who gets paid?
+
+| Role | Work | Reward |
+|---|---|---|
+| Miner | Finds a RandomX ticket and signs the master | 26.4 XAD through height 691,200 on that strand, then 0.6 XAD, plus fees |
+| ZeroSync prover | Links the eight strand tips to the previous checkpoint | 1 atom per newly checkpointed master |
+| Conservation prover | Replays the public pool arithmetic for a batch of masters | 1 atom per newly checked master |
+
+In a [local v19 run](BENCHMARKS.md#generating-receipts), a 208,807-byte
+checkpoint covered **20 masters** and included conservation work for
+the same 20. With no fees, its settling block paid
+**264,000 + 20 + 20 = 264,040 atoms**. One XAD is 10,000 atoms.
+Conservation is paid in **that same coinbase**, only if its proof was
+included. ZeroSync can settle alone. Reusing the checkpoint pays neither
+prover a second time.
+
+The two prover counts can differ. The first use on each strand carries
+the full receipt. Later uses of the same active checkpoint carry its ID
+and two counts in 40 ticket bytes. Every node still validates payments.
+[Generate a paid checkpoint](zerosync/PAID.md#try-it).
+
+## Transaction sizes
+
+XAD v19 uses **payment encoding v15**. The payment codec has its own
+version number. The signed length includes all required proofs and
+signatures. Count change as an output. Changing the amount alone
+leaves the length unchanged.
+
+| Inputs → outputs | Signed bytes | Empty-queue bid |
+|---|---:|---:|
+| 1 → 1 | 10,414 | 1 atom |
+| 1 → 2 | 14,658 | 1 atom |
+| 2 → 1 | 14,477 | 1 atom |
+| 2 → 2 | 18,720 | 2 atoms |
+
+| Renewal | Signed bytes | Extra bytes sent with it |
+|---|---:|---:|
+| Wallet renewal | 10,414 | 0 |
+| Wallet renewal with conversion | 15,306 | 0 |
+| Optional signed limit | 6,598–10,414 | 1,049 |
+| Optional signed limit after a reduction | 11,488–15,306 | 1,049 |
+
+### Sender work and fees
+
+An empty relay queue asks for one atom per started 16 KiB, subject
+to the minimum fee for the payment type. Busy queues can ask for more.
+Miners rank eligible payments by fee per byte. Signed work determines
+how far into an expanded block a payment can fit.
+
+[Fee and work rules](GUIDE.md#sender-work-and-fees) · [Proof sizes](GUIDE.md#where-the-savings-come-from)
 
 ## Local tests and research
 
@@ -270,38 +209,26 @@ local archive. Without those files, `cargo test` can succeed with zero tests.
 To run the checks, copy the contents of the matching backup's `local/`
 directory into the project root. If you have already built XAD, run
 `touch build.rs` once so Cargo detects the restored files.
-The backup supplies `tests/`, the two ZeroSync demos in `examples/` and `research/`.
+The backup supplies `tests/`, the replay demos in `examples/` and
+`research/`. The proof generator ships with the node.
 Unit tests mirror the source tree. For example, the wallet checks for
 `src/wallet/mod.rs` live in `tests/unit/wallet/mod.rs`.
 
 ### Zero-knowledge master pools
 
-The [accounting rules](src/ledger/LIVE_SUPPLY.md) apply to every master.
-With the local tests restored, exercise the hidden transfers, the last
-atom of available room and replay after pruning.
+With matching v19 recordings and the local archive restored, run the
+ledger, conversion and renewal checks. Lean 4.12.0 checks the arithmetic
+model under its stated assumptions.
 
 ```sh
-cargo test --release --locked --offline --lib -- --test-threads=1 \
+cargo test --release --locked --offline --lib -- \
   pool:: ledger::pools:: ledger::live:: transaction::renewal:: ledger::conservation::
+lean -j1 research/renewal-v19/Renewal.lean
 ```
 
-For a two-node example with saved receipts and all three rewards, use
-`./zerosync/run.sh demo` with the [local toolchain](zerosync/README.md#run-it).
-
-To replay the [renewal proof](src/ledger/CONSERVATION.md#the-renewal-limit)
-and the eight-strand accounting checks, use Lean 4.12.0, Python 3 and
-the local Git history containing `06769b6`. The script reads selected
-integer expressions from the current Rust files and earlier proofs
-from that commit. It leaves the working branch in place.
-
-```sh
-bash research/zero-knowledge-pools/verify.sh
-```
-
-With Rust 1.88.0 and the offline build dependencies, add `--rust` to
-check selected paths through the validator as well. This checks which
-calls must succeed before a block can enter the ledger. It leaves the
-compiler and the mapping from Rust arguments to the model open to review.
+The [ZeroSync guide](zerosync/README.md) covers the optional toolchain.
+`./zerosync/run.sh prove-demo` generates new receipts with disposable
+wallets and verifies settlement locally.
 
 ## Verify the payment sizes
 
@@ -322,23 +249,23 @@ two nodes, run the [wallet-to-block test](BENCHMARKS.md#wallet-to-block).
 <a name="security-disclaimer"></a>
 ## Security and privacy limits
 
-Fixed lengths still reveal the number of inputs and outputs. Ring members,
-fees and work levels are public. If all possible inputs have the same
-known value, an observer can infer the total after fees.
+**Sixteen candidates need not be equally likely.** A ring shows its
+members. Their ages, whether they came from rewards or payments, and
+the renewal marker can help an observer rank them. Fees, work levels,
+transaction shape and rewards are public. If all possible inputs have
+the same known value, the amount after fees can be inferred.
 
-The [renewal theorem](src/ledger/CONSERVATION.md#the-renewal-limit)
-derives an upper bound on the actual serial debit from exact monetary
-equations. The [supply proof](src/ledger/CONSERVATION.md#what-lean-checks)
-follows those debits through fees, rewards, pruning and expiry.
-Neither proof needs the setup coefficients to stay secret. Both require
-correct arithmetic and the original validated records. Nodes also check
-[public balance bounds](src/ledger/LIVE_SUPPLY.md) and can
-[halt on verified evidence](GUIDE.md#reporting-a-verified-failure) across
-all eight strands. Detecting every instance of hidden inflation under
-total cryptographic failure and proving every forged authorization
-remain open research goals.
+The [funding proofs](GUIDE.md#payment-proofs) and their setup need
+independent review. Public arithmetic constrains supply. Connecting
+each private payment to that supply requires correct equations and
+authentic records. Nodes can [halt on verified evidence](GUIDE.md#reporting-a-verified-failure).
+Detecting every instance of hidden inflation under total cryptographic
+failure and proving every forged authorization remain open goals.
 
-[Payment proofs](GUIDE.md#payment-proofs) · [Ring privacy](GUIDE.md#ring-privacy) · [Private solo renewals](src/transaction/RENEWALS.md) · [ZeroSync](zerosync/PAID.md)
+## A note from the creator
+
+> The creator of this repo used a prompt box to purify its input from all
+> profanities, and will never ever code another line himself.
 
 ## Monero donations
 

@@ -126,7 +126,7 @@ even if the inner proof length was changed to match a shorter or longer
 payload. Tests for the [proof layout](fail_stop/funding/compact/packed.rs)
 cover both ends of the permitted reduction interval.
 
-Use transaction version 15 with master format `0x70`. Start a fresh development
+Use transaction version 15 with master format `0x78`. Start a fresh development
 chain and keep earlier payment bodies, snapshots and pins separate.
 
 ### Payment privacy requirements

@@ -9,7 +9,6 @@ anyhow = "1"
 risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["std", "getrandom", "heap-embedded-alloc"] }
 
 [features]
-renewal-v19 = []
 paid-checkpoints = []
 
 [[bin]]

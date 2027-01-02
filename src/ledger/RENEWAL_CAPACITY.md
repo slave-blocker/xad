@@ -1,4 +1,4 @@
-# Renewal capacity in the v19 experiment
+# Renewal capacity in XAD v19
 
 **A funded solo renewal cannot be refused for lack of public retention
 room.** This includes the case where every eligible receipt requests
@@ -7,19 +7,16 @@ subsidies, prover limits, maturity and expiry. A cutoff can now reduce
 the value of all surviving receipts, including recent payments, mining
 rewards, prover awards and renewals.
 
-Use a fresh isolated chain with disposable funds. The default build
-continues to use [v18](LIVE_SUPPLY.md).
+Use a fresh isolated chain with disposable funds. XAD runs v19 only.
 
 ```sh
-cargo run --release --locked --offline --features renewal-v19 -- shell
+cargo run --release --locked --offline -- shell
 ```
 
 With the [local prover toolchain](../../zerosync/README.md), use
-`XAD_RENEWAL_V19=1 bash zerosync/run.sh shell`. All participants must
-select the same rules. The experiment has separate master format bits
-(`0x78`), boundary domains, snapshot tags, compact pins, console
-directory and ZeroSync packet and guest IDs. There is no migration
-of a v18 snapshot or proof. Keep backups and pending swaps separate.
+`bash zerosync/run.sh shell`. All nodes require master format `0x78`,
+the v19 boundary and validation pins, and the current ZeroSync guest.
+Keep prior snapshots, proofs, backups and pending swaps separate.
 
 ## What is guaranteed
 
@@ -168,7 +165,7 @@ y they require the equivalent of
 The offset is public. It does not change the secret masks. With
 amounts at most C, even the sum of both products, offset and remainder
 is below 2^78. This leaves the same integer interpretation of the
-bounded scalar equation as in the [v18 argument](CONSERVATION.md).
+bounded scalar equation as in the [integer argument](CONSERVATION.md).
 
 For two siblings of total T, the joint ceiling includes the offset
 twice. The [shared calculation](../pool/splits.rs) also caps the result
@@ -224,5 +221,3 @@ The signed tests use sparse parents and simulated ticket work.
 The arithmetic proof assumes valid funding, count bounds and correct
 integer inputs. It does not formally verify the Rust implementation,
 cryptographic soundness, the full network or transaction inclusion.
-Both guest images were rebuilt and checked against their pins. A new
-recursive v19 receipt has yet to be generated and settled.

@@ -13,9 +13,9 @@ throughout the retained history.
 
 With the [local toolchain](#run-it) installed, use these commands
 from the repository root. The demo, timings and test commands use the
-[local test archive](../README.md#local-tests-and-research).
+[local test archive](../README.md#local-tests-and-research) with matching v19 recordings.
 
-| Command | XAD v18 with version 4 receipts |
+| Command | XAD v19 with version 5 receipts |
 |---|---|
 | `./zerosync/run.sh demo` | Check two saved receipts and all three payments on two nodes. |
 | `./zerosync/run.sh timings` | Measure tip capture, snapshot encoding, native restore, receipt import and eight-strand bootstrap. |
@@ -23,7 +23,7 @@ from the repository root. The demo, timings and test commands use the
 | `./zerosync/run.sh shell` | Open the CPU prover console. See [the two prover commands](PAID.md#try-it). |
 | `./zerosync/run.sh prove-demo` | Generate a genesis receipt and a paid 20-master successor with disposable wallets. |
 | `./zerosync/run.sh resume RUN` | Continue from the first saved receipt using the printed run name. |
-| `./zerosync/run.sh guest` | Build the version 4 guest. |
+| `./zerosync/run.sh guest` | Build the v19 guest for version 5 receipts. |
 
 Only proof generation requires the `zerosync-prover` feature and
 the matching guest. Checking receipts works in every build. The guest

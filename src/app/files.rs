@@ -11,9 +11,6 @@ use xad::wallet::Wallet;
 use xad::{Error, Pins, Result};
 use zeroize::Zeroizing;
 
-#[cfg(not(feature = "renewal-v19"))]
-pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v18";
-#[cfg(feature = "renewal-v19")]
 pub(super) const DATA_DIR: &str = ".xad-expiry/master-pools-v19";
 
 fn directory(path: &Path) -> Result<()> {
@@ -91,11 +88,23 @@ pub fn import(name: &str) -> Result<Block> {
     Block::from_bytes(&read(&path("blocks", name)?, 32 * 1024 * 1024)?)
 }
 
+// A failed write must not leave a partial file that blocks a retry.
+// Only clean up a file that this call created exclusively.
+fn write_new(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<()> {
+    let file = create(path)?;
+    if let Err(error) = write(file) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn write_proof(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = create(path)?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| Error("ZeroSync packet write failed"))
+    write_new(path, |mut file| {
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Error("ZeroSync packet write failed"))
+    })
 }
 
 pub fn export_checkpoint(name: &str, proof: &xad::zerosync::Checkpoint) -> Result<()> {
@@ -142,18 +151,25 @@ pub fn guest() -> Result<Vec<u8>> {
     read(Path::new(&guest), 16 * 1024 * 1024)
 }
 
+fn save_snapshot(location: &Path, node: &Node) -> Result<()> {
+    write_new(&location.with_extension("chain"), |file| {
+        let mut chain = BufWriter::new(file);
+        let pins = node.snapshot(&mut chain)?;
+        chain
+            .flush()
+            .and_then(|_| chain.get_ref().sync_all())
+            .map_err(|_| Error("snapshot flush failed"))?;
+        write_new(&location.with_extension("pins"), |mut file| {
+            file.write_all(&pins.bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|_| Error("pin write failed"))
+        })
+    })
+}
+
 pub fn save(name: &str, node: &Node) -> Result<()> {
     let location = path("nodes", name)?;
-    let mut file = BufWriter::new(create(&location.with_extension("chain"))?);
-    let pins = node.snapshot(&mut file)?;
-    file.flush()
-        .and_then(|_| file.get_ref().sync_all())
-        .map_err(|_| Error("snapshot flush failed"))?;
-    let mut separate = create(&location.with_extension("pins"))?;
-    separate
-        .write_all(&pins.bytes())
-        .and_then(|_| separate.sync_all())
-        .map_err(|_| Error("pin write failed"))?;
+    save_snapshot(&location, node)?;
     // The optional receipt is separate from the native checkpoint and pins.
     if let Some(proof) = node.zerosync()
         && let Err(error) = write_proof(&location.with_extension("zerosync"), proof.as_bytes())

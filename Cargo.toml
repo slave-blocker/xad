@@ -6,7 +6,6 @@ rust-version = "1.88"
 publish = false
 
 [features]
-renewal-v19 = []
 zerosync-prover = ["dep:risc0-binfmt", "dep:risc0-zkos-v1compat", "risc0-zkvm/client"]
 
 [dependencies]

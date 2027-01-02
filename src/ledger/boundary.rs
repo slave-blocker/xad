@@ -86,14 +86,7 @@ impl Ledger {
 }
 
 fn member_digest(id: OutputId, member: Witness) -> Hash {
-    hash(
-        if cfg!(feature = "renewal-v19") {
-            b"boundary/member/v19"
-        } else {
-            b"boundary/member/v18"
-        },
-        &[&id.bytes(), &member.bytes()],
-    )
+    hash(b"boundary/member/v19", &[&id.bytes(), &member.bytes()])
 }
 
 fn spend_digest(image: &Compressed) -> Hash {
@@ -175,10 +168,8 @@ impl Boundary {
         self.pools.encode(out);
         self.raw_tip.encode(out);
         self.money.encode(out);
-        {
-            crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
-            crate::zerosync::write_attachment(self.settled.as_ref(), out);
-        }
+        crate::zerosync::write_attachment(self.checkpoint.as_ref(), out);
+        crate::zerosync::write_attachment(self.settled.as_ref(), out);
         (self.hashes.len() as u64).encode(out);
     }
 
@@ -186,11 +177,7 @@ impl Boundary {
         let mut header = Vec::new();
         self.header(&mut header);
         hash(
-            if cfg!(feature = "renewal-v19") {
-                b"boundary/master-pools/v19"
-            } else {
-                b"boundary/master-pools/v18"
-            },
+            b"boundary/master-pools/v19",
             &[&header, self.hashes.as_flattened()],
         )
     }

@@ -2,6 +2,11 @@
 
 [Back to XAD](README.md) · [Payment sizes](#wallet-to-block) · [ZeroSync](#zerosync) · [Test suite](#test-suite)
 
+**XAD runs v19 only.** Timings and byte counts marked v18 describe
+archived runs. Their blocks and proofs cannot be replayed as v19 data.
+For current renewal rules and measurements, see
+[v19 renewal capacity](src/ledger/RENEWAL_CAPACITY.md#measurements).
+
 Restore the [local tests and demos](README.md#local-tests-and-research) first.
 Run commands from the repository root with [build dependencies](README.md#build-and-run)
 and locked Cargo packages available locally. Use two workers and run
@@ -285,7 +290,7 @@ at least three atoms each. Renewals pay two atoms. The model samples
 15 distinct decoys using the wallet’s reward or payment preference,
 carries receipt limits and fees forward, and expires unrenewed outputs.
 The rows above assume no prover rewards. Each generated master passes
-the [v18 public accounting replay](src/zerosync/protocol/money.rs).
+the public accounting replay. The [current replay](src/zerosync/protocol/money.rs) uses v19.
 
 The workload is synthetic. It approximates ordinary payment ring ages
 and assumes valid funding, a stable chain and a queue that retries in
@@ -330,6 +335,26 @@ all retained masters and their slave blocks. The time for a full
 production-length cutoff remains unmeasured.
 
 ### Generating receipts
+
+The v19 CPU run used the pinned guest, real RandomX tickets and
+disposable wallets. The example imported each generated receipt,
+mined its settlement and checked the wallet balances. The times below
+measure proof generation in one run. They exclude the separate search
+for checkpoint work.
+
+| v19 work | New masters | Proving | User cycles | Packet bytes |
+|---|---:|---:|---:|---:|
+| Unpaid genesis | 0 | 170.07 s | 47,826 | 209,552 |
+| Conservation contribution, off-chain | 20 | 249.04 s | 169,262 | 208,554 |
+| Combined checkpoint | 20 + 20 | 268.24 s | 74,249 | 208,807 |
+
+The settling block measured 214,630 bytes. Its coinbase paid 264,000
+atoms to the miner and 20 to each prover. The node reported zero further
+payment for that receipt. Reproduce this run with
+`./zerosync/run.sh prove-demo` and the [local tools](zerosync/README.md#run-it).
+Addresses, tickets, proof sizes and timings vary.
+
+#### Archived measurements
 
 The v18 CPU run produced a separate proof of conservation and verified
 it inside the next checkpoint. The last two rows show competing
@@ -381,7 +406,7 @@ unpaid and did not displace the settlement on the other branch.
 For a separate encoding comparison, the [compact codec](src/zerosync/seal.rs)
 repacked an existing v17 sample from 280,462 to 210,806 bytes, restoring
 all 55,667 original seal words. This measures a **24.8% reduction** on
-the same input. v18 nodes reject old packets.
+the same input. Current nodes require v19 packets.
 
 Earlier measurements follow. Each pair used one CPU core and the same
 settled genesis receipt.
