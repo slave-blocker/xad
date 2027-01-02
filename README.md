@@ -24,12 +24,21 @@ prover connects to a local helper over loopback.
 > validation pins, payment bodies and wallets with pending swaps separate.
 > Use the same version on every node in a test network.
 
-**Testing renewal availability.** The default build uses v18. The
-[opt-in v19 experiment](src/ledger/RENEWAL_CAPACITY.md) lets every
-otherwise valid, funded renewal pass the public capacity check. The
-trade-off is a possible reduction in the value of all surviving receipts
-at the cutoff. The first three atoms of each receipt are protected.
-Fees still apply and transactions still need confirmation before expiry.
+**Can everyone renew their XAD?** On **v18** (the default), public
+capacity can run out even if you can pay the fee. The extra proof
+helps when a large decoy makes your renewal look too expensive.
+It cannot raise the public limit on renewals.
+
+On the [opt-in v19 network](src/ledger/RENEWAL_CAPACITY.md), every
+otherwise valid solo renewal passes the public capacity check, even
+if everyone renews. At the cutoff, all surviving receipts can lose
+value above their first three atoms.
+
+**Neither version guarantees confirmation before expiry.** Miners
+need enough block space to include your renewal. Renew early and
+check confirmation. Your receipt must also leave at least one atom
+after the fee. A three-atom receipt renewed for a two-atom fee leaves
+one atom, too little to renew again on its own.
 
 ## Build and run
 
