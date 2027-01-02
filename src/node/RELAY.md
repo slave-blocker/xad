@@ -8,11 +8,11 @@ An estimate does not reserve space, contact peers or change a signed bid.
 
 | Example on an empty strand | Relay minimum | Minimum signed total |
 |---|---:|---:|
-| `relay 2 10414` | 1 atom | 1 atom for a payment or 2 for a renewal |
-| `relay 2 14658` | 1 atom | 1 atom for a plain 1 → 2 payment |
-| `relay 2 15306` | 1 atom | 2 atoms for a renewal after a reduction |
+| `relay 2 10411` | 1 atom | 1 atom for a payment or 2 for a renewal |
+| `relay 2 14653` | 1 atom | 1 atom for a plain 1 → 2 payment |
+| `relay 2 15300` | 1 atom | 2 atoms for a renewal after a reduction |
 | `relay 2 16385` | 2 atoms | 2 atoms for a payment |
-| `relay 2 18720` | 2 atoms | 2 atoms for a [plain 2 → 2 payment](../../BENCHMARKS.md#wallet-to-block) |
+| `relay 2 18715` | 2 atoms | 2 atoms for a [plain 2 → 2 payment](../../BENCHMARKS.md#wallet-to-block) |
 
 One atom is 0.0001 XAD. The relay floor is one atom for every started
 16 KiB. A [renewal](../transaction/RENEWALS.md) must also pay at least

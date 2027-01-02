@@ -19,16 +19,16 @@ export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 ## Wallet to block
 
 The wallet-to-block test checks the exact
-signed sizes on the paid network. [Version 15](src/transaction/WORK.md#version-15-wire-format)
+signed sizes on the paid network. [Version 16](src/transaction/WORK.md#version-16-wire-format)
 retains 16-member rings, serial possession proofs, conservation checks
 and Bulletproofs+. The funding proof is included in each total.
 
-| Inputs → outputs | Packed proof | Other bytes | Signed v15 | Saved vs v14 | Empty queue bid |
+| Inputs → outputs | Packed proof | Other bytes | Signed v16 | Saved vs v14 | Empty queue bid |
 |---|---:|---:|---:|---:|---:|
-| 1 → 1 | 7,918 | 2,496 | **10,414** | 810 | 1 atom |
-| 1 → 2 | 11,733 | 2,925 | **14,658** | 1,381 | 1 atom |
-| 2 → 1 | 10,780 | 3,697 | **14,477** | 810 | 1 atom |
-| 2 → 2 | 14,594 | 4,126 | **18,720** | 1,383 | 2 atoms |
+| 1 → 1 | 7,915 | 2,496 | **10,411** | 813 | 1 atom |
+| 1 → 2 | 11,728 | 2,925 | **14,653** | 1,386 | 1 atom |
+| 2 → 1 | 10,775 | 3,697 | **14,472** | 815 | 1 atom |
+| 2 → 2 | 14,589 | 4,126 | **18,715** | 1,388 | 2 atoms |
 
 Total bytes cover the serialized transaction in its payment slave.
 Slave headers, checkpoint receipts and coinbase outputs are separate
@@ -61,15 +61,20 @@ the following components of a two-input, two-output payment.
 | Component | Bytes |
 |---|---:|
 | Conservation evidence, compressed points before packing | 14,688 |
-| [Proof prefix packing](src/transaction/fail_stop/funding/compact/packed.rs) | −94 |
-| **Packed conservation proof** | **14,594** |
+| [Proof prefix packing](src/transaction/fail_stop/funding/compact/packed.rs) | −99 |
+| **Packed conservation proof** | **14,589** |
 | Header and counts, ring references, input fields, outputs, nonce, Bulletproofs+, length and policy tag | 2,146 |
 | Two CLSAGs and two serial possession proofs | 1,980 |
-| **Signed transaction** | **18,720** |
+| **Signed transaction** | **18,715** |
+
+At `de0192b` the v15 format used 14,594 bytes for the same proof.
+The v16 prefix code saves five bytes. It keeps all 118 G1 and 94 G2
+points and the same setup. Even the 306 unmodified 46-byte tails by
+themselves take 14,076 bytes. This limits what prefix packing can do.
 
 With the other 4,126 bytes unchanged, the 16 KiB relay band leaves
 12,258 bytes for conservation. Reaching it would require saving another
-2,336 bytes. The [payment privacy requirements](src/transaction/WORK.md#payment-privacy-requirements)
+2,331 bytes. The [payment privacy requirements](src/transaction/WORK.md#payment-privacy-requirements)
 apply to every row. The local archive includes the earlier measurements
 in `research/tx-sizes/README.md`.
 
@@ -81,17 +86,17 @@ payment starts from that same balance. Both versions spend the 8,250
 and 16,499 atom receipts in all four cases, including the first where
 the final receipt alone could cover the payment and fee.
 
-| Sent in atoms | Fee | Change in atoms | v12 bytes | v15 bytes |
+| Sent in atoms | Fee | Change in atoms | v12 bytes | v16 bytes |
 |---:|---:|---:|---:|---:|
-| 16,497 | 2 | 8,250 | 20,417 | 18,720 |
-| 16,496 | 2 | 8,251 | 20,417 | 18,720 |
-| 16,997 | 2 | 7,750 | 20,417 | 18,720 |
-| 16,998 | 2 | 7,749 | 20,417 | 18,720 |
+| 16,497 | 2 | 8,250 | 20,417 | 18,715 |
+| 16,496 | 2 | 8,251 | 20,417 | 18,715 |
+| 16,997 | 2 | 7,750 | 20,417 | 18,715 |
+| 16,998 | 2 | 7,749 | 20,417 | 18,715 |
 
-The v12 measurements use the same four requests at `12dad73`. The v15
+The v12 measurements use the same four requests at `12dad73`. The v16
 test confirms each transaction on a separate branch, checks that the
 two original 500-atom receipts remain unspent and verifies the new change.
-Each payment saves **1,697 bytes** from v12 and **1,383 bytes** from v14.
+Each payment saves **1,702 bytes** from v12 and **1,388 bytes** from v14.
 
 ```sh
 cargo test --release --jobs 1 --locked --offline --lib compact_payments_include_their_proofs_in_slaves
@@ -106,10 +111,10 @@ The fee is one atom.
 
 | Sent in atoms | Change in atoms | Signed bytes |
 |---:|---:|---:|
-| 16,499 | None | 10,414 |
-| 1 | 16,498 | 14,658 |
-| 10,000 | 6,499 | 14,658 |
-| 16,498 | 1 | 14,658 |
+| 16,499 | None | 10,411 |
+| 1 | 16,498 | 14,653 |
+| 10,000 | 6,499 | 14,653 |
+| 16,498 | 1 | 14,653 |
 
 The wallet signs each case against the same parent. Only one could be
 confirmed. One output fixes the amount exactly. With two positive
@@ -123,8 +128,8 @@ A second example uses two different rings of private inputs. Both
 
 | Sent | Change | Packed conservation proof | Signed payment |
 |---|---|---:|---:|
-| 1,000 XAD | 1 XAD | 14,594 bytes | 18,720 bytes |
-| 1 XAD | 1 atom | 14,594 bytes | 18,720 bytes |
+| 1,000 XAD | 1 XAD | 14,589 bytes | 18,715 bytes |
+| 1 XAD | 1 atom | 14,589 bytes | 18,715 bytes |
 
 In this second example, ring references occupy 58 bytes per
 input for these payments and for mature rewards at height 61. The same
@@ -137,8 +142,8 @@ Both use the same 16 sources, one input and two outputs.
 
 | Recipient decrypts | Sender decrypts as change | Signed bytes |
 |---|---|---:|
-| 1 XAD | 1,000,001 XAD | 14,658 |
-| 1,000,000 XAD | 2 XAD | 14,658 |
+| 1 XAD | 1,000,001 XAD | 14,653 |
+| 1,000,000 XAD | 2 XAD | 14,653 |
 
 Both transactions pass decoding and verification. Given the same
 incoming balance, the [encoded master accounts](src/pool/mod.rs)
@@ -161,22 +166,16 @@ These are signed sizes for specific fixtures. The invoice row excludes
 the optional detached attachment. Each solo renewal spends one old
 receipt with a 16-member ring.
 
-| Fixture | Signed v15 bytes |
+| Fixture | Signed v16 bytes |
 |---|---:|
-| Invoice with change | 14,690 |
-| Swap claim | 7,100 |
-| Swap refund | 7,068 |
-| Solo renewal | 10,414 |
-| Solo renewal with conversion after a reduction | 15,306 |
-| Solo with a 300-atom limit, fee two and no conversion | 7,552 |
-| Solo limited to one net atom | 6,598 |
-| Solo limited to one net atom after conversion | 11,488 |
+| Invoice with change | 14,685 |
+| Swap claim | 7,097 |
+| Swap refund | 7,065 |
+| Solo renewal | 10,411 |
+| Solo renewal with conversion after a reduction | 15,300 |
 
-The last three rows use the v17 serial range check. Add **1,049 bytes**
-to the signed size for the limit and master proof in the submission.
-The 300-atom example therefore travels in 8,601 bytes, down from
-11,463 with the full-capacity serial proof. The master still uses
-1,128 bytes of pool fields for one limited renewal.
+Both renewals travel as a single signed transaction. A master uses
+78 bytes of pool fields for one or more renewals.
 
 ```sh
 cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_history_optional_attachment_and_respend payment_and_swap_settlement transaction::renewal
@@ -184,14 +183,17 @@ cargo test --release --jobs 1 --locked --offline --lib -- --test-threads=1 full_
 
 ## Renewal capacity
 
-These results use v18. The [v19 comparison](src/ledger/RENEWAL_CAPACITY.md#measurements)
-reports both admission and the cost of the new conversion.
+The [v19 capacity argument](src/ledger/RENEWAL_CAPACITY.md#why-the-room-check-passes)
+covers every otherwise valid, funded renewal. In the [four-cut
+simulation](src/ledger/RENEWAL_CAPACITY.md#measurements) the public
+budget admitted all 62,193,656 funded requests. A separate service
+limit of 20 renewals per master left 5,530,390 queued at month 48.
 
-**The extra proof handles a large decoy at a fixed quote.** If the
-gross amount fits the quoted room, the [solo signer](src/transaction.rs)
-can use that room as a ceiling. No request in the simulation failed
-because its ring alone exceeded the quote. The separate question is
-how often earlier renewals leave too little guaranteed room.
+<details>
+<summary>Archived v18 comparison with the earlier capacity rule</summary>
+
+The measurements below used the former signer-selected ceiling and
+the v18 reserve. They describe the experiment that motivated v19.
 
 ### Two signed renewals
 
@@ -299,6 +301,8 @@ relay or byte-level mining. These are conditional results, with no
 measured failure rate for real wallets. The [local archive](README.md#local-tests-and-research)
 contains the simulator, additional seeds, service rates, prover payouts
 and raw results in `research/renewal-frequency/`.
+
+</details>
 
 ## ZeroSync
 
@@ -424,7 +428,7 @@ and a separate prover payment of one atom per newly covered master.
 The nonce search varies with luck and difficulty. Each recursive proof
 covers all eight tips. These samples give no steady-state proving rate.
 The batches contain no renewals. The ZeroSync packet is separate from
-the renewal proofs in a transaction and its master.
+the mandatory proof in a renewal transaction.
 
 ### Spending both rewards
 
@@ -433,12 +437,21 @@ single coinbase. It saw 40 atoms immediately and could spend zero.
 After [60 confirmations](src/node/MATURITY.md), a single Send spent
 both outputs. The recipient received 39 atoms and the miner collected
 one atom in fees. The **14,477-byte** payment had two inputs and one
-output, the same size as any ordinary payment of that shape.
+output in the v15 format.
 
 The CPU prover produced a 209,341-byte contribution and a 211,503-byte
 combined receipt. The test recorded the 61 signed blocks on the paying
 strand and checked that a new request could reconstruct all 61 public
-rows. Replay the saved blocks without running a prover with this command.
+rows. The original signed spend now tests rejection of the old encoding.
+
+A separate run with payment format v16 produced a 209,845-byte
+contribution and a single 211,975-byte combined receipt. Those sizes
+depend on the run. The signed spend uses **14,472 bytes**. The full
+61-block recording grew from 543,417 to 543,884 bytes because the
+independently generated receipt grew by 472 bytes while the signed
+payment shrank by five. Use the payment bytes in its slave to compare
+the two codecs. Replay the new recording without running a prover
+with this command.
 
 ```sh
 cargo test --release --jobs 1 --offline --locked --features zerosync-prover \
@@ -517,7 +530,7 @@ cargo test --release --locked --offline --all-targets --all-features -- \
 
 | Checks under `tests/unit/` | Coverage |
 |---|---|
-| Master pools<br>`pool/mod.rs` and `ledger/pools/tests.rs` | One-Send renewals, optional limits, miner and both prover rewards, replay and expiry |
+| Master pools<br>`pool/mod.rs` and `ledger/pools/tests.rs` | Solo renewals, ring-derived bounds, miner and both prover rewards, replay and expiry |
 | Public accounts<br>`ledger/conservation.rs` | Compare native and guest arithmetic at each of 2,419,300 simulated positions, including renewals, staggered rewards and height rollover |
 | Payment privacy<br>`transaction/tests/privacy.rs` | Four exact lengths, signature coverage, malformed encodings, scale reductions, different amounts and rings, mandatory range proofs and rejection of obsolete encodings |
 | Relay<br>`node/admission/tests.rs` | Signed payments with reserved bytes to simulate full queues |

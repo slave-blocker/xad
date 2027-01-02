@@ -166,17 +166,9 @@ impl<'a> Packing<'a> {
         {
             return false;
         }
-        // The relay size includes proof bytes. They count against master
-        // weight once, but are never part of a slave's 64 KiB budget.
-        let Some(payload) = bytes.checked_sub(tx.limit_bytes()) else {
-            return false;
-        };
         let first = self.renewals.minimum() == 0 && tx.is_renewal();
-        let start = self.bodies.is_empty() || self.current_bytes + payload > self.target;
-        let mut cost = bytes
-            + WIDTH * tx.images().count()
-            + usize::from(tx.is_renewal())
-            + usize::from(first) * RENEWAL_BYTES;
+        let start = self.bodies.is_empty() || self.current_bytes + bytes > self.target;
+        let mut cost = bytes + WIDTH * tx.images().count() + usize::from(first) * RENEWAL_BYTES;
         if start {
             // Reserve the coinbase and room for one optional proof slave.
             if self.bodies.len() + 2 >= MAX_SLAVES {
@@ -188,7 +180,7 @@ impl<'a> Packing<'a> {
             return false;
         }
         let mut budget = self.budget;
-        budget.add(tx.work_level(), payload, self.baseline);
+        budget.add(tx.work_level(), bytes, self.baseline);
         let weight = self.weight + cost;
         if !budget.allows(weight, self.baseline) {
             return false;
@@ -199,13 +191,9 @@ impl<'a> Packing<'a> {
             };
             let mut next = self.renewals.clone();
             if next
-                .include(
-                    tx.possible_sources(0),
-                    tx.fee(),
-                    tx.limit.as_ref().map(|p| p.upper),
-                    self.scale,
-                    |id| chain.renewal_source(id),
-                )
+                .include(tx.possible_sources(0), tx.fee(), self.scale, |id| {
+                    chain.renewal_source(id)
+                })
                 .is_err()
             {
                 return false;
@@ -231,7 +219,7 @@ impl<'a> Packing<'a> {
         }
         let last = self.bodies.last_mut().expect("started a slave");
         last.transactions.push(tx.clone());
-        self.current_bytes += payload;
+        self.current_bytes += bytes;
         self.remaining -= cost;
         self.fee_budget -= tx.fee();
         true

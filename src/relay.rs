@@ -34,33 +34,21 @@ pub struct Packet {
 
 impl Encode for Packet {
     fn encode(&self, out: &mut Vec<u8>) {
-        let tag = u8::from(self.phase == Phase::Fluff)
-            | (u8::from(self.transaction.limit.is_some()) << 1);
-        tag.encode(out);
+        u8::from(self.phase == Phase::Fluff).encode(out);
         self.transaction.encode(out);
-        if let Some(proof) = &self.transaction.limit {
-            proof.encode(out);
-        }
     }
 }
 
 impl Decode for Packet {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
-        let tag = u8::decode(input)?;
-        require(tag < 4, "invalid relay phase")?;
-        let phase = if tag & 1 == 0 {
-            Phase::Stem
-        } else {
-            Phase::Fluff
+        let phase = match u8::decode(input)? {
+            0 => Phase::Stem,
+            1 => Phase::Fluff,
+            _ => return Err(Error("invalid relay phase")),
         };
-        let mut transaction = Transaction::decode(input)?;
-        if tag & 2 != 0 {
-            transaction.read_limit(input)?;
-        }
-        transaction.checked_limit()?;
         Ok(Self {
             phase,
-            transaction: Arc::new(transaction),
+            transaction: Arc::new(Transaction::decode(input)?),
         })
     }
 }

@@ -314,15 +314,6 @@ impl PoolLedger {
             .saturating_sub(mining_reserve(self.tip))
     }
 
-    /// Public estimates at this tip. Ticket ages, new awards and other
-    /// submissions can change the room before the next confirmation.
-    pub(super) fn renewal_budget(&self, ages: SpendAges) -> (u64, u64) {
-        let h = next_height(self.tip);
-        let room = carry_limit(h).saturating_sub(self.current().high + subsidy(h));
-        let mature = self.opening.high.saturating_sub(self.locked(h, ages));
-        (mature.saturating_sub(self.moved.high), room)
-    }
-
     fn locked(&self, h: u64, ages: SpendAges) -> u64 {
         locked_subsidies(previous_period(h), h, self.supply.reduced, ages.reward)
     }

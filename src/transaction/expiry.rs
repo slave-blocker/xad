@@ -38,11 +38,14 @@ impl RingPolicy {
     }
 }
 
+// A distinct signed tag keeps earlier renewal statements out of v19.
+const RENEWAL_TAG: u8 = 11;
+
 impl Encode for RingPolicy {
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(match self {
             Self::Payment => 0,
-            Self::Renewal => 10,
+            Self::Renewal => RENEWAL_TAG,
         });
     }
 }
@@ -51,7 +54,7 @@ impl Decode for RingPolicy {
     fn decode(input: &mut Reader<'_>) -> Result<Self> {
         match u8::decode(input)? {
             0 => Ok(Self::Payment),
-            10 => Ok(Self::Renewal),
+            RENEWAL_TAG => Ok(Self::Renewal),
             _ => Err(Error("invalid expiry proof tag")),
         }
     }

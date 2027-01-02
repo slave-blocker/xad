@@ -35,8 +35,6 @@ pub(super) struct Compact {
     outputs: Vec<Output>,
     // Swap funding IDs in output order.
     swap_ids: Vec<Hash>,
-    // Only proofs need the original transaction ID after body pruning.
-    limited_ids: Vec<Hash>,
     settlements: Vec<Action>,
     serials: Vec<Serial>,
     // Keep the public inputs and credits needed to rebuild the trail.
@@ -66,13 +64,9 @@ impl Compact {
         let mut fees = 0;
         let mut outputs = Vec::new();
         let mut swap_ids = Vec::new();
-        let mut limited_ids = Vec::new();
         let mut settlements = Vec::new();
         for tx in block.transactions() {
             fees += tx.fee();
-            if tx.limit.is_some() {
-                limited_ids.push(tx.id());
-            }
             for output in tx.outputs() {
                 if output.terms().is_some() {
                     swap_ids.push(tx.id());
@@ -93,7 +87,6 @@ impl Compact {
             fees,
             outputs,
             swap_ids,
-            limited_ids,
             settlements,
             serials: block
                 .transactions()
@@ -105,8 +98,7 @@ impl Compact {
 
     fn check_renewals(&self) -> Result<()> {
         let pool = self.master.pool();
-        let mut limits = pool.limits().iter();
-        let mut ids = self.limited_ids.iter();
+        let mut count = 0;
         let mut outputs = crate::crypto::curve::Point::IDENTITY;
         let mut fees = 0u64;
         let mut slot = 0;
@@ -116,22 +108,15 @@ impl Compact {
                     .outputs
                     .get(slot)
                     .ok_or(Error("missing renewal output"))?;
-                let value = output.commitment();
-                outputs += value;
+                count += 1;
+                outputs += output.commitment();
                 fees = fees
                     .checked_add(tx.fee)
                     .ok_or(Error("renewal fee overflow"))?;
-                if let Some(proof) = limits.next().ok_or(Error("missing renewal slot"))? {
-                    let id = ids.next().ok_or(Error("missing renewal ID"))?;
-                    proof.verify(*id, tx.fee, value + crate::pool::public(tx.fee))?;
-                }
             }
             slot += tx.output_count();
         }
-        require(
-            limits.next().is_none() && ids.next().is_none(),
-            "unused renewal records",
-        )?;
+        require(count == pool.renewal_count(), "wrong renewal count")?;
         pool.check_debit(fees, outputs)
     }
 
@@ -200,9 +185,6 @@ impl Encode for Compact {
         self.fees.encode(out);
         put_list(&self.outputs, out);
         put_list(&self.swap_ids, out);
-        for id in &self.limited_ids {
-            id.encode(out);
-        }
         put_list(&self.settlements, out);
         put_list(&self.serials, out);
         put_list(&self.trail, out);
@@ -245,13 +227,6 @@ impl Decode for Compact {
             !outputs.is_empty() && outputs.iter().all(|o| o.binding.is_some()),
             "invalid compact outputs",
         )?;
-        let limited_ids = master
-            .pool()
-            .limits()
-            .iter()
-            .flatten()
-            .map(|_| input.array())
-            .collect::<Result<Vec<_>>>()?;
         let settlements = input.list(images)?;
         let serials = input.list(images)?;
         require(
@@ -277,7 +252,6 @@ impl Decode for Compact {
             fees,
             outputs,
             swap_ids,
-            limited_ids,
             settlements,
             serials,
             trail: trail.into(),

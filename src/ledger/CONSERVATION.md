@@ -180,52 +180,29 @@ This is exact floor division. Each amount, fee and ratio component is
 bounded by strand capacity `C`. The intermediate values satisfy
 `2 C² + 4 C < 2^78`. The scalar modulus exceeds `2^254`.
 
-### The renewal limit
+### The renewal debit
 
-The **actual monetary debit** is the effective integer value of the
-source selected by the serial equations. Call that value `D`, the
-one new credit `N` and the public fee `F`. For every accepted renewal
-with a declared gross limit `U`, the modeled equations imply
+Let D be the effective value of the source selected by the serial
+equations, N the new credit and F the public fee. The [funding
+verifier](../transaction/fail_stop/funding/compact.rs) checks the
+same positive credit range as for a one-output payment.
 
 ```text
 D = N + F
-F + 1 ≤ D ≤ U
+1 ≤ N ≤ CAPACITY
 ```
 
-The [normal wallet](../transaction.rs) needs no declared limit. An
-independent signer can choose one before signing.
-The [decoder](../transaction/wire.rs) reads it from the renewal nonce.
-The [verifier](../transaction/fail_stop/funding/compact.rs) requires the
-same limit in the master slot and checks `F < U ≤ C`. The ordinary
-output proof would only establish `1 ≤ N ≤ C`. A limited solo instead
-uses the same two coordinates as the debit equation to prove
+When conversion applies, the remainder equation above fixes D.
+Otherwise D is the original value. The selected source must occupy
+one of the 16 positions in the ring. Each position has a public bound
+derived from its parent record. Conversion is monotone, so applying
+it to the largest such bound gives U with `F + 1 ≤ D ≤ U`.
 
-```text
-0 ≤ N − 1 ≤ U − F − 1
-```
-
-The [single-column schedule](../transaction/fail_stop/funding/compact/digits/single.rs)
-uses digits with 27, nine or two choices. Even when `U = F + 1`
-and no digit is needed, the two binding equations force the offset
-to zero. Adding back one and the fee gives the asserted interval.
-The selector fixes `D` directly for unchanged units. For a reduction
-the bounded remainder fixes the exact quotient above. Both cases
-use the very same `N + F`. Without a declared limit, the selector
-still restricts the debit to a candidate from the parent.
-
-The Lean theorem `ZeroPools.DebitLimit.declared_upper` does not assume
-that a Bulletproofs+ proof is sound, that any scalar is secret, or
-that a wallet supplied the true amount. The separate [master proof](../transaction/limit.rs)
-is still checked. An arbitrary opening of its Curve41417 point does
-not define spendable value. Only a credit that agrees with the
-monetary binding can be spent in this model.
-
-For several renewals, `References.interval` uses all the referenced
-slots. The [parent calculation](trail/records.rs) checks every possible
-single input or pair of distinct inputs for an ordinary payment. Two
-outputs of the same payment share one limit. It subtracts the fee once
-and checks that the stored limit covers the result. A solo uses its
-own renewal ceiling. The same check runs before relay and acceptance.
+The [parent calculation](trail/records.rs) checks possible single
+inputs and pairs of distinct inputs for ordinary payments. Two outputs
+of one payment share a bound. The node subtracts the fee once when
+deriving a bound for the new outputs. It repeats this calculation on
+relay, block acceptance and replay. No signer chooses U.
 
 For example, two positive outputs with a joint limit of 101 atoms
 can each be worth at most 100. If only the second output appears after

@@ -3,8 +3,8 @@ use super::{Core, RingPolicy, Transaction};
 use crate::crypto::hash;
 use crate::{Error, Hash, Result, require};
 
-const WORK: &[u8] = b"sender/work/v15";
-const STATEMENT: &[u8] = b"sender/statement/v15";
+const WORK: &[u8] = b"sender/work/v16";
+const STATEMENT: &[u8] = b"sender/statement/v16";
 
 pub(crate) const MAX_LEVEL: u8 = 10;
 const BASE_BITS: u32 = 12;

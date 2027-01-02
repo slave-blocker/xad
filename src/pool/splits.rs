@@ -51,7 +51,6 @@ impl Ceilings {
         &mut self,
         ring: &[OutputId],
         fee: u64,
-        proof_limit: Option<u64>,
         scale: DecimalScale,
         mut source: impl FnMut(OutputId) -> Option<Source>,
     ) -> Result<u64> {
@@ -74,11 +73,7 @@ impl Ceilings {
                 None => *n += 1,
             }
         }
-        let limit = scale
-            .ratio()
-            .divide(largest)
-            .0
-            .min(proof_limit.unwrap_or(CAPACITY));
+        let limit = scale.ratio().divide(largest).0;
         require(limit > fee, "renewal cannot fund a positive output")?;
         self.minimum = self
             .minimum

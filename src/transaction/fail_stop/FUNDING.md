@@ -1,6 +1,6 @@
 # Optional conservation checks for individual payments
 
-> Historical version 6 notes. [Version 15](../WORK.md#version-15-wire-format) transactions embed compact proofs,
+> Historical version 6 notes. [Version 16](../WORK.md#version-16-wire-format) transactions embed compact proofs,
 > limit current payments to two inputs and two outputs, and renew old
 > receipts [privately](../RENEWALS.md). The optional detached check
 > is still available for current payments. The attachment uses the

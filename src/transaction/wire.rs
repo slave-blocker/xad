@@ -22,19 +22,16 @@ impl Core {
                 "invalid renewal fields",
             );
         }
-        // A solo's signed ceiling fixes the exact number of digit rows.
-        // Check the size even before the master proof is reattached.
         let statement = match (self.inputs.len(), self.outputs.len()) {
             (1, 1) if *policy == RingPolicy::Renewal => {
-                let upper = limit::signed_limit(*policy, &self.proof.nonce);
                 let reduction = self.inputs[0].conversion.map(|_| self.scale.ratio());
                 let fixed = if reduction.is_some() { 1_818 } else { 1_506 };
-                fixed + compact::Bounds::new(self.fee, upper)?.solo_bytes(reduction)?
+                fixed + compact::renewal_bytes(reduction)?
             }
-            (1, 1) => 9_424,
-            (1, 2) => 13_668,
-            (2, 1) => 12_497,
-            (2, 2) => 16_740,
+            (1, 1) => 9_421,
+            (1, 2) => 13_663,
+            (2, 1) => 12_492,
+            (2, 2) => 16_735,
             _ => return Err(Error("invalid plain payment dimensions")),
         };
         require(used == statement, "wrong plain payment size")
@@ -265,12 +262,7 @@ impl Decode for Transaction {
                 possession,
             });
         }
-        let tx = Self {
-            core,
-            policy,
-            auth,
-            limit: None,
-        };
+        let tx = Self { core, policy, auth };
         tx.check_period()?;
         Ok(tx)
     }

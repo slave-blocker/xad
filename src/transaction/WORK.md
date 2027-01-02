@@ -99,7 +99,7 @@ Each renewal uses the same work and packing rules as an ordinary payment.
 A transaction over the 64 KiB slave target must occupy a slave alone
 and fit the master weight limit.
 
-## Version 15 wire format
+## Version 16 wire format
 
 A plain payment uses ring policy tag 0, ordinary inputs and only address
 outputs. The [wire decoder](wire.rs) checks the statement size before
@@ -109,24 +109,21 @@ proofs. No transaction carries zero padding.
 
 | Inputs → outputs | Signed statement | Authorizations | Total bytes |
 |---|---:|---:|---:|
-| 1 → 1 | 9,424 | 990 | 10,414 |
-| 1 → 2 | 13,668 | 990 | 14,658 |
-| 2 → 1 | 12,497 | 1,980 | 14,477 |
-| 2 → 2 | 16,740 | 1,980 | 18,720 |
-| Solo renewal | 9,424 | 990 | 10,414 |
-| Solo renewal with conversion | 14,316 | 990 | 15,306 |
-| Solo with a signed limit | 5,608–9,424 | 990 | 6,598–10,414 |
-| Solo with a signed limit and conversion | 10,498–14,316 | 990 | 11,488–15,306 |
+| 1 → 1 | 9,421 | 990 | 10,411 |
+| 1 → 2 | 13,663 | 990 | 14,653 |
+| 2 → 1 | 12,492 | 1,980 | 14,472 |
+| 2 → 2 | 16,735 | 1,980 | 18,715 |
+| Solo renewal | 9,421 | 990 | 10,411 |
+| Solo renewal with conversion | 14,310 | 990 | 15,300 |
 
-Renewals use policy tag 10. Their first eight nonce bytes encode the
-gross limit in little-endian order, with zero for no declaration. The
-remaining 24 bytes are random. Only a prior reduction adds the conversion
-fields and remainder proof. The reader checks the corresponding size
+Renewals use policy tag 11. The wallet generates a fresh 32-byte nonce.
+The amount range is fixed for all renewal outputs. Only a prior reduction
+adds the conversion fields and remainder proof. The reader checks the size
 even if the inner proof length was changed to match a shorter or longer
 payload. Tests for the [proof layout](fail_stop/funding/compact/packed.rs)
 cover both ends of the permitted reduction interval.
 
-Use transaction version 15 with master format `0x78`. Start a fresh development
+Use transaction version 16 with master format `0x78`. Start a fresh development
 chain and keep earlier payment bodies, snapshots and pins separate.
 
 ### Payment privacy requirements
@@ -155,7 +152,7 @@ end with the input count.
 
 | Offset | Bytes | Field |
 |---:|---:|---|
-| 0 | 1 | Version 15 |
+| 0 | 1 | Version 16 |
 | 1 | 1 | Strand |
 | 2 | 5 | Fee in atoms, below strand capacity |
 | 7 | 1 | Current period in the low nibble and source period in the high nibble |
@@ -206,21 +203,25 @@ the packed conservation proof. The ring policy byte ends the statement.
 
 The [conservation encoder](fail_stop/funding/compact/packed.rs) uses
 the public proof layout. A G1 point has one 48-byte field element.
-A G2 point has two. The first element of either point has 55 possible
-leading bytes. Map `80–9a`, `a0–ba` and `c0` to 0–26, 27–53 and 54.
-The second element of G2 has 27 possible leading bytes, `00–1a`,
-which already represent 0–26.
+A G2 point has two. Read each two-byte prefix in big-endian order,
+as in the library encoding. The field modulus begins with `1a01`.
 
-For each group of up to 19 elements, let each radix be 55 or 27
-as above. Encode the leading digits as one little-endian mixed-radix
-integer, first digit least significant. Its width is the number of
-bytes needed to represent the product of those radices minus one.
-Follow it with the 47-byte tails in order. Even the last short group
-uses its exact width. Neither the width nor the grouping depends on
-the digit values.
+* A plain second field uses radix 6,658 with digits `0000–1a01`.
+* The first field uses radix 13,317. Subtract `8000` from prefixes
+  `8000–9a01`. For `a000–ba01` subtract `a000` and add 6,658.
+  Encode the infinity marker `c000` as 13,316.
 
-The verifier uses the checked ring count, output count, signed renewal
-limit, fee and public conversion or swap rules to reconstruct the layout. Reject a wrong
+With fields in proof order, the first digit is least significant.
+Starting from zero, process digits in reverse, multiplying the running
+integer by the current radix and adding the digit. Write the integer
+little-endian in the byte width of the product of all radices minus one.
+Append all 46-byte tails in proof order. Decode by successive division
+in forward order. The remainders give the digits. Require a zero final
+quotient. The ordinary 2 → 2 proof has 212 flagged and 94 plain fields,
+a 513-byte prefix integer and 14,076 bytes of tails.
+
+The verifier uses the checked ring count, output count and public
+conversion or swap rules to reconstruct the layout. Reject a wrong
 length or any code at or above its radix product. Restore the original
 BLS12-381 compressed point bytes before normal decoding, subgroup
 checks and verification of every proof equation. The optional detached
@@ -237,9 +238,7 @@ Ordinary outputs carry the amount commitment, encrypted delivery, independent
 binding and debit key. The verifier derives the range from the protocol's
 strand capacity. Every ordinary credit proves that its amount minus one is
 between zero and `CAPACITY - 1`, inclusive. The proof is mandatory for
-single-output payments as well as splits. A renewal with a signed
-limit `U` uses `U − fee − 1` for the maximum offset. Reject a limit
-at or below the fee, above capacity or different from the master slot.
+single-output payments, splits and renewals.
 A renewal that converts units also proves the remainder against the
 public conversion divisor.
 
@@ -260,8 +259,8 @@ each prefixed by its own little-endian 64-bit byte length.
 
 ```text
 statement = encode(core with zero stamp) || encode(policy)
-seed      = hash("sender/statement/v15", statement)
-digest    = hash("sender/work/v15", seed, little_endian_u32(stamp))
+seed      = hash("sender/statement/v16", statement)
+digest    = hash("sender/work/v16", seed, little_endian_u32(stamp))
 signed    = encode(core with actual stamp) || encode(policy)
 message   = hash("transaction/statement", signed)
 ```
@@ -274,7 +273,7 @@ is bound by its digest. CLSAG and the serial possession
 proof cover the same statement with the actual stamp. A lucky
 digest with additional zeroes grants only the declared level.
 
-Current payments use tag 0. Solo renewals use tag 10. Nodes reject
+Current payments use tag 0. Solo renewals use tag 11. Nodes reject
 all other tags. Locally pruned records rely on pins
 created after full validation. Only full bodies permit independent
 verification. This mechanism prices block admission in expected work.

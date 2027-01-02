@@ -82,9 +82,8 @@ Even if H reaches A, further genuine spends can increase the lower
 bound without raising H. The actual cumulative debit of distinct mature
 funded receipts is bounded by both H + U and A − L. Its public minimum
 cannot exceed that debit. A large decoy, prior ceiling or shared source
-therefore cannot by itself prevent this update. The existing optional
-limit proof remains verifiable. The normal v19 quote needs no extra
-attachment to pass capacity.
+therefore cannot by itself prevent this update. The node derives U from the parent records
+and the rings. No signer needs to quote or prove a tighter bound.
 
 ## What a receipt is worth
 

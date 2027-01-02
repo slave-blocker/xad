@@ -7,9 +7,8 @@ use crate::amount::CAPACITY;
 use crate::codec::{Decode, Encode, Reader};
 use crate::crypto::curve::{Compressed, H, Point, WIDTH, scalar};
 use crate::protocol::{ProofRewards, previous_period, subsidy};
-use crate::transaction::{LimitProof, MIN_SIGNED_INPUT_BYTES, RENEWAL_FEE, Transaction};
+use crate::transaction::{MIN_SIGNED_INPUT_BYTES, RENEWAL_FEE, Transaction};
 use crate::{Error, Result, require};
-use std::sync::Arc;
 
 pub(crate) const HEADER_BYTES: usize = 2 + 8;
 pub(crate) const RENEWAL_BYTES: usize = 8 + 8 + WIDTH;
@@ -46,7 +45,7 @@ struct Renewals {
     fees: u64,
     upper: u64,
     debit: Point,
-    limits: Vec<Option<Arc<LimitProof>>>,
+    count: usize,
 }
 
 impl MasterPool {
@@ -64,7 +63,7 @@ impl MasterPool {
         self.renewals.as_ref().map_or(0, |r| r.fees)
     }
     pub fn renewal_count(&self) -> usize {
-        self.limits().len()
+        self.renewals.as_ref().map_or(0, |r| r.count)
     }
     pub fn renewal_minimum(&self) -> u64 {
         self.renewal_fees() + self.renewal_count() as u64
@@ -78,9 +77,6 @@ impl MasterPool {
     pub(crate) fn debit(&self) -> Point {
         self.renewals.as_ref().map_or(Point::IDENTITY, |r| r.debit)
     }
-    pub(crate) fn limits(&self) -> &[Option<Arc<LimitProof>>] {
-        self.renewals.as_ref().map_or(&[], |r| &r.limits)
-    }
 
     pub(crate) fn build<'a>(
         height: u64,
@@ -90,15 +86,15 @@ impl MasterPool {
     ) -> Result<Self> {
         let mut debit = Point::IDENTITY;
         let mut renewal_fees = 0u64;
-        let mut limits = Vec::new();
+        let mut count = 0;
         for tx in txs.filter(|tx| tx.is_renewal()) {
             debit += tx.outputs()[0].commitment();
             renewal_fees = renewal_fees
                 .checked_add(tx.fee())
                 .ok_or(Error("renewal fee overflow"))?;
-            limits.push(tx.limit.clone());
+            count += 1;
         }
-        let renewals = if limits.is_empty() {
+        let renewals = if count == 0 {
             require(upper == 0, "renewal limit without renewals")?;
             None
         } else {
@@ -106,7 +102,7 @@ impl MasterPool {
                 fees: renewal_fees,
                 upper,
                 debit: debit + public(renewal_fees),
-                limits,
+                count,
             }))
         };
         let pool = Self {
@@ -134,7 +130,7 @@ impl MasterPool {
         )?;
         require(self.prover.valid(), "invalid checkpoint subsidy")?;
         if let Some(rows) = &self.renewals {
-            let count = rows.limits.len();
+            let count = rows.count;
             require(
                 previous_period(height) > 0
                     && (1..=MAX_RENEWALS).contains(&count)
@@ -158,30 +154,18 @@ impl MasterPool {
             .checked_sub(subsidy(height))
             .ok_or(Error("insufficient miner reward"))?;
         let prover = ProofRewards::decode(input)?;
-        let n = usize::from(u16::decode(input)?);
-        require(
-            n <= MAX_RENEWALS && n <= input.remaining(),
-            "oversized renewal list",
-        )?;
-        let renewals = if n == 0 {
+        let count = usize::from(u16::decode(input)?);
+        let renewals = if count == 0 {
             None
         } else {
             let fees = u64::decode(input)?;
             let upper = u64::decode(input)?;
             let debit = read_sum(input)?;
-            let mut limits = Vec::with_capacity(n);
-            for _ in 0..n {
-                limits.push(match u8::decode(input)? {
-                    0 => None,
-                    1 => Some(Arc::new(LimitProof::decode(input)?)),
-                    _ => return Err(Error("invalid renewal proof tag")),
-                });
-            }
             Some(Box::new(Renewals {
                 fees,
                 upper,
                 debit,
-                limits,
+                count,
             }))
         };
         let pool = Self {
@@ -202,12 +186,6 @@ impl Encode for MasterPool {
             rows.fees.encode(out);
             rows.upper.encode(out);
             rows.debit.encode(out);
-            for proof in &rows.limits {
-                u8::from(proof.is_some()).encode(out);
-                if let Some(limit) = proof {
-                    limit.encode(out);
-                }
-            }
         }
     }
 }

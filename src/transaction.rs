@@ -30,8 +30,6 @@ const _: () = assert!(PAYMENT_LIMIT <= MAX_OUTPUTS);
 pub(crate) const MIN_SIGNED_INPUT_BYTES: usize =
     references::BYTES + 1 + WIDTH + Signature::PAYMENT_BYTES;
 mod expiry;
-mod limit;
-pub(crate) use limit::LimitProof;
 mod references;
 mod wire;
 mod work;
@@ -44,7 +42,7 @@ pub use work::WorkLevel;
 pub mod fail_stop;
 pub use fail_stop::funding::{FundingInvoice, FundingProof};
 
-const VERSION: u8 = 15;
+const VERSION: u8 = 16;
 
 /// An admissible fee leaves room for a positive payment.
 pub(crate) fn check_fee_bounds(fee: u64, minimum: u64) -> Result<()> {
@@ -64,7 +62,6 @@ pub(crate) trait View {
     fn next_scale(&self) -> DecimalScale;
     fn record(&self, id: OutputId) -> Option<RingRecord>;
     fn renewal_source(&self, id: OutputId) -> Option<crate::pool::Source>;
-    fn renewal_budget(&self) -> (u64, u64);
     // Swaps settle in their funding period. Only a retained output can
     // supply the lock binding, never an expired ring witness.
     fn retained_output(&self, id: OutputId) -> Option<&Output>;
@@ -209,8 +206,6 @@ pub struct Transaction {
     core: Core,
     policy: RingPolicy,
     auth: Vec<Authorization>,
-    // Travels with the submission and moves into the signed master.
-    pub(crate) limit: Option<std::sync::Arc<LimitProof>>,
 }
 
 /// Shared payment and renewal fields covered by the signed statement.
@@ -442,8 +437,7 @@ impl Transaction {
             }
         }
         proof.range.verify(&commitments)?;
-        compact::verify(view, self, &proof.funding)?;
-        self.verify_limit()
+        compact::verify(view, self, &proof.funding)
     }
 }
 
@@ -629,35 +623,22 @@ pub(crate) fn renew_solo(
         matches!(spend.action, Action::Ordinary),
         "invalid renewal input",
     )?;
-    let (available, room) = view.renewal_budget();
-    let ceiling = limit::ring_ceiling(view, &ring, fee)?;
-    let upper = (ceiling.min(available) > room).then_some(room);
-    if let Some(bound) = upper {
-        require(moved <= bound, "solo outside offered limit")?;
-    }
-    let mut nonce = [0; 32];
-    nonce[..8].copy_from_slice(&upper.unwrap_or(0).to_le_bytes());
-    rng.fill_bytes(&mut nonce[8..]);
     let amount = moved - fee;
     let (output, mask) =
         Payment::ordinary(recipient, amount).seal(view.strand(), view.next_scale(), rng)?;
     let mask = Zeroizing::new(mask);
-    let mut tx = finish(
+    finish(
         view,
         &[spend],
         &[ring],
         vec![output],
         Zeroizing::new(vec![(amount, *mask)]),
         RingPolicy::Renewal,
-        Some(nonce),
+        None,
         fee,
         level,
         rng,
-    )?;
-    if let Some(bound) = upper {
-        tx.limit = Some(LimitProof::prove(&tx, bound, moved, *mask, rng)?.into());
-    }
-    Ok(tx)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -673,7 +654,7 @@ fn finish(
     level: WorkLevel,
     rng: &mut impl CryptoRngCore,
 ) -> Result<Transaction> {
-    // Invoices supply a digest and renewals supply their signed limit.
+    // Invoices supply a digest. All other payments use a fresh nonce.
     let nonce = nonce.unwrap_or_else(|| {
         let mut bytes = [0; 32];
         rng.fill_bytes(&mut bytes);
@@ -686,8 +667,7 @@ fn finish(
         require(spends.len() == 1, "single swap settlement required")?;
         compact::settle_swap(&spends[0], &outputs, &openings, rng)?
     } else {
-        let bounds = compact::Bounds::new(fee, limit::signed_limit(policy, &nonce))?;
-        compact::prove(view, spends, rings, &outputs, &openings, bounds, rng)?
+        compact::prove(view, spends, rings, &outputs, &openings, fee, rng)?
     };
     let mut remaining = openings
         .iter()
@@ -731,7 +711,6 @@ fn finish(
         core,
         policy,
         auth: Vec::new(),
-        limit: None,
     };
     let message = tx.message();
     for ((spend, input), masks) in spends.iter().zip(&tx.core.inputs).zip(differences) {

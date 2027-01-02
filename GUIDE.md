@@ -9,53 +9,54 @@ you already have mature test funds on the selected strand.
 [Sizes](#transaction-sizes) · [Run XAD](#build-and-run) · [Pay](#paying-an-offline-recipient) · [Fees](#sender-work-and-fees) · [Mine](#protocol) · [Expiry](#when-do-my-coins-expire) · [Renew](#renewing-a-balance) · [Swap](#wallets-and-swaps) · [ZeroSync](#zerosync-across-eight-strands) · [Supply](#supply-and-storage) · [Security](#security-disclaimer)
 
 <a name="transaction-sizes"></a>
-## 📏 Four fixed transaction sizes in the v15 payment format
+## 📏 Four fixed transaction sizes in the v16 payment format
 
 A plain payment has one exact length for each combination of inputs
 and outputs, including change. The signed size includes every mandatory
 proof and signature.
 
-| Inputs → outputs | Signed v15 bytes | Saved vs v14 | Empty-queue bid |
+| Inputs → outputs | Signed v16 bytes | Saved vs v14 | Empty-queue bid |
 |---|---:|---:|---:|
-| 1 → 1 | **10,414** | 810 bytes | 1 atom |
-| 1 → 2 | **14,658** | 1,381 bytes | 1 atom |
-| 2 → 1 | **14,477** | 810 bytes | 1 atom |
-| 2 → 2 | **18,720** | 1,383 bytes | 2 atoms |
+| 1 → 1 | **10,411** | 813 bytes | 1 atom |
+| 1 → 2 | **14,653** | 1,386 bytes | 1 atom |
+| 2 → 1 | **14,472** | 815 bytes | 1 atom |
+| 2 → 2 | **18,715** | 1,388 bytes | 2 atoms |
 
 In the [month-eight examples](BENCHMARKS.md#same-size-payments-in-month-eight)
 a known 1.65 XAD input and one-atom fee determine the amount paid to
 a single output. With change, 16,498 splits satisfy the same public
 arithmetic. From the same private input, payments of 1 XAD and
-1,000,000 XAD with change have the same 14,658-byte size and identical
+1,000,000 XAD with change have the same 14,653-byte size and identical
 master accounting. The fee and ring remain public.
 
 ### Where the savings come from
 
-v15 uses a shared proof header and separate [public tables](src/transaction/fail_stop/funding/parameters.rs)
+v16 packs the first two bytes of each proof coordinate together, saving
+3 to 5 bytes per ordinary payment over v15. Both versions use a shared proof header and separate [public tables](src/transaction/fail_stop/funding/parameters.rs)
 for one and two outputs. The tables add 97,248 bytes once per build.
 Every ordinary output proves the same range from one atom to the strand
 capacity. A wallet can still narrow that range using public history.
 
-A [renewal](#renewing-a-balance) normally uses 10,414 signed bytes.
-A tighter public limit can shorten the proof. An invoice, swap or
-conversion changes the layout.
+A [renewal](#renewing-a-balance) normally uses 10,411 signed bytes.
+A renewal after a reduction uses 15,300 signed bytes. Both sizes
+include all required proofs. Invoices and swaps have their own layouts.
 
 <details>
 <summary>🔬 Check the byte counts and reproduce the measurements</summary>
 
 | Inputs → outputs | Packed conservation proof | Signed statement | Authorizations |
 |---|---:|---:|---:|
-| 1 → 1 | 7,918 bytes | 9,424 bytes | 990 bytes |
-| 1 → 2 | 11,733 bytes | 13,668 bytes | 990 bytes |
-| 2 → 1 | 10,780 bytes | 12,497 bytes | 1,980 bytes |
-| 2 → 2 | 14,594 bytes | 16,740 bytes | 1,980 bytes |
+| 1 → 1 | 7,915 bytes | 9,421 bytes | 990 bytes |
+| 1 → 2 | 11,728 bytes | 13,663 bytes | 990 bytes |
+| 2 → 1 | 10,775 bytes | 12,492 bytes | 1,980 bytes |
+| 2 → 2 | 14,589 bytes | 16,735 bytes | 1,980 bytes |
 
 The signed statement already includes the conservation proof. Each
 input adds a 926-byte CLSAG and a 64-byte proof of serial possession.
 
 ```text
-2 → 2 statement = 14,594 proof bytes + 2,146 other signed bytes
-Full payment    = 16,740 + 2 × (926 + 64) = 18,720 bytes
+2 → 2 statement = 14,589 proof bytes + 2,146 other signed bytes
+Full payment    = 16,735 + 2 × (926 + 64) = 18,715 bytes
 ```
 
 After [setup](#build-and-run), restore the [local tests](README.md#local-tests-and-research)
@@ -69,7 +70,7 @@ cargo test --release --locked --offline --jobs 1 --lib transaction::tests::priva
 cargo test --release --locked --offline --jobs 1 --lib wallet_to_block -- --ignored --nocapture
 ```
 
-[Wire format](src/transaction/WORK.md#version-15-wire-format) · [Encoder and decoder](src/transaction/wire.rs)
+[Wire format](src/transaction/WORK.md#version-16-wire-format) · [Encoder and decoder](src/transaction/wire.rs)
 
 </details>
 
@@ -98,13 +99,13 @@ cargo build --release --locked --offline
 ./target/release/xad shell
 ```
 
-The console uses `.xad-expiry/master-pools-v19/`. Node 0 starts with mining off. You can try these commands without a wallet.
+The console uses `.xad-expiry/master-pools-v19-tx16/`. Node 0 starts with mining off. You can try these commands without a wallet.
 
 | At the `xad>` prompt | What to look for |
 |---|---|
 | `status` | All eight strand tips, numbered 0 through 7 |
-| `relay 2 14658` | A one-atom quote for 1 → 2 on an empty strand 2 queue |
-| `relay 2 18720` | A two-atom quote for 2 → 2 on the same queue |
+| `relay 2 14653` | A one-atom quote for 1 → 2 on an empty strand 2 queue |
+| `relay 2 18715` | A two-atom quote for 2 → 2 on the same queue |
 | `scale 2 691200` | The final 26.4000 XAD subsidy before the first cut |
 | `scale 2 after-cut` | Block 1 again, now paying 0.6000 XAD |
 | `supply 2 live` | The [public balance ranges](#checking-live-supply-after-a-cut) on strand 2 |
@@ -189,7 +190,7 @@ expanded relay queue or block the payment can fit.
 | Miner priority | The [block builder](src/node/templates.rs) prefers the highest miner fee per byte among eligible payments. |
 | Work level | `work alice 2` selects level 2 for new payments. Reopening the wallet resets the level to 0. Existing signatures keep their level. |
 
-Use `relay 2 18720 1` to quote a 2 → 2 payment at level 1 on strand 2.
+Use `relay 2 18715 1` to quote a 2 → 2 payment at level 1 on strand 2.
 A quote reserves no space. To bid two atoms, use `pay alice bob 2 2.0000XAD 2`.
 The amount alone does not determine the input and output counts.
 
@@ -327,9 +328,10 @@ renewal marker. The receiver decrypts and checks the exact amount, even
 after restoring a backup made before payment, as long as the new output
 is still retained and the wallet has its keys.
 
-The v19 wallet renews without signing a separate public ceiling. A
-large decoy cannot exhaust the public budget for a funded renewal.
-An independent signer may still attach a proof of a tighter bound.
+The sender signs one transaction. Validators derive its upper bound
+from the ring and the previous period’s records. A large decoy cannot
+exhaust the public budget for a funded renewal. Neither the transaction
+nor the master carries a sender-selected ceiling.
 [How renewal works](src/transaction/RENEWALS.md)
 
 **Renew early and check confirmation.** A fee of two atoms needs a
@@ -396,7 +398,7 @@ can check `locked amount = new credit + fee`.
 <details>
 <summary>🔐 Wallet files and recovery</summary>
 
-Keep `.xad-expiry/master-pools-v19/` private. The [wallet](src/wallet/vault.rs) stages
+Keep `.xad-expiry/master-pools-v19-tx16/` private. The [wallet](src/wallet/vault.rs) stages
 encrypted data in `.pending` before replacing `.current` and keeps one
 `.previous` backup. An interrupted save can leave a staging file that
 blocks another save. Preserve all three files. A backup can lack recent
@@ -580,7 +582,7 @@ ceiling.
 | [CLSAG on Curve41417](src/crypto/clsag.rs) | Ring authorization and key images for detecting repeated spends |
 | [Commitments and Bulletproofs+](src/crypto/range.rs) | Commitment balance including the public fee, and amount ranges |
 | [Ordinary payments and swap funding](src/transaction/fail_stop/funding/compact.rs) | Selected credits match one-use serials and balance against outputs plus fee |
-| [Private renewal](src/ledger/CONSERVATION.md#the-renewal-limit) | One older input funds the receipt plus the fee. The serial equations enforce any signed limit, which must match the master. |
+| [Private renewal](src/ledger/CONSERVATION.md#the-renewal-debit) | One older input funds the receipt plus the fee. Validators check the conversion and derive bounds from the ring. |
 | [Claims and refunds](src/transaction/fail_stop/funding/compact.rs) | The named lock is consumed once and its binding matches the new credit plus fee |
 | [Public accounting](src/ledger/pools.rs) | Only scheduled miner subsidies and eligible prover payments add issuance |
 

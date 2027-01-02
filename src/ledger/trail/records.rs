@@ -207,7 +207,6 @@ impl Frame {
                 .ok_or(Error("miner fee overflow"))?;
             groups.push(Group {
                 end,
-                private_max: tx.limit.as_ref().map_or(0, |p| p.upper),
                 ..Default::default()
             });
             entries.push(Transfer::project(tx));
@@ -251,14 +250,8 @@ impl Frame {
             let tx = self.payment(ordinal);
             if tx.is_renewal() {
                 require(tx.count() == 1, "invalid renewal input count")?;
-                let limit = self.groups[ordinal].private_max;
-                self.groups[ordinal].private_max = totals.include(
-                    tx.row(0),
-                    tx.fee(),
-                    (limit != 0).then_some(limit),
-                    scale,
-                    &mut source,
-                )?;
+                self.groups[ordinal].private_max =
+                    totals.include(tx.row(0), tx.fee(), scale, &mut source)?;
             }
         }
         Ok(totals)
@@ -314,17 +307,9 @@ impl Frame {
             groups,
             debit: super::Spend::default(),
         };
-        let mut limits = master.pool().limits().iter();
-        for i in 0..frame.groups.len() {
-            if frame.payment(i).is_renewal() {
-                let proof = limits.next().ok_or(Error("missing renewal slot"))?;
-                frame.groups[i].private_max = proof.as_ref().map_or(0, |p| p.upper);
-            }
-        }
         let totals = frame.limits(scale, source)?;
         require(
-            limits.next().is_none()
-                && totals.minimum() == master.pool().renewal_minimum()
+            totals.minimum() == master.pool().renewal_minimum()
                 && totals.upper(scale)? == master.pool().renewal_ceiling(),
             "payment trail differs from master renewal bounds",
         )?;

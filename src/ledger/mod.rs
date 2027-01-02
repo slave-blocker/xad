@@ -615,9 +615,6 @@ impl View for Ledger {
     fn renewal_source(&self, id: OutputId) -> Option<crate::pool::Source> {
         self.trail.source(self, id)
     }
-    fn renewal_budget(&self) -> (u64, u64) {
-        self.pools.renewal_budget(self.next_spend_ages())
-    }
     fn retained_output(&self, id: OutputId) -> Option<&Output> {
         self.output(id)
     }

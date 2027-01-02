@@ -693,17 +693,7 @@ impl Block {
         Self::with_bodies(signed, bodies, true)
     }
 
-    fn with_bodies(signed: SignedMaster, mut bodies: Vec<Slave>, local: bool) -> Result<Self> {
-        // A reorg can return this payment to the mempool. Restore the
-        // proof from its signed master slot, never from a slave.
-        let mut limits = signed.pool().limits().iter();
-        for tx in bodies.iter_mut().flat_map(|b| &mut b.transactions) {
-            if tx.is_renewal() {
-                tx.limit = limits.next().ok_or(Error("missing renewal slot"))?.clone();
-                tx.checked_limit()?;
-            }
-        }
-        require(limits.next().is_none(), "unused renewal slot")?;
+    fn with_bodies(signed: SignedMaster, bodies: Vec<Slave>, local: bool) -> Result<Self> {
         let block = Self { signed, bodies };
         block.check_bodies(local)?;
         Ok(block)
@@ -885,29 +875,15 @@ impl Block {
         let mut totals = crate::pool::Ceilings::default();
         let mut outputs = crate::crypto::curve::Point::IDENTITY;
         let mut renewal_fees = 0u64;
-        let mut limits = pool.limits().iter();
         for tx in self.transactions().filter(|tx| tx.is_renewal()) {
-            let limit = limits.next().ok_or(Error("missing renewal slot"))?;
-            require(
-                match (&tx.limit, limit) {
-                    (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.bytes() == b.bytes(),
-                    (None, None) => true,
-                    _ => false,
-                },
-                "wrong renewal proof",
-            )?;
-            totals.include(
-                tx.possible_sources(0),
-                tx.fee(),
-                limit.as_ref().map(|p| p.upper),
-                view.next_scale(),
-                |id| view.renewal_source(id),
-            )?;
+            totals.include(tx.possible_sources(0), tx.fee(), view.next_scale(), |id| {
+                view.renewal_source(id)
+            })?;
             outputs += tx.outputs()[0].commitment();
             renewal_fees += tx.fee();
         }
         require(
-            limits.next().is_none() && totals.upper(view.next_scale())? == pool.renewal_ceiling(),
+            totals.upper(view.next_scale())? == pool.renewal_ceiling(),
             "incorrect renewal ceiling",
         )?;
         pool.check_debit(renewal_fees, outputs)?;

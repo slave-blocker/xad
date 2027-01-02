@@ -1,22 +1,32 @@
-# XAD · Eight strands, one wallet
+# 🚀 XAD v19 · Eight strands, one wallet
 
-**A Monero-inspired node and wallet in Rust.** A single node follows
-eight chains in parallel. Each has its own miners’ rewards, payments,
-expiry calendar and supply audit. One RandomX ticket selects the
-strand a miner can extend.
+## A note from the creator
 
-[Run it](#build-and-run) · [Renew coins](#private-solo-renewals) · [See the rewards](#who-gets-paid) · [Wallet guide](GUIDE.md) · [Benchmarks](BENCHMARKS.md)
+> The creator of this repo used a prompt box to purify its input from all
+> profanities, and will never ever code another line himself.
 
-| 8 strands | 16 ring members | 120 seconds | 10,000 atoms |
-|:---:|:---:|:---:|:---:|
-| per node | per input | target per strand | per XAD |
+**⛏️ Mine a block. 💸 Pay an offline friend. 🔍 Check the supply yourself.**
+
+XAD is a Monero-inspired node and wallet written in Rust. Fire up two
+nodes in one terminal and watch a payment travel from wallet to block!
+Each node follows all eight strands. Each strand keeps its own clock,
+payments, rewards and expiry dates.
+
+| 🎟️ One ticket | 🥷 16 ring members | 🔄 Solo renewals | 🧮 Public accounting |
+|---|---|---|---|
+| RandomX picks one of eight strands. | Each input puts the real receipt among 15 decoys. | Only the owner needs to sign. | Anyone can check the supply bounds in whole atoms. |
+
+**120 seconds** per master per strand at target · **10,000 atoms** per XAD
+
+[⚡ Run XAD](#build-and-run) · [👛 Wallet guide](GUIDE.md) · [♻️ Renew coins](#private-solo-renewals) · [🏆 Rewards](#who-gets-paid) · [🧪 Benchmarks](BENCHMARKS.md)
 
 > [!WARNING]
 > **Experimental software. XAD runs v19 only.** Use disposable wallets
 > on a fresh isolated chain. Keep earlier data, backups and pending swaps
-> separate. Upgrade every node together. Old snapshots and proof packets
-> have no migration path. The current ZeroSync guest also has a different
-> image ID from the earlier v19 experiment.
+> separate. Upgrade every node together. This build rejects earlier
+> renewal statements, including those from previous v19 builds.
+> [Check the wire format](src/transaction/WORK.md#version-16-wire-format)
+> before restoring a test network.
 
 ## Build and run
 
@@ -24,7 +34,7 @@ Use 64-bit Linux, [Rust 1.88 or newer](https://rustup.rs/) and RandomX.
 On x86-64 Ubuntu 24.04 or Linux Mint 22, install the system dependencies
 with `sudo apt install git build-essential librandomx-dev`.
 
-The console keeps its data under `.xad-expiry/master-pools-v19/`.
+The console keeps its data under `.xad-expiry/master-pools-v19-tx16/`.
 Build it from the repository root. If the
 [locked dependencies](Cargo.lock) are already cached, you can add
 `--offline` to the build command.
@@ -40,8 +50,8 @@ off. These commands inspect the chain and preview fees without spending funds.
 
 ```text
 status
-relay 2 14658
-relay 2 18720
+relay 2 14653
+relay 2 18715
 supply all
 supply 2 live
 quit
@@ -52,8 +62,22 @@ quotes on strand 2 should be **one atom** and **two atoms**. `supply all`
 replays the eight ledgers and totals the lower and upper bounds. The last query
 rebuilds strand 2’s [public balance](GUIDE.md#checking-live-supply-after-a-cut).
 
-The console simulates peers in one process. The optional
-[CPU prover](zerosync/README.md) uses a local helper over loopback.
+**🔌 Ready for a second node?** Start the console again. These commands
+create a peer with a simulated 25 ms round trip, advance the clock
+five seconds and switch to the new node.
+
+```text
+node new 1
+connect 1 25
+tick 5000
+node use 1
+status
+quit
+```
+
+Both nodes run in the same process. Try [sending an offline payment](GUIDE.md#paying-an-offline-recipient)
+next. The optional [CPU prover](zerosync/README.md) uses a local helper
+over loopback.
 
 ## Using the wallet
 
@@ -94,8 +118,9 @@ to the second command to send the renewed receipt to Bob.
 
 **Example.** Alice renews 100 atoms and pays two in fees. Bob gets
 98 atoms. A 200-atom decoy can raise the public upper bound, but only
-100 atoms move. The normal wallet signs no separate ceiling. A custom
-signer can still include a tighter public limit and prove it.
+100 atoms move. **The sender signs no amount ceiling.** Validators
+derive the public bound from the ring and the strand’s history. The
+renewal travels as one signed transaction with no extra attachment.
 
 > [!IMPORTANT]
 > **Check confirmation before expiry.** The minimum fee is two atoms
@@ -172,24 +197,30 @@ and two counts in 40 ticket bytes. Every node still validates payments.
 
 ## Transaction sizes
 
-XAD v19 uses **payment encoding v15**. The payment codec has its own
-version number. The signed length includes all required proofs and
-signatures. Count change as an output. Changing the amount alone
-leaves the length unchanged.
+XAD v19 uses payment encoding v16. The sizes below include all required
+proofs and signatures. Count change as an output. Changing the amount
+alone leaves the length unchanged.
 
 | Inputs → outputs | Signed bytes | Empty-queue bid |
 |---|---:|---:|
-| 1 → 1 | 10,414 | 1 atom |
-| 1 → 2 | 14,658 | 1 atom |
-| 2 → 1 | 14,477 | 1 atom |
-| 2 → 2 | 18,720 | 2 atoms |
+| 1 → 1 | 10,411 | 1 atom |
+| 1 → 2 | 14,653 | 1 atom |
+| 2 → 1 | 14,472 | 1 atom |
+| 2 → 2 | 18,715 | 2 atoms |
 
-| Renewal | Signed bytes | Extra bytes sent with it |
+| Private renewal | Signed bytes | Minimum fee |
 |---|---:|---:|
-| Wallet renewal | 10,414 | 0 |
-| Wallet renewal with conversion | 15,306 | 0 |
-| Optional signed limit | 6,598–10,414 | 1,049 |
-| Optional signed limit after a reduction | 11,488–15,306 | 1,049 |
+| Unchanged units | 10,411 | 2 atoms |
+| Conversion after a reduction | 15,300 | 2 atoms |
+
+**Why two sizes?** Both are complete transactions. The wallet sends
+one renewal with no optional proof or sender-selected ceiling. If the
+last cut changed the units, the wallet automatically includes 4,889
+bytes of conversion data and proof. This lets the node check the
+rounding without seeing the private amount.
+
+Whether a master carries one renewal or several, its [pool fields](src/ledger/LIVE_SUPPLY.md#what-the-master-signs)
+take 78 bytes in total.
 
 ### Sender work and fees
 
@@ -261,11 +292,6 @@ each private payment to that supply requires correct equations and
 authentic records. Nodes can [halt on verified evidence](GUIDE.md#reporting-a-verified-failure).
 Detecting every instance of hidden inflation under total cryptographic
 failure and proving every forged authorization remain open goals.
-
-## A note from the creator
-
-> The creator of this repo used a prompt box to purify its input from all
-> profanities, and will never ever code another line himself.
 
 ## Monero donations
 

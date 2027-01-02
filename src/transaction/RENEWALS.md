@@ -1,8 +1,8 @@
 # Private solo renewals in XAD v19
 
 The [capacity rule](../ledger/RENEWAL_CAPACITY.md) leaves room for
-every funded renewal. The normal wallet uses the bound derived from
-the ring. It signs no separate public ceiling.
+every otherwise valid, funded renewal. The sender signs one transaction.
+The node derives a bound from the ring. No sender can set that bound.
 
 A renewal spends one mature receipt from the preceding period and sends
 the converted value less a fee to one ordinary address on the same strand.
@@ -32,15 +32,15 @@ It chooses 15 distinct passive decoys. All 16 members must be mature
 and belong to the same previous period. They may share a month.
 
 **Confirm before expiry.** The wallet’s `renewable` flag checks age,
-period and minimum fee. You still need 15 eligible decoys and a miner to include the transaction
-by the last eligible height.
+period and minimum fee. You still need 15 eligible decoys and a miner
+to include the transaction by the last eligible height.
 The node never switches to a public amount as a fallback.
 
 ## What the wallet signs
 
-The [v15 encoder](wire.rs) writes one shared payment statement, one
-proof bundle and the input authorization. The last signed byte selects
-the [ring rules](expiry.rs). Tag 0 selects a current payment and tag 10
+The [v16 encoder](wire.rs) writes one shared payment statement, one
+proof bundle and the input authorization. The final byte of the statement selects
+the [ring rules](expiry.rs). Tag 0 selects a current payment and tag 11
 selects a renewal. All other tags are invalid. The node checks that the
 source period, number of inputs and outputs, fee and destination agree
 with the tag. A claimant cannot turn a current payment into a renewal
@@ -48,10 +48,8 @@ by changing the tag.
 
 | Renewal | Packed funding proof | Complete signed transaction |
 |---|---:|---:|
-| No conversion | 7,918 bytes | 10,414 bytes |
-| Conversion after a reduction | 12,498 bytes | 15,306 bytes |
-| Signed limit, no conversion | 4,102–7,918 bytes | 6,598–10,414 bytes |
-| Signed limit and conversion | 8,680–12,498 bytes | 11,488–15,306 bytes |
+| No conversion | 7,915 bytes | 10,411 bytes |
+| Conversion after a reduction | 12,492 bytes | 15,300 bytes |
 
 The funding proof is part of the total. The CLSAG signature and serial
 possession proof cover the same statement, including the fee and work
@@ -84,46 +82,17 @@ A full replay sees the ring, the fee, the new output commitment and a
 public upper bound. An observer who knows all candidate values may
 learn more. In a ring of equal public rewards the debit is already known.
 
-### Optional signed limits
+### What travels with the payment?
 
-A separate signer can still choose a tighter public bound. For example,
-a signer can encode 150 in the first eight bytes of the renewal nonce.
-Zero means the ring bound suffices. The other 24 bytes are random.
-Ordinary payment nonces keep their original meaning.
+The entire 32-byte nonce is random. The authorization binds the nonce,
+fee, ring and output. Every new credit uses the same range from one atom
+through strand capacity. Conversion adds a proof of the remainder.
 
-The [serial verifier](fail_stop/funding/compact.rs) checks the new
-credit minus one from zero through `150 − 2 − 1 = 147`. That permits
-a new credit of 1 through 148 atoms. The selected receipt must pay
-exactly that credit plus the fee. The same rule applies after a
-reduction, using the converted amount. The number of digits depends
-only on the public ceiling and fee.
-
-The wallet also uses the fresh output mask to prove two values are
-nonnegative on Curve41417.
-
-```text
-gross − fee − 1
-150 − gross
-```
-
-The [limit proof](limit.rs) uses one aggregated Bulletproofs+ range
-proof. A public shift binds each side to the signed transaction ID, the
-upper bound and its position. The 8-byte limit and 1,041 proof bytes
-travel with the submission. A relay preserves them in both stem and
-fluff. The miner stores the proof in the signed master. Each
-validator checks that the master and payment name the same ceiling.
-Removing the attachment invalidates the submission. Changing the
-ceiling requires a fresh signed payment.
-
-For example, a 300-atom limit and two-atom fee without a reduction
-give a 7,552-byte signed payment and an 8,601-byte submission.
-With no room beyond the fee and one atom, the only legal output
-is one atom. The verifier still checks both binding coordinates.
-
-A limit of 150 covers Alice’s 100. A limit of 100 also works and
-99 fails. A tighter limit reveals more about the possible amount.
-The normal wallet needs no attachment because the maximum increase
-in the public balance already fits the active budget.
+Both relay phases carry a phase byte and the same signed transaction.
+A master with renewals stores one aggregate fee total, upper bound and
+debit commitment. These [pool fields](../ledger/LIVE_SUPPLY.md#what-the-master-signs)
+take 78 bytes including the count and prover rewards. A pruned node
+keeps the ring references needed to recalculate the bound.
 
 ### How several renewals share a limit
 
@@ -134,9 +103,8 @@ the parent. A payment with two positive outputs and a total limit of
 reduction, the node includes the protected offset once per output
 and caps both outputs together at the original total.
 
-The node combines these constraints with any sender proofs. The
-result bounds the possible total. It can still overestimate the
-actual debit. The [ledger](../ledger/LIVE_SUPPLY.md) also checks
+The node combines these constraints to bound the possible total.
+It can still overestimate the actual debit. The [ledger](../ledger/LIVE_SUPPLY.md) also checks
 maturity, issuance, retention room and the common opening balance.
 See [conservation and assumptions](../ledger/CONSERVATION.md) for what
 the arithmetic can establish under cryptographic failure.

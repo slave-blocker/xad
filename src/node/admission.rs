@@ -1,6 +1,7 @@
 //! Per-strand relay policy. Only public occupancy can affect a public bid.
 //! Block acceptance and historical replay never consult these limits.
 use super::{MAX_INVENTORY, Node, Pending, Pool, templates::bid_order};
+use crate::codec::Encode;
 use crate::ledger::Ledger;
 use crate::protocol::Strand;
 use crate::transaction::{MAX_LEVEL, Transaction, WorkLevel};
@@ -224,7 +225,7 @@ impl Pool {
         tx: std::sync::Arc<Transaction>,
         embargo: Option<u64>,
     ) -> Result<bool> {
-        let bytes = tx.submission_bytes().len();
+        let bytes = tx.bytes().len();
         let id = tx.id();
         require(!self.entries.contains_key(&id), "already in pool")?;
         let mut victims = self.preflight(chain, &tx, bytes)?;

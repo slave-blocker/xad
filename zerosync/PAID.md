@@ -16,7 +16,7 @@ version 5 receipts (`XADpkt05`) and snapshots `XADDEV33` and `XADLOC33`.
 The verifier pins the v19 guest image. Receipts from the experimental
 build use a different image and must be regenerated. Start a fresh local
 history and upgrade every node together. Ordinary
-payments keep their v15 encoding.
+payments use the v16 encoding in this development build.
 
 ## Try it
 
@@ -40,7 +40,7 @@ zerosync
 ```
 
 The first proof goes to
-`.xad-expiry/master-pools-v19/zerosync/batch1.audit`. The optional last
+`.xad-expiry/master-pools-v19-tx16/zerosync/batch1.audit`. The optional last
 number limits the work and defaults to 20. The `zerosync prove` command
 reads this file and publishes one combined receipt. The operators can
 be different people. They only need to share the public contribution and

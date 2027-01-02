@@ -1,6 +1,6 @@
 # Payment funding
 
-[Back to XAD](../../../README.md) · [Payment format](../WORK.md#version-15-wire-format)
+[Back to XAD](../../../README.md) · [Payment format](../WORK.md#version-16-wire-format)
 
 The node checks a [compact proof](funding/compact.rs) on every payment.
 The proof links the outputs and fee to funded inputs. Each ordinary

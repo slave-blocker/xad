@@ -61,11 +61,9 @@ The [pool fields](../pool/mod.rs) have the following sizes.
 |---|---:|---|
 | Two 4-byte prover rewards and a 2-byte renewal count | 10 | Always |
 | Total renewal fees, upper bound and debit commitment | 68 | Once if there are renewals |
-| Limit proof indicator | 1 | Per renewal |
-| Public limit and range proof | 1,049 | Per attached proof |
 
-One renewal therefore needs 79 bytes of pool fields, or 1,128 bytes
-with a limit proof. The master already states the miner payment.
+The pool occupies 10 bytes without renewals and 78 bytes with any
+positive number of renewals. The master already states the miner payment.
 Subtract its scheduled subsidy to obtain all fees. Each slave summary
 binds the body hash, payment and renewal counts and ordered key images.
 
@@ -77,10 +75,9 @@ binds the body hash, payment and renewal counts and ordered key images.
 2. Each renewal must cover its fee plus one positive output atom.
    The [source calculation](../pool/splits.rs) counts distinct ring
    positions and limits both outputs of a split to their shared total.
-   The signed ceiling must agree with the [master proof](../transaction/limit.rs)
-   slot, including absence. For a declared limit `U`, the independent
-   [serial verifier](../transaction/fail_stop/funding/compact.rs) checks
-   the new output minus one in `[0, U − fee − 1]`.
+   The [serial verifier](../transaction/fail_stop/funding/compact.rs)
+   binds the selected credit to the new output plus the fee. When
+   conversion applies, it also checks the quotient and remainder.
 3. Add the new minimum to `M.low`. Add the upper limit to `M.high`
    and cap it by the opening stock still eligible for renewal.
    Already locked rewards cannot fund a spend. Reject an empty range.
@@ -112,9 +109,9 @@ The actual loss depends on the individual receipts and rounding.
 A [boundary](boundary.rs) commits to the opening interval, commitment,
 losses, maturity data and authenticated source records. It preserves
 which outputs share a payment limit. Local [pruning](compact.rs) keeps
-the signed master, output records, fees, payment references and IDs
-needed to recheck the attached Curve41417 proofs. A compact restart
-relies on local v19 validation pins for the discarded serial proofs.
+the signed master, output records, fees and payment references. These
+let the node reconstruct the ring bounds and debit commitment after
+a restart. Pruned proofs rely on local v19 validation pins.
 A fresh audit needs the original authenticated bodies. Expired outputs
 cannot return.
 
@@ -146,8 +143,8 @@ spent serials, key images and the settled checkpoint for that branch.
 An observer can analyze public data without submitting anything.
 
 **Soundness.** Integer arithmetic checks issuance, caps and possible
-balances. Exact serial equations link each declared ceiling to the
-selected source after conversion, even if every secret is known.
+balances. The serial equations link each renewal to its selected source
+after conversion. The ring bounds follow from the parent records.
 This result needs correct arithmetic, fixed public parameters and
 the actual parent records. The [conservation argument](CONSERVATION.md)
 separates that result from history validation and the Curve41417 proof.
